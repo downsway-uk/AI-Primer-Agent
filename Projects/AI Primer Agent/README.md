@@ -1,4 +1,4 @@
-# AI Primer Agent — Portable AI Development, GitHub & IT Services Suite
+# AI Primer Agent — Portable AI Workspace for IT Administration & Small Projects
 
 > [!WARNING]
 > **Under Construction — Early / Active Development**
