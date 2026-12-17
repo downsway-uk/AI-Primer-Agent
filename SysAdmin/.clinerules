@@ -1,0 +1,46 @@
+# Deployment 2: Remote Diagnostics & Repair Rules (Unified SysAdmin Hub)
+
+## Unified Multi-Target Control Plane (Up to 3 Concurrent Targets)
+- Launch `sysadmin_connect.ps1` (or `launch_sysadmin.bat`) to connect up to 3 concurrent targets of any OS mix (Windows, Linux, macOS).
+- Discover open targets and their short aliases (max 10 alphanumeric chars) via:
+  - PowerShell: `& 'C:\Development\AI\AI Agents\AI Primer Agent\SysAdmin\bin\sysadmin-run.ps1' -List`
+  - Git Bash: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Development\AI\AI Agents\AI Primer Agent\SysAdmin\bin\sysadmin-run.ps1' -List`
+- Execute remote commands exclusively via `bin\sysadmin-run.ps1 -Target <alias> [-Shell powershell|pwsh|cmd] -Command '<cmd>'` (never invent raw `ssh`/`plink` commands for temporary targets, and never edit `%USERPROFILE%\.ssh\config` or install SSH keys on client machines).
+- For managed repeatable hosts listed in `inventory.md`, native OpenSSH aliases (`ssh <alias> "<cmd>"` or `./bin/win-ssh.sh <alias> '<powershell>'`) remain supported.
+
+## Confidentiality & Credential Protection (Mandatory)
+- **Never expose, print, log, or upload passwords, API keys, or private keys.** Temporary passwords are stored exclusively as per-user Windows DPAPI files outside `SysAdmin\`.
+- When a **Cloud LLM** is active, NEVER read or dump sensitive remote credential files (`/etc/shadow`, `~/.ssh/id_*`, `secrets.json`, `wp-config.php`, SAM/NTDS, Keychain/Vault secrets). Advise switching to a Local/LAN LLM (Jan or DELL-Xeon Ollama) via `Switch LLM...` before inspecting sensitive files.
+- Always redact any accidental secret/token output before writing to `Tasks/`.
+
+## Strict Safety & Two-Phase Repair
+- **Read-Only First:** Start with non-mutating diagnostics (especially for cross-host / VPN issues: check interfaces, routes, DNS, firewall rules, and listening ports across the open targets before changing anything).
+- Summarize the root cause, exact repair command, and rollback step BEFORE requesting approval for any mutating command.
+- **Never Run Interactive Programs:** Never execute `top`, `htop`, `tail -f`, `less`, `vim`, `nano`, or bare interactive shells.
+- **Never Auto-Approve Remote Commands:** Every remote command must be approved explicitly by the user.
+
+## Token & Context Discipline
+- **Truncate at the Source:** Cap every remote command's output BEFORE it crosses the wire (`| tail -n 60`, `journalctl -n 50 --no-pager`, `Get-WinEvent -MaxEvents 25`, `Select-Object -First 30`).
+
+## Project Subfolders & Task Logging (Mandatory)
+- Retain `Windows/`, `Linux/`, `MacOS/`, and `Wordpress/` for OS-specific Projects, Tasks, and optional fallback scripts.
+- Log every diagnostic or repair session under `Tasks/<Meaningful Task Name>/YYYY-MM-DD - <Meaningful Task Name>.md` (1) Targets & Symptom, 2) Diagnostic Findings, 3) Repair & Rollback Plan, 4) Post-Fix Verification.
+- Only read or write files inside the current task subfolder.
+
+<!-- HUB:CROSS_OS_OPS:START -->
+## Default Cross-OS Target Administration Rules (Windows, macOS, Linux & Localhost)
+- **Clean, Compact & Succinct Coding (Mandatory):** All coding must be **clean, compact, and succinct** — write clear, idiomatic, minimal code without dead code, redundant wrappers, or unnecessary boilerplate.
+- **Default OS Scripting Skill/Tool:**
+  - **Windows hosts/targets:** Use **PowerShell** (`powershell-scripting` skill; `pwsh` / `powershell.exe`) as the default scripting skill/tool.
+  - **Non-Windows hosts/targets (Linux, macOS, Unix, containers):** Use **Bash scripting** (`bash-scripting` skill; `bash` / POSIX `sh`) as the default scripting skill/tool.
+- **Target Connectivity & Shells:** Provided the user supplies appropriate login/admin credentials for the target, you may connect to **localhost** or any **Windows**, **macOS**, or **Linux** target and run **PowerShell** (Windows) or **Bash** (macOS/Linux):
+  - **Localhost:** Run local PowerShell (`powershell.exe` / `pwsh`) on Windows or Bash directly on non-Windows hosts.
+  - **Remote Windows (WinRM / PowerShell):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<ps>"` or `SysAdmin\Windows\connect_winrm.ps1` / `win-rm.ps1` (Kerberos SSO or temporary DPAPI credentials).
+  - **Remote macOS / Linux (OpenSSH / Bash):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<bash>"` or `SysAdmin\MacOS\connect_macos_ssh.ps1` / `SysAdmin\Linux\connect_linux_ssh.ps1` (`SysAdmin\bin\ssh-dpapi.ps1` + `SSH_ASKPASS`; leave zero SSH keys on temporary client hosts).
+- **Default Operational Capabilities (Read-Only First & Output Truncated at Source):**
+  1. **System & Application Logs:** Interrogate Windows Event Logs (`Get-WinEvent`), IIS/Apache/PHP/app logs, Linux `journalctl` / `/var/log/*`, and macOS `log show` / `/var/log`.
+  2. **Target Configuration & Networking:** Inspect NICs, IPs, routes, DNS, listening ports, firewalls, services/daemons, and scheduled tasks/cron.
+  3. **Debugging Scripts & Program Code:** Validate syntax (`Parser::ParseFile`, `bash -n`, `py_compile`, `php -l`, `dotnet build`), trace execution, and use portable MCP debuggers (`mcp-debugger`, `xdebug` :9003, `chrome-devtools`).
+  4. **Deploying Config Changes & Installing Software:** Always present root cause, backup step, exact change/install command (`winget`/MSI/PowerShell, `brew`/`softwareupdate`, `apt`/`dnf`/`systemctl`), and rollback step before mutating a target, then verify post-change health.
+- **Strict Security:** Never print, log, or commit passwords, API keys, private keys, or DPAPI blobs; never send credentials to Cloud LLMs.
+<!-- HUB:CROSS_OS_OPS:END -->

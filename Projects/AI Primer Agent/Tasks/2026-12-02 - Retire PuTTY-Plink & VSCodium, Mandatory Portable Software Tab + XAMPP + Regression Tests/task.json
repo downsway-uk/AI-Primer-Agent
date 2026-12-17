@@ -1,0 +1,10 @@
+{
+  "name": "2026-12-02 - Retire PuTTY-Plink & VSCodium, Mandatory Portable Software Tab + XAMPP + Regression Tests",
+  "status": "Completed",
+  "brag": "Blue",
+  "agent": "Cline",
+  "mode": "Act",
+  "created_at": "2026-12-02T09:10:00",
+  "updated_at": "2026-12-02T09:10:00",
+  "summary": "Retired PuTTY/Plink & VSCodium, simplified Software tab to 8 mandatory portable-only items (incl. XAMPP) with per-item Install visibility & Install All, and added all-8 install+update regression tests (TEST-24 & TC-REG-002)."
+}

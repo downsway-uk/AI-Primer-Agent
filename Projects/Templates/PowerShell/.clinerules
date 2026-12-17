@@ -1,0 +1,19 @@
+# Project Rules: {{PROJECT_NAME}} (PowerShell)
+
+## Project Scope & Fast Context Startup
+- **Project Folder:** `{{PROJECT_DIR}}`
+- **Platform:** PowerShell
+- **Fast Startup (Do NOT bulk-read docs):** Read `Project.md` (`## Quick State`) first. Open `Specifications.md`, `Testing.md`, or `task_packs.json` **only** when modifying requirements, tests, or Task Packs.
+- **No Redundant Scans:** Cap directory/log output (`-Depth 2`, `Select-Object -First 30`); keep one focused phase per Cline session (<40 messages).
+
+## PowerShell Engineering Rules
+- **Clean, Compact & Succinct Code (Mandatory):** All coding must be clean, compact, and succinct — prefer idiomatic cmdlets, small focused functions, and minimal boilerplate with zero dead code.
+- **PowerShell 5.1 / 7 Compatibility:** Keep `.ps1`/`.psm1` files strictly ASCII-safe and UTF-8 without BOM; use `[CmdletBinding()]`, typed `param(...)`, `-LiteralPath`, and `$ErrorActionPreference = 'Stop'`.
+- **Safe Native Quoting:** Never splat empty `""` strings to native executables in PowerShell 5.1; use explicit quoting or `Start-Process -ArgumentList`.
+- **Verification Gate:** Validate every `.ps1`/`.psm1` edit via `[System.Management.Automation.Language.Parser]::ParseFile(...)` and run Pester / `-WhatIf` checks before finishing.
+- **Secret Hygiene:** Use Windows DPAPI (`Export-Clixml`) or ignored `.env` files — never hardcode passwords, tokens, or API keys in scripts, Markdown, or logs.
+
+## Living Project Files (Mandatory)
+- Keep **`Project.md`**, **`Specifications.md`**, **`Testing.md`**, **`.clinerules`**, **`.clineignore`**, **`.gitignore`**, and **`.ignore`** up to date whenever requirements evolve.
+- Store task plans, notes, and logs under **`Tasks\<Task Name>\`** (`task.md` + `task.json`; do not scan unrelated historical Tasks). Edit scripts in their normal folders.
+- Preserve all `<!-- HUB:...:START -->` / `<!-- HUB:...:END -->` marker blocks inside `Project.md` and `.clinerules`.

@@ -1,0 +1,11 @@
+{
+  "title": "LLM Toggle Sync Fix, Developer Mode Slider & Platform Migration",
+  "platform": "Python",
+  "status": "Completed",
+  "brag": "Green",
+  "created_date": "2026-11-30",
+  "target_date": "2026-11-30",
+  "actual_date": "2026-11-30",
+  "description": "Fixed stale in-flight LLM probe race condition on Enable/Disable toggle, replaced Developer Mode checkbox with a bold-labeled ToggleSwitch slider next to Platform, and migrated Topic/Domain to Platform across SQLite tables, code, templates, docs, and tests.",
+  "comments": "Verified 25/25 PASS on both --tier all and --tier all --offline-only."
+}

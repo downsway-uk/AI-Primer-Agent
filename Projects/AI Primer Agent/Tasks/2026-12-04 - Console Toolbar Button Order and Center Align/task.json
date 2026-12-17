@@ -1,0 +1,15 @@
+{
+  "title": "Console Toolbar — Remove Show Agent, Reorder New/Open Project & Center Vertically",
+  "created_date": "2026-12-04",
+  "status": "Completed",
+  "brag": "Blue",
+  "platform": "Python",
+  "agent": "Cline",
+  "summary": "Removed Show Agent from the Console toolbar, placed New Project to the left of Open Project, vertically centered the button group inside its pane, and verified 36/36 tests PASS.",
+  "verification": {
+    "unit": "4/4 PASS",
+    "integration": "27/27 PASS",
+    "system": "5/5 PASS (--offline-only)",
+    "total": "36/36 PASS"
+  }
+}

@@ -1,0 +1,6356 @@
+"""AI Primer Agent (C:\\Development\\AI\\AI Agents\\AI Primer Agent\\bin\\dev_hub.py).
+Single-window tabless Core Console (Embedded Cline + Project Explorer) with IT Services,
+WordPress & Websites, Python, PowerShell, PHP, C / C++, Excel VBA, and C# / VB.NET support."""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import ctypes
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.parse
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, simpledialog, ttk
+
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+import hub_paths as _hp  # noqa: E402
+
+BIN_DIR = _hp.get_bin_dir()
+IDE_ROOT = _hp.get_app_root()
+_BUNDLE_ROOT = _hp.get_bundle_root()
+for p in (BIN_DIR, IDE_ROOT / "SysAdmin", _hp.get_sysadmin_bin_dir(), _BUNDLE_ROOT / "SysAdmin", _BUNDLE_ROOT / "SysAdmin" / "bin"):
+    if p.is_dir() and str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import hub_backend as bk  # noqa: E402
+import hub_console_setup_ui as setup_ui  # noqa: E402
+import hub_embedded_cline as ecl  # noqa: E402
+import hub_installer as inst  # noqa: E402
+import hub_playbooks as hpb  # noqa: E402
+import hub_playbook_ui as pb_ui  # noqa: E402
+import hub_portable_llm as pllm  # noqa: E402
+import hub_projects as proj  # noqa: E402
+import hub_project_wizard_ui as wiz_ui  # noqa: E402
+
+
+def compute_startup_window_size(
+    screen_w: int,
+    screen_h: int,
+    wa_w: int,
+    wa_h: int,
+    min_w: int,
+    min_h: int,
+    pad: int = 40,
+) -> tuple[int, int, int, int]:
+    """Compute (init_w, init_h, eff_min_w, eff_min_h) occupying >=80% of screen W & H
+    (clamped cleanly inside work area) while preserving screen aspect ratio capped at 16:9
+    (1.778; keeps 3:2 on 3:2 displays) without auto-stretching beyond that ratio at startup."""
+    sw = max(1, int(screen_w or wa_w or 1920))
+    sh = max(1, int(screen_h or wa_h or 1080))
+    max_w = max(320, int(wa_w) - int(pad))
+    max_h = max(240, int(wa_h) - int(pad))
+
+    screen_ar = sw / float(sh)
+    target_ar = min(screen_ar, 16.0 / 9.0)
+
+    req80_w = int(round(sw * 0.80))
+    req80_h = int(round(sh * 0.80))
+
+    # Height required to meet >=80% of BOTH screen width & height (and min_w/min_h) at exact target_ar
+    need_w = max(req80_w, int(min_w))
+    need_h = max(req80_h, int(min_h), int(round(need_w / target_ar)))
+
+    # Clamp inside usable work area strictly along target_ar (never stretch one axis beyond target_ar)
+    max_h_for_w = int(round(max_w / target_ar))
+    init_h = max(240, min(need_h, max_h, max_h_for_w))
+    init_w = max(320, min(max_w, int(round(init_h * target_ar))))
+
+    # Ensure minsize never forces Tk to stretch the startup window past target_ar
+    eff_min_w = min(int(min_w), init_w)
+    eff_min_h = min(int(min_h), init_h)
+    return init_w, init_h, eff_min_w, eff_min_h
+
+
+BRAG_DOT_HEX: dict[str, str] = {
+    "blue": "#1d4ed8",
+    "green": "#1e9e46",
+    "amber": "#e69500",
+    "red": "#d32f2f",
+    "gray": "#9aa5b1",
+}
+
+# Strict mathematical pure greyscale (R == G == B) — zero green/blue/warm tint on any monitor
+UI_BG = "#f2f2f2"
+UI_CARD_BG = "#ffffff"
+UI_HDR_BG = "#e6e6e6"
+UI_BAR_BG = "#ececec"
+UI_SASH_BG = "#cccccc"
+
+BTN_EN_BG, BTN_EN_FG = "#e6e6e6", "#000000"
+BTN_EN_ACT = "#d6d6d6"
+BTN_DIS_BG, BTN_DIS_FG = "#f4f4f4", "#888888"
+
+BRAG_STATUS_FG: dict[str, str] = {
+    "blue": "#1d4ed8",
+    "green": "#1e7a46",
+    "amber": "#b45309",
+    "red": "#c62828",
+    "gray": "#5c636a",
+}
+
+
+def status_word_fg(value: str) -> str:
+    """Return bold BRAG foreground ONLY for explicit status words; black (#000000) otherwise."""
+    low = (value or "").strip().lower()
+    if low in ("blue", "completed"):
+        return BRAG_STATUS_FG["blue"]
+    if low in ("green", "ready", "pass", "passed", "enabled", "on schedule"):
+        return BRAG_STATUS_FG["green"]
+    if low in ("amber", "warning", "partial", "not on schedule"):
+        return BRAG_STATUS_FG["amber"]
+    if low in ("red", "error", "fail", "failed", "offline", "off-line"):
+        return BRAG_STATUS_FG["red"]
+    return "#000000"
+
+
+class ToggleSwitch(tk.Canvas):
+    """Pure-Tkinter pill slider switch linked to a tk.BooleanVar (supports disabled/offline states & caption label)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        variable: tk.BooleanVar,
+        command=None,
+        width: int = 38,
+        height: int = 20,
+        on_color: str = "#1e7a46",
+        off_color: str = "#b8b8b8",
+        external_toggle: bool = False,
+        caption_lbl: tk.Label | None = None,
+    ) -> None:
+        bg = parent.cget("bg") if isinstance(parent, (tk.Frame, tk.Tk, tk.Toplevel)) else UI_BG
+        super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self._var = variable
+        self._command = command
+        self._sw_w = int(width)
+        self._sw_h = int(height)
+        self._on_color = on_color
+        self._off_color = off_color
+        self._external_toggle = bool(external_toggle)
+        self._state = "normal"
+        self._offline = False
+        self._offline_color = "#c62828"
+        self._text = ""
+        self._fg = "#000000"
+        self._last_draw_sig: tuple | None = None
+        self._items_ready: bool = False
+        self.caption_lbl = caption_lbl
+        self.bind("<Button-1>", self._on_click)
+        if self.caption_lbl is not None:
+            self.caption_lbl.bind("<Button-1>", self._on_click)
+        self._trace_id = self._var.trace_add("write", lambda *_a: self.redraw())
+        self.redraw()
+
+    def set_status(
+        self,
+        on: bool,
+        *,
+        state: str = "normal",
+        text: str = "",
+        fg: str = "#000000",
+        offline: bool = False,
+        offline_color: str = "#c62828",
+    ) -> None:
+        """Update visual value, enabled/disabled/offline state, pill color, and linked caption cleanly."""
+        new_state = "disabled" if state == "disabled" else "normal"
+        new_off = bool(offline)
+        new_off_col = str(offline_color or "#c62828")
+        new_txt = str(text)
+        new_fg = str(fg)
+        changed = (
+            self._state != new_state
+            or self._offline != new_off
+            or self._offline_color != new_off_col
+            or self._text != new_txt
+            or self._fg != new_fg
+            or bool(self._var.get()) != bool(on)
+        )
+        if not changed:
+            return
+        self._state = new_state
+        self._offline = new_off
+        self._offline_color = new_off_col
+        self._text = new_txt
+        self._fg = new_fg
+        cur = "arrow" if self._state == "disabled" else "hand2"
+        try:
+            super().configure(cursor=cur)
+        except tk.TclError:
+            pass
+        if bool(self._var.get()) != bool(on):
+            self._var.set(bool(on))
+        if self.caption_lbl is not None:
+            try:
+                self.caption_lbl.configure(text=self._text, fg=self._fg, cursor=cur)
+            except tk.TclError:
+                pass
+        self.redraw()
+
+    def cget(self, key: str):  # type: ignore[override]
+        if key == "text":
+            return self._text
+        if key == "state":
+            return self._state
+        if key == "fg":
+            return self._fg
+        if key == "pill_color":
+            if self._offline:
+                return self._offline_color
+            return self._on_color if bool(self._var.get()) else self._off_color
+        return super().cget(key)
+
+    def _on_click(self, _event=None) -> None:
+        if self._state == "disabled":
+            return
+        if self._external_toggle:
+            if self._command:
+                self._command()
+            return
+        self._var.set(not bool(self._var.get()))
+        self.redraw()
+        if self._command:
+            self._command()
+
+    def redraw(self) -> None:
+        try:
+            on = bool(self._var.get()) and (not self._offline)
+            sig = (on, self._state, self._offline, self._offline_color)
+            if self._items_ready and sig == self._last_draw_sig:
+                return
+            self._last_draw_sig = sig
+            w, h = self._sw_w, self._sw_h
+            r = max(4, (h - 2) // 2)
+            if self._offline:
+                fill = self._offline_color
+                outline = self._offline_color
+            elif self._state == "disabled":
+                fill = "#d8d8d8"
+                outline = "#b0b0b0"
+            else:
+                fill = self._on_color if on else self._off_color
+                outline = fill
+            pad = 3
+            d = h - 2 * pad
+            kx = (w - pad - d) if on else pad
+            if not self._items_ready:
+                self.delete("all")
+                self._it_l = self.create_oval(1, 1, 1 + 2 * r, h - 1, fill=fill, outline=outline)
+                self._it_r = self.create_oval(w - 1 - 2 * r, 1, w - 1, h - 1, fill=fill, outline=outline)
+                self._it_m = self.create_rectangle(1 + r, 1, w - 1 - r, h - 1, fill=fill, outline=fill)
+                self._it_k = self.create_oval(kx, pad, kx + d, pad + d, fill="#ffffff", outline="#888888", width=1)
+                self._items_ready = True
+            else:
+                self.itemconfigure(self._it_l, fill=fill, outline=outline)
+                self.itemconfigure(self._it_r, fill=fill, outline=outline)
+                self.itemconfigure(self._it_m, fill=fill, outline=fill)
+                self.coords(self._it_k, kx, pad, kx + d, pad + d)
+        except tk.TclError:
+            pass
+
+
+
+
+
+
+class DevSysAdminHubApp(tk.Tk):
+    """Streamlined single-window Core Console (Embedded Cline + Project Explorer + Inline Enhancements)."""
+
+    LLM_HEALTH_POLL_MS: int = 30_000
+
+    def __init__(
+        self,
+        initial_topic: str = "IT Services",
+        start_hidden: bool = False,
+        explicit_topic: bool = False,
+        db_path: Path | None = None,
+        log_dir: Path | None = None,
+    ):
+        super().__init__()
+        self._boot_t0 = os.times().elapsed if hasattr(os, "times") else 0.0
+        # Keep window 100% invisible & withdrawn while building widgets & painting first frame (zero ghost outline)
+        try:
+            self.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+        self.withdraw()
+        self.title("AI Primer Agent")
+        self._apply_monochrome_theme()
+        self._dpi_scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
+        self._start_hidden = start_hidden
+        self._db_path: Path | None = db_path
+        self._log_dir: Path | None = log_dir
+        self._test_proc: subprocess.Popen | None = None
+        self._hb_last: float = 0.0
+        self._diag_in_flight: bool = False
+        self._diag_caller = None
+
+        self._q: queue.Queue = queue.Queue()
+        self._chat_proc: subprocess.Popen | None = None
+        self._conv_id: str | None = None
+        self._trace: list[str] = []
+        self._slots: list[SlotFrame] = []
+        self._target_hdrs: list[tk.Label] = []
+        self._setup_lbls: dict[str, tk.Label] = {}
+        self._setup_states: dict[str, str] = {}
+        self._install_btns: dict[str, tk.Widget] = {}
+        self._install_btn_widgets: dict[str, tk.Button] = {}
+        self._update_btns: dict[str, tk.Widget] = {}
+        self._update_btn_widgets: dict[str, tk.Button] = {}
+        self._setup_busy: bool = False
+        self._start_btns: dict[str, tk.Widget] = {}
+        self._stop_btns: dict[str, tk.Widget] = {}
+        self._models_btns: dict[str, tk.Widget] = {}
+        self._started_portable_llm: bool = False
+        self._local_llm_toggle_busy: str = ""
+        self._closing: bool = False
+        self._closing_event: threading.Event = threading.Event()
+        self._poll_queue_job: str | None = None
+        self._session_sync_job: str | None = None
+        self._hb_job: str | None = None
+        self._auto_vars: dict[str, tk.BooleanVar] = {}
+        self._auto_chks: dict[str, ttk.Checkbutton] = {}
+        self._updates: dict[str, dict] = {}
+        self._hover_after: str | None = None
+        self._last_health_id: str = ""
+        self._llm_ready: tuple[bool, str] = (False, "Checking active LLM...")
+        self._led_states: dict[str, str] = {}
+        self._console_rag: str = "green"
+        self._synced_stamp: str = ""
+        self._native_opened: bool = False
+        self._last_llm_sig: str = ""
+        self._prev_llm_desc: str = ""
+        self._llm_switched: bool = False
+        self._chat_turns: list[tuple[str, str]] = []
+        self._chat_busy: bool = False
+        self._chat_cancel_ev: threading.Event | None = None
+        self._snapped_hwnd: int = 0
+        self._snapped_manual_width: bool = False
+        self._last_snapped_w: int = 0
+        self._last_hub_rect: tuple[int, int, int, int] | None = None
+        self._snap_after: str | None = None
+
+        platform = bk.normalize_project_type(initial_topic)
+        self.platform_var = tk.StringVar(value=platform)
+        self.topic_var = self.platform_var  # alias for any legacy callers
+        self.topic_dir_var = tk.StringVar(value=bk.PLATFORMS[platform]["dir"])
+        self.port_dir_v = tk.StringVar(value=str(IDE_ROOT))
+        self._project_name: str = Path(bk.PLATFORMS[platform]["dir"]).name
+        self._task_name: str = ""
+        self._task_dir: str = ""
+        self._task_dirty: bool = False
+        self._saved_draft_text: str = ""
+        self._task_llm: dict = {}
+        self._task_buttons: dict[str, tuple[tk.Button, tk.Button, tk.Label, str, int]] = {}
+        self._pm_selected: tuple[str, int] | None = None
+        self._pm_snapshot: dict | None = None
+        self._pm_loading_form: bool = False
+        self._pm_node_map: dict[str, tuple[str, int]] = {}
+        self._llm_slots: list[dict] = []
+        self._llm_slot_cards: list[dict] = []
+        self._llm_slot_states: dict[int, tuple[str, str]] = {}
+        self._known_llm_servers: list[dict] = []
+        self._vault_path: Path | None = None
+        self._llm_in_use_slot: int | None = None
+        self._llm_in_use_badges: dict[int, tk.Label] = {}
+        self._console_llm_toggle_btns: dict[int, tk.Button] = {}
+        self._llm_menu_en_vars: dict[int, tk.BooleanVar] = {}
+        self._llm_probe_in_flight: bool = False
+        self._llm_probe_gen: int = 0
+        self._llm_probe_pending: bool = False
+        self._llm_probe_applied_once: bool = False
+        self._llm_health_poll_job: str | None = None
+        self._llm_menu_avail_sig: tuple | None = None
+        self._llm_ui_update_count: int = 0
+        self._agent_cli_cache: dict[str, str | None] = {}
+        self._llm_choice_map: dict[str, int | None] = {"Auto Select": None}
+        self._llm_sel_vars: dict[int, tk.BooleanVar] = {}
+        self._llm_auto_var: tk.BooleanVar = tk.BooleanVar(value=True)
+        self._extra_folders: list[str] = []
+        self._folder_row_widgets: list[tk.Widget] = []
+        self._ctx_hover_widgets: list[tk.Widget] = []
+        self.web_srv_var = tk.StringVar(value=bk.WEB_SERVERS[0])
+        self.db_var = tk.StringVar(value=bk.DATABASES[0])
+        self.console_project_var = tk.StringVar(value="")
+        self.console_task_var = tk.StringVar(value="(No Active Task)")
+        self.console_platform_var = tk.StringVar(value=self.platform_var.get())
+        self.pm_flt_platform = tk.StringVar(value="All Project Types")
+        self.pm_flt_topic = self.pm_flt_platform
+        self.pm_flt_target = tk.StringVar(value="All Workspaces")
+        self._console_project_map: dict[str, dict] = {}
+        self._console_task_map: dict[str, dict] = {}
+        self._dev_session_id: str = f"dev_{os.getpid()}"
+        self._ui_ready: bool = False
+        self._building_ui: bool = True
+        self._ctx_structure_sig: tuple | None = None
+        self._ctx_row_rebuilds: int = 0
+        self._extra_platforms: list[str] = []
+        self._thinking_state: dict = {"phase": "done"}
+        self._thinking_pulse_job: str | None = None
+        self._thinking_pulse_on: bool = False
+        self._workspace_hidden: bool = False
+        self._disabled_target_slots: set[int] = set()
+        self._console_hidden_llm_slots: set[int] = set()
+        self._console_show_transcript: bool = False
+        self._db_admin_tab_idx: int = 1
+        self._test_admin_tab_idx: int = 1
+
+        self._default_help = "Hover over any control or indicator to see its status and what it does."
+        self.help_var = tk.StringVar(value=self._default_help)
+        self._hover_tips: dict[tk.Widget, str] = {}
+
+        # Pack bottom help bar BEFORE expanding single unified Console frame (no tab strip -> recovers vertical space)
+        self._build_help_bar()
+        self._main_host = ttk.Frame(self)
+        self._main_host.pack(fill="both", expand=True, padx=6, pady=(4, 4))
+        self.nb = None
+        self._build_console_tab()
+        self._apply_min_geometry()
+
+        if not start_hidden:
+            bk.cleanup_stale_gemini_relay()
+            bk.init_db(self._db_path)
+        self._load_llm_slots_ui()
+        self._refresh_llm_bar()
+        restored_proj = "" if (start_hidden or explicit_topic) else bk.load_last_project()
+        if restored_proj:
+            self.open_project_dir(restored_proj, prompt_init=False)
+        else:
+            if not start_hidden:
+                try:
+                    has_model = any(s.get("enabled", 1) and (s.get("model") or "").strip() for s in (self._llm_slots or []))
+                    if not has_model:
+                        best_local = pllm.pick_best_local_model(IDE_ROOT)
+                        if best_local:
+                            s1 = next((s for s in self._llm_slots if int(s.get("slot") or 0) == 1), None)
+                            if s1 is not None:
+                                bk.save_llm_server_db(
+                                    1, name=s1.get("name") or "Local LLM", tier="Local", provider="openai",
+                                    base_url=best_local["base_url"], model=best_local["model"],
+                                    enabled=1, db_path=self._db_path,
+                                )
+                                self._load_llm_slots_ui()
+                                self._refresh_llm_bar()
+                except Exception:
+                    pass
+            self._on_topic_change(reset_dir=False)
+        # Single consolidated Active Workspace build + Cline panel mount BEFORE first paint (zero startup flicker)
+        self._building_ui = False
+        self._refresh_context_strip()
+        self._sync_console_view_mode(launch_cline=False)
+        self.bind("<FocusIn>", lambda _e: self._sync_cline_session(auto=True))
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._poll_queue_job = self.after(100, self._poll_queue)
+        self._session_sync_job = self.after(2500, self._poll_session_sync)
+        if not start_hidden:
+            self._hb_last = os.times().elapsed if hasattr(os, "times") else 0.0
+            self._hb_job = self.after(1500, self._check_ui_heartbeat)
+            self._llm_health_poll_job = self.after(self.LLM_HEALTH_POLL_MS, self._poll_llm_health)
+            self._audit_event("system", "startup", "ok", {"topic": self.topic_var.get()})
+        self.update_idletasks()
+        self._autosize_ctx_box(max_items=8)
+        self.update_idletasks()
+        if not start_hidden:
+            self.deiconify()
+            self.update()
+            try:
+                self.attributes("-alpha", 1.0)
+            except Exception:
+                pass
+            self._ui_ready = True
+            self.after(40, self._post_startup_hydrate)
+        else:
+            self._ui_ready = True
+
+    def _apply_startup_defaults(self, *, data_dir: Path | None = None) -> None:
+        """Apply default startup settings: Web Search ON and Cline Plan Mode ON (persisted to Cline settings)."""
+        try:
+            bk.register_portable_web_search_mcp(IDE_ROOT)
+            bk.register_portable_docs_mcp(IDE_ROOT, data_dir=data_dir)
+        except Exception:
+            pass
+        try:
+            web_on = bk.set_web_search_enabled(True, data_dir=data_dir)
+            self.web_var.set(bool(web_on))
+        except Exception:
+            self.web_var.set(True)
+        self._set_cline_mode("Plan", send_key=False, data_dir=data_dir)
+
+    def _post_startup_hydrate(self) -> None:
+        """Deferred post-render hydration: enforce startup defaults, start LocalLLM & Auto-Router, and launch Embedded Cline."""
+        if self._start_hidden:
+            return
+        self._apply_startup_defaults()
+        self._ensure_portable_llm_on_startup()
+        self._ensure_auto_router()
+        self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
+
+    def _ensure_portable_llm_on_startup(self) -> None:
+        """Ensure LocalLLM is auto-started & HTTP-ready on startup whenever configured in any LLM slot."""
+        if self._start_hidden:
+            return
+        root = Path(self.port_dir_v.get().strip() or str(bk.IDE_ROOT))
+        slots_snap = [dict(s) for s in (self._llm_slots or [])]
+        local_slot = next((s for s in slots_snap if pllm.is_portable_llm_slot(s, root)), None)
+        snum = int(local_slot["slot"]) if local_slot else None
+        if snum is not None and pllm.llama_server_exe(root).is_file():
+            self._local_llm_toggle_busy = "starting"
+            self._style_llm_toggle(snum)
+
+        def _worker():
+            code, msg = pllm.ensure_portable_llm_running_on_startup(
+                slots_snap,
+                root,
+                wait_ready_sec=90.0,
+                on_spawned=lambda: setattr(self, "_started_portable_llm", True),
+                stop_event=self._closing_event,
+            )
+            if code == "started":
+                self._started_portable_llm = True
+            if not self._closing:
+                self._q.put(("portable_llm_startup", (snum, code, msg)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _audit_event(self, category: str, action: str, status: str = "ok", details: dict | None = None) -> None:
+        """Write a sanitized operational event to hub_events.jsonl (and Project/Task Logs\\ on errors)."""
+        if self._start_hidden and self._log_dir is None:
+            return
+        try:
+            bk.log_event(
+                category, action, status=status, details=details, log_dir=self._log_dir,
+                project_dir=self.topic_dir_var.get().strip() or None,
+                task_dir=self._task_dir or None,
+            )
+        except Exception:
+            pass
+
+    def _active_project_db_id(self) -> int | None:
+        pdir = self.topic_dir_var.get().strip()
+        if not pdir:
+            return None
+        try:
+            rows = bk.query_projects_db(db_path=self._db_path)
+            pnorm = self._norm_path(pdir)
+            for pr in rows:
+                if self._norm_path(pr.get("folder_path", "")) == pnorm:
+                    return int(pr["id"])
+        except Exception:
+            pass
+        return None
+
+    def _active_task_db_id(self) -> int | None:
+        tdir = self._task_dir
+        if not tdir:
+            return None
+        try:
+            rows = bk.query_projects_db(db_path=self._db_path)
+            tnorm = self._norm_path(tdir)
+            for pr in rows:
+                for t in pr.get("tasks") or []:
+                    if self._norm_path(t.get("task_dir", "")) == tnorm:
+                        return int(t["id"])
+        except Exception:
+            pass
+        return None
+
+
+    def _record_dev_event(self, *args, **kwargs) -> None:
+        pass
+
+    def _refresh_projects_tree(self, *args, **kwargs) -> None:
+        pass
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        try:
+            bk.log_error(
+                "tk_callback", val, log_dir=self._log_dir,
+                project_dir=self.topic_dir_var.get().strip() or None,
+                task_dir=self._task_dir or None,
+            )
+        except Exception:
+            pass
+        super().report_callback_exception(exc, val, tb)
+
+    def _check_ui_heartbeat(self) -> None:
+        self._hb_job = None
+        if getattr(self, "_closing", False):
+            return
+        now = os.times().elapsed if hasattr(os, "times") else 0.0
+        if self._hb_last and (now - self._hb_last) > 2.7:
+            self._audit_event("system", "ui_stall_detected", "warn", {"gap_sec": round(now - self._hb_last, 2)})
+        self._hb_last = now
+        try:
+            self._hb_job = self.after(1500, self._check_ui_heartbeat)
+        except tk.TclError:
+            pass
+
+    def _prompt_local_llm_shutdown_on_close(self, *, ask_fn=None) -> str:
+        """If LocalLLM was started by this app and is still running, ask the user before closing and act on Yes/No."""
+        if not self._started_portable_llm:
+            return "not_started_by_app"
+        root = Path(self.port_dir_v.get().strip() or str(bk.IDE_ROOT))
+        local_slot = next((s for s in (self._llm_slots or []) if pllm.is_portable_llm_slot(s, root)), None)
+        _model_fname, slot_port = pllm.resolve_slot_local_llm_target(local_slot, root) if local_slot else (None, None)
+        manifest = pllm.load_manifest(root)
+        port = int(slot_port or manifest.get("port") or pllm.DEFAULT_PORT)
+        is_up = pllm.is_portable_llm_running(root, port=port) or pllm.is_portable_llm_process_alive(root)
+        if not is_up:
+            self._started_portable_llm = False
+            return "already_stopped"
+        if self._start_hidden and ask_fn is None:
+            return "skipped_hidden"
+        model_lbl = str((local_slot or {}).get("model") or manifest.get("active_alias") or "LocalLLM")
+        prompt_txt = (
+            f"LocalLLM ({model_lbl} on port {port}) was started by AI Primer Agent and is currently running.\n\n"
+            "Do you want to shut down the LocalLLM server before closing the application?\n\n"
+            "• Click Yes to stop LocalLLM and close.\n"
+            "• Click No to leave LocalLLM running in the background and close."
+        )
+        if ask_fn is None:
+            try:
+                self.lift()
+                self.focus_force()
+            except Exception:
+                pass
+        confirm = ask_fn if ask_fn is not None else (
+            lambda title, body: messagebox.askyesno(title, body, parent=self)
+        )
+        shut_down = False
+        try:
+            shut_down = bool(confirm("Shut Down LocalLLM Server?", prompt_txt))
+        except Exception:
+            shut_down = False
+        if shut_down:
+            try:
+                if not pllm.stop_portable_llm(root, port=port):
+                    inst.stop_server({"id": "portable_llm"}, root)
+            except Exception:
+                pass
+            self._started_portable_llm = False
+            self._audit_event("llm", "shutdown_local_llm", "ok", {"port": port, "decision": "yes"})
+            return "stopped"
+        self._audit_event("llm", "shutdown_local_llm", "ok", {"port": port, "decision": "no_keep_running"})
+        return "kept_running"
+
+    def _on_close(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if not self._start_hidden and not self._confirm_discard_dirty_task("closing the Hub"):
+            return
+        self._closing = True
+        try:
+            self._closing_event.set()
+        except Exception:
+            pass
+        try:
+            for job_attr in (
+                "_thinking_pulse_job",
+                "_llm_health_poll_job",
+                "_poll_queue_job",
+                "_session_sync_job",
+                "_hb_job",
+                "_hover_after",
+                "_snap_after",
+            ):
+                job_id = getattr(self, job_attr, None)
+                if job_id is not None:
+                    try:
+                        self.after_cancel(job_id)
+                    except Exception:
+                        pass
+                    setattr(self, job_attr, None)
+            if hasattr(self, "cline_embed") and self.cline_embed is not None:
+                try:
+                    self.cline_embed.stop()
+                except Exception:
+                    pass
+            if not self._start_hidden:
+                try:
+                    self._prompt_local_llm_shutdown_on_close()
+                except Exception as ex:
+                    try:
+                        bk.log_error("close_local_llm_prompt", ex, log_dir=self._log_dir)
+                    except Exception:
+                        pass
+            for proc_attr in ("_chat_proc", "_test_proc"):
+                proc = getattr(self, proc_attr, None)
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    setattr(self, proc_attr, None)
+            if not self._start_hidden:
+                try:
+                    self._audit_event("system", "shutdown", "ok")
+                except Exception:
+                    pass
+                try:
+                    bk.stop_auto_router()
+                except Exception:
+                    pass
+                try:
+                    bk.stop_gemini_relay()
+                except Exception:
+                    pass
+            # Release handles & prune session/stale temp folders before PyInstaller removes active _MEI*
+            try:
+                if IDE_ROOT.is_dir():
+                    os.chdir(str(IDE_ROOT))
+            except Exception:
+                pass
+            try:
+                _hp.cleanup_temp_artifacts(include_stale_mei=True)
+            except Exception:
+                pass
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
+        finally:
+            try:
+                self.quit()
+            except Exception:
+                pass
+            try:
+                self.destroy()
+            except Exception:
+                pass
+
+    def _bind_hover(self, widget: tk.Widget, text: str) -> tk.Widget:
+        """Display a plain-English description in the form help bar when hovering any button."""
+        self._hover_tips[widget] = text
+        widget.bind("<Enter>", lambda _e, w=widget: self.help_var.set(self._hover_tips.get(w, self._default_help)), add="+")
+        widget.bind("<Leave>", lambda _e: self.help_var.set(self._default_help), add="+")
+        return widget
+
+    def _apply_monochrome_theme(self) -> None:
+        """Apply strict pure greyscale (R == G == B) palette using 'clam' ttk theme (zero OS color tinting)."""
+        self.configure(bg=UI_BG)
+        self.option_add("*Background", UI_BG)
+        self.option_add("*Foreground", "#000000")
+        style = ttk.Style(self)
+        try:
+            if "clam" in style.theme_names():
+                style.theme_use("clam")
+        except tk.TclError:
+            pass
+        for elem in (
+            ".", "TFrame", "TLabelframe", "TLabelframe.Label", "TLabel",
+            "TCheckbutton", "TRadiobutton", "TMenubutton", "TPanedwindow",
+        ):
+            try:
+                style.configure(elem, background=UI_BG, foreground="#000000")
+            except tk.TclError:
+                pass
+        try:
+            style.configure("TLabelframe", bordercolor="#cccccc", lightcolor="#e6e6e6", darkcolor="#cccccc")
+            style.configure("TEntry", fieldbackground=UI_CARD_BG, foreground="#000000", bordercolor="#bfbfbf")
+            style.map("TEntry", fieldbackground=[("readonly", UI_CARD_BG), ("disabled", BTN_DIS_BG)], foreground=[("readonly", "#000000"), ("disabled", BTN_DIS_FG)])
+            style.configure("TCombobox", fieldbackground=UI_CARD_BG, background=UI_HDR_BG, foreground="#000000", bordercolor="#bfbfbf", arrowcolor="#000000")
+            style.map("TCombobox", fieldbackground=[("readonly", UI_CARD_BG), ("disabled", BTN_DIS_BG)], background=[("active", BTN_EN_ACT)], foreground=[("readonly", "#000000"), ("disabled", BTN_DIS_FG)])
+            style.configure("Treeview", background=UI_CARD_BG, fieldbackground=UI_CARD_BG, foreground="#000000", bordercolor="#cccccc")
+            style.map("Treeview", background=[("selected", "#d9d9d9")], foreground=[("selected", "#000000")])
+            style.configure("Treeview.Heading", background=UI_HDR_BG, foreground="#000000", font=("Segoe UI", 9, "bold"), bordercolor="#cccccc")
+            style.map("Treeview.Heading", background=[("active", BTN_EN_ACT)])
+            style.configure("TButton", background=BTN_EN_BG, foreground="#000000", bordercolor="#bdbdbd")
+            style.map("TButton", background=[("active", BTN_EN_ACT), ("disabled", BTN_DIS_BG)], foreground=[("disabled", BTN_DIS_FG)])
+            style.configure("TScrollbar", background=UI_HDR_BG, troughcolor=UI_BG, bordercolor="#cccccc", arrowcolor="#000000")
+            style.map("TCheckbutton", background=[("active", UI_BG)])
+            style.map("TRadiobutton", background=[("active", UI_BG)])
+        except tk.TclError:
+            pass
+
+    def _px(self, n: int) -> int:
+        return int(round(n * self._dpi_scale))
+
+    def _apply_min_geometry(self) -> None:
+        """Compute minimum & startup geometry (>=60% screen W & H in screen aspect ratio up to 16:9 / 3:2)."""
+        self.update_idletasks()
+        wa_l, wa_t, wa_w, wa_h = bk.get_work_area()
+        scr_w = int(self.winfo_screenwidth() or wa_w)
+        scr_h = int(self.winfo_screenheight() or wa_h)
+        req_ws = [self._console_tab.winfo_reqwidth()] if hasattr(self, "_console_tab") else [920]
+        req_hs = [self._console_tab.winfo_reqheight()] if hasattr(self, "_console_tab") else [720]
+        chrome_w = self._px(36)
+        chrome_h = self._px(72)
+        min_w = min(wa_w - self._px(32), max(self._px(960), max(req_ws, default=920) + chrome_w))
+        min_h = min(wa_h - self._px(32), max(self._px(780), min(max(req_hs, default=720) + chrome_h, wa_h - self._px(60))))
+        init_w, init_h, min_w, min_h = compute_startup_window_size(
+            scr_w, scr_h, wa_w, wa_h, min_w, min_h, pad=self._px(40),
+        )
+        pos_x = wa_l + max(0, (wa_w - init_w) // 2)
+        pos_y = wa_t + max(0, (wa_h - init_h) // 2)
+        self._init_size = (init_w, init_h)
+        self.minsize(min_w, min_h)
+        self.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+
+    def _set_btn_state(
+        self,
+        btn: tk.Button,
+        state: str,
+        bg: str | None = None,
+        fg: str | None = None,
+        tip: str | None = None,
+    ) -> None:
+        """Apply unmistakable enabled vs disabled styling (distinct background + flat relief when disabled)."""
+        if state == "disabled":
+            dbg = bg or BTN_DIS_BG
+            dfg = fg or BTN_DIS_FG
+            sig = ("disabled", dbg, dfg)
+            if getattr(btn, "_last_btn_style", None) != sig:
+                btn._last_btn_style = sig  # type: ignore[attr-defined]
+                btn.configure(
+                    state="disabled", bg=dbg, fg=dfg, disabledforeground=dfg,
+                    relief="flat", cursor="arrow",
+                )
+        else:
+            ebg = bg or BTN_EN_BG
+            efg = fg or BTN_EN_FG
+            sig = ("normal", ebg, efg)
+            if getattr(btn, "_last_btn_style", None) != sig:
+                btn._last_btn_style = sig  # type: ignore[attr-defined]
+                btn.configure(
+                    state="normal", bg=ebg, fg=efg, disabledforeground=BTN_DIS_FG,
+                    relief="raised", cursor="hand2",
+                )
+        if tip is not None:
+            self._hover_tips[btn] = tip
+
+    def _make_sq_btn(
+        self,
+        parent,
+        text: str,
+        command,
+        tip: str,
+        size: int = 60,
+        fill_y: bool = False,
+        bg: str = BTN_EN_BG,
+        fg: str = BTN_EN_FG,
+        activebg: str = BTN_EN_ACT,
+        activefg: str = BTN_EN_FG,
+        state: str = "normal",
+    ) -> tuple[tk.Frame, tk.Button]:
+        """Create a DPI-scaled 3:2 (width:height) action button wrapped in a fixed pixel frame."""
+        bh = max(22, int(round(self._px(size) * 0.80)))
+        bw = int(round(bh * 1.5))
+        wrap = tk.Frame(parent, width=bw, height=bh, bg=UI_BG)
+        wrap.pack_propagate(False)
+        eff_bg = BTN_DIS_BG if (state == "disabled" and bg == BTN_EN_BG) else bg
+        eff_fg = BTN_DIS_FG if (state == "disabled" and fg == BTN_EN_FG) else fg
+        eff_rel = "flat" if state == "disabled" else "raised"
+        eff_cur = "arrow" if state == "disabled" else "hand2"
+        btn = tk.Button(
+            wrap, text=text, command=command,
+            font=("Segoe UI", 8, "bold"), relief=eff_rel, bd=1, cursor=eff_cur,
+            bg=eff_bg, fg=eff_fg, activebackground=activebg, activeforeground=activefg,
+            disabledforeground=eff_fg, state=state, justify="center", wraplength=max(26, bw - 8),
+        )
+        btn.pack(fill="both", expand=True)
+        self._bind_hover(btn, tip)
+        return wrap, btn
+
+    def _make_inline_btn(
+        self,
+        parent,
+        text: str,
+        command,
+        tip: str,
+        width: int = 54,
+        height: int = 22,
+        state: str = "normal",
+    ) -> tuple[tk.Frame, tk.Button]:
+        """Create a compact DPI-scaled horizontal button (width > height) that always fits its full caption."""
+        if not hasattr(self, "_inline_btn_font"):
+            self._inline_btn_font = tkfont.Font(root=self, family="Segoe UI", size=8, weight="bold")
+        eff_w = max(self._px(width), self._inline_btn_font.measure(text) + self._px(16))
+        eff_h = max(self._px(height), self._inline_btn_font.metrics("linespace") + self._px(6))
+        wrap = tk.Frame(parent, width=eff_w, height=eff_h, bg=UI_BG)
+        wrap.pack_propagate(False)
+        eff_bg = BTN_DIS_BG if state == "disabled" else BTN_EN_BG
+        eff_fg = BTN_DIS_FG if state == "disabled" else BTN_EN_FG
+        btn = tk.Button(
+            wrap, text=text, command=command,
+            font=self._inline_btn_font, relief=("flat" if state == "disabled" else "raised"), bd=1,
+            cursor=("arrow" if state == "disabled" else "hand2"),
+            bg=eff_bg, fg=eff_fg, activebackground=BTN_EN_ACT, activeforeground="#000000",
+            disabledforeground=BTN_DIS_FG, state=state,
+        )
+        btn.pack(fill="both", expand=True)
+        self._bind_hover(btn, tip)
+        return wrap, btn
+
+    def _build_help_bar(self) -> None:
+        bar = tk.Frame(self, bg=UI_BAR_BG, bd=1, relief="sunken", padx=8, pady=3)
+        bar.pack(fill="x", side="bottom", padx=8, pady=(0, 6))
+        tk.Label(bar, text="Help:", bg=UI_BAR_BG, fg="#000000", font=("Segoe UI", 8, "bold")).pack(side="left")
+        tk.Label(bar, textvariable=self.help_var, bg=UI_BAR_BG, fg="#000000",
+                 font=("Segoe UI", 8), anchor="w").pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+    def _build_console_tab(self) -> None:
+        tab = ttk.Frame(self._main_host, padding=4)
+        tab.pack(fill="both", expand=True)
+        self._console_tab = tab
+        installed_agents = bk.get_installed_agents() or ["(None Installed)"]
+        self.agent_var = tk.StringVar(value=installed_agents[0])
+        self._top_panels_hidden: bool = False
+        self._saved_top_heights: tuple[int, int] = (self._px(48), self._px(138))
+        self._drag_sash_idx: int | None = None
+        self._act_fixed_h: int = self._px(50)
+        self._console_active_inline: tk.Widget | None = None
+        self._active_skills: list[dict] = []
+
+        # Row 1 (always visible above Active Workspace): LLM + Web Search + Uniform Action Buttons
+        llm_bar = ttk.Frame(tab)
+        llm_bar.pack(fill="x", pady=(0, 3))
+
+        if not hasattr(self, "_inline_btn_font"):
+            self._inline_btn_font = tkfont.Font(root=self, family="Segoe UI", size=8, weight="bold")
+        _row_caps = ("Open Project", "Open in Cline", "Project Explorer", "New Task", "New Cline Session")
+        _uni_w = max(self._px(116), max(self._inline_btn_font.measure(c) for c in _row_caps) + self._px(20))
+        _uni_h = max(self._px(28), self._inline_btn_font.metrics("linespace") + self._px(10))
+        self._console_btn_size = (_uni_w, _uni_h)
+
+        def _make_uniform_console_btn(parent, label: str, cmd, tip: str, *, state: str = "normal") -> tuple[tk.Frame, tk.Button]:
+            wrap = tk.Frame(parent, width=_uni_w, height=_uni_h, bg=UI_BG)
+            wrap.pack_propagate(False)
+            eff_bg = BTN_DIS_BG if state == "disabled" else BTN_EN_BG
+            eff_fg = BTN_DIS_FG if state == "disabled" else BTN_EN_FG
+            btn = tk.Button(
+                wrap, text=label, command=cmd,
+                font=self._inline_btn_font, relief=("flat" if state == "disabled" else "raised"), bd=1,
+                cursor=("arrow" if state == "disabled" else "hand2"),
+                bg=eff_bg, fg=eff_fg, activebackground=BTN_EN_ACT, activeforeground=BTN_EN_FG,
+                disabledforeground=BTN_DIS_FG, state=state,
+            )
+            btn.pack(fill="both", expand=True)
+            self._bind_hover(btn, tip)
+            return wrap, btn
+
+        self.console_right_btns = ttk.Frame(llm_bar)
+        self.console_right_btns.pack(side="right", anchor="center", padx=(8, 0))
+        self.console_toolbar_btns: list[tk.Button] = []
+
+        self._open_close_wrap, self.open_close_project_btn = _make_uniform_console_btn(
+            self.console_right_btns, "Open Project", self._open_project_dialog,
+            "Select a folder: auto-loads an existing Project or opens the New Project & Workspace setup form.",
+        )
+        self._open_close_wrap.pack(side="left", anchor="center", padx=(4, 0))
+        self.open_project_btn = self.open_close_project_btn
+        self.console_toolbar_btns.append(self.open_close_project_btn)
+
+        self._launch_cline_wrap, self.launch_cline_btn = _make_uniform_console_btn(
+            self.console_right_btns, "Project Explorer", self._open_cline_from_console_btn,
+            "Open Project Explorer to inspect or configure Workspace, Project, Tasks, and Errors/Enhancements.",
+            state="normal",
+        )
+        self._launch_cline_wrap.pack(side="left", anchor="center", padx=(4, 0))
+        self.console_setup_btn = self.launch_cline_btn
+        self.console_toolbar_btns.append(self.launch_cline_btn)
+
+        self._new_task_wrap, self.console_new_task_btn = _make_uniform_console_btn(
+            self.console_right_btns, "New Task", self._new_task_dialog,
+            "Create a new Task and optionally add extra Project Types (auto-supplements Cline skills, tools & rules).",
+        )
+        self.new_task_btn = self.console_new_task_btn
+        self.console_playbook_btn = self.console_new_task_btn
+        self.console_toolbar_btns.append(self.console_new_task_btn)
+
+        self._clear_history_wrap, self.clear_history_btn = _make_uniform_console_btn(
+            self.console_right_btns, "New Cline Session", self.clear_console_history,
+            "Archive the current conversation and start a fresh Cline session.",
+        )
+        self.new_cline_session_btn = self.clear_history_btn
+        self.console_toolbar_btns.append(self.clear_history_btn)
+
+        left_ctrl = ttk.Frame(llm_bar)
+        left_ctrl.pack(side="left", fill="x", expand=True, anchor="center", pady=2)
+        ttk.Label(left_ctrl, text="LLM:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.llm_choice_var = tk.StringVar(value="Auto Select")
+        self.llm_cb = ttk.Menubutton(left_ctrl, textvariable=self.llm_choice_var, width=18)
+        self.llm_menu = tk.Menu(self.llm_cb, tearoff=False)
+        self.llm_cb.configure(menu=self.llm_menu)
+        self.llm_cb.pack(side="left", padx=(4, 10))
+        self._bind_hover(self.llm_cb, "Select 'Auto Select' or pick specific AI models.")
+
+        self.web_var = tk.BooleanVar(value=True)
+        self.web_search_lbl = ttk.Label(left_ctrl, text="Web Search:", font=("Segoe UI", 9, "bold"), cursor="hand2")
+        self.web_search_lbl.pack(side="left")
+        self.web_search_switch = ToggleSwitch(
+            left_ctrl, variable=self.web_var, command=self._toggle_web_search,
+            width=self._px(38), height=self._px(20),
+        )
+        self.web_search_switch.pack(side="left", padx=(4, 0))
+        self.web_search_lbl.bind("<Button-1>", lambda _e: self.web_search_switch._on_click())
+        self._bind_hover(self.web_search_lbl, "Toggle internet Web Search On or Off.")
+        self._bind_hover(self.web_search_switch, "Toggle internet Web Search On or Off.")
+
+        # Show Thinking toggle right next to Web Search (default On = show full detailed thinking; Off = hide verbose reasoning while keeping Thinking... progress)
+        self.show_thinking_var = tk.BooleanVar(value=bk.get_show_thinking_enabled(db_path=self._db_path))
+        self.show_thinking_lbl = ttk.Label(left_ctrl, text="Show Thinking:", font=("Segoe UI", 9, "bold"), cursor="hand2")
+        self.show_thinking_lbl.pack(side="left", padx=(12, 0))
+        self.show_thinking_switch = ToggleSwitch(
+            left_ctrl, variable=self.show_thinking_var, command=self._toggle_show_thinking,
+            width=self._px(38), height=self._px(20),
+        )
+        self.show_thinking_switch.pack(side="left", padx=(4, 0))
+        self.show_thinking_lbl.bind("<Button-1>", lambda _e: self.show_thinking_switch._on_click())
+        think_tip = "On (default): show Cline's full detailed thinking. Off: hide detailed thinking blocks while keeping a live pulsing Thinking... progress indicator."
+        self._bind_hover(self.show_thinking_lbl, think_tip)
+        self._bind_hover(self.show_thinking_switch, think_tip)
+
+        # Cline Plan / Act slider switch right next to Show Thinking (Left=Plan green default on startup, Right=Act amber; synced to global-settings.json)
+        _, disk_mt = bk.read_cline_global_mode()
+        self._cline_mode_file_mtime = disk_mt
+        init_mode = "Plan"
+        self._syncing_cline_mode = False
+        self.mode_var = tk.StringVar(value=init_mode)
+        self.cline_mode_act_var = tk.BooleanVar(value=False)
+        self.cline_mode_plan_lbl = tk.Label(
+            left_ctrl, text="Plan", width=4, anchor="e", bg=UI_BG, fg="#1e7a46",
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+        )
+        self.cline_mode_plan_lbl.pack(side="left", padx=(14, 0))
+        self.cline_mode_switch = ToggleSwitch(
+            left_ctrl, variable=self.cline_mode_act_var, command=self._toggle_cline_mode,
+            width=self._px(38), height=self._px(20),
+            on_color="#d97706", off_color="#1e7a46",
+        )
+        self.cline_mode_switch.pack(side="left", padx=(4, 4))
+        self.cline_mode_act_lbl = tk.Label(
+            left_ctrl, text="Act", width=3, anchor="w", bg=UI_BG, fg=BRAG_STATUS_FG["amber"],
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+        )
+        self.cline_mode_act_lbl.pack(side="left")
+        self.cline_mode_plan_lbl.bind("<Button-1>", lambda _e: self._set_cline_mode("Plan", send_key=True))
+        self.cline_mode_act_lbl.bind("<Button-1>", lambda _e: self._set_cline_mode("Act", send_key=True))
+        self.mode_var.trace_add("write", lambda *_a: self._on_mode_var_changed())
+        self._sync_cline_mode_labels()
+        mode_tip = (
+            "Toggle Cline mode between Plan (read-only analysis & planning) and Act (execute edits & commands). "
+            "Syncs live with the embedded Cline terminal (Tab) and persists across sessions."
+        )
+        self._bind_hover(self.cline_mode_plan_lbl, mode_tip)
+        self._bind_hover(self.cline_mode_switch, mode_tip)
+        self._bind_hover(self.cline_mode_act_lbl, mode_tip)
+
+        self.thinking_progress_var = tk.StringVar(value="")
+        self.thinking_progress_lbl = tk.Label(
+            left_ctrl, textvariable=self.thinking_progress_var,
+            bg=UI_BG, fg="#0c2d57", font=("Segoe UI", 10, "bold"), anchor="w", padx=8, pady=1,
+        )
+        self.thinking_progress_lbl.pack(side="left", padx=(10, 0))
+        self._bind_hover(self.thinking_progress_lbl, "Live AI reasoning progress indicator (pulsing deep navy/royal blue while Cline is thinking).")
+
+        # Inline overlay host inside Console parent panel (zero floating forms)
+        self._console_inline_host = ttk.Frame(tab)
+
+        # Vertical splitter (Active Workspace, Embedded Cline)
+        self.console_paned = tk.PanedWindow(tab, orient="vertical", sashwidth=6, sashrelief="raised", bg=UI_SASH_BG)
+        self.console_paned.pack(fill="both", expand=True)
+
+        # Compatibility container (kept unmounted)
+        self.console_top_panel = ttk.Frame(tab)
+        self.wp_bar = ttk.Frame(self.console_top_panel)
+
+        # Pane 0: Full-width collapsible Active Project header + Project root row & LLMs below
+        self.ctx_box = ttk.Frame(self.console_paned, relief="groove", borderwidth=1)
+        ctx_box = self.ctx_box
+        ctx_hdr_bar = tk.Frame(ctx_box, bg=UI_HDR_BG, bd=1, relief="groove")
+        ctx_hdr_bar.pack(fill="x")
+        self.ctx_hdr = tk.Label(
+            ctx_hdr_bar,
+            text="Active Project",
+            bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 9, "bold"), anchor="w", padx=8, pady=2,
+        )
+        self.ctx_hdr.pack(side="left")
+        self.ctx_status_lbl = tk.Label(
+            ctx_hdr_bar, text="Green", bg=UI_HDR_BG, fg=BRAG_STATUS_FG["green"],
+            font=("Segoe UI", 9, "bold"), anchor="w", padx=6, pady=2,
+        )
+        self.ctx_status_lbl.pack(side="left")
+        self.ctx_ws_info_var = tk.StringVar(value="|  (No Project)  |  localhost (127.0.0.1)")
+        self.ctx_ws_info_lbl = tk.Label(
+            ctx_hdr_bar, textvariable=self.ctx_ws_info_var, bg=UI_HDR_BG, fg="#1f2937",
+            font=("Segoe UI", 9), anchor="w", padx=4, pady=2,
+        )
+        self.ctx_ws_info_lbl.pack(side="left")
+        # Kept as internal StringVar for diagnostics/logging only (LLM list is rendered in the pane below, NOT duplicated in the header)
+        self.ctx_active_llm_var = tk.StringVar(value="")
+        self._bind_hover(
+            self.ctx_ws_info_lbl,
+            "Active Project name, Project Type, and active Service:Port (or URL for WordPress & Websites).",
+        )
+        ctx_hdr_r = tk.Frame(ctx_hdr_bar, bg=UI_HDR_BG)
+        ctx_hdr_r.pack(side="right", padx=6, pady=1)
+        self.ctx_more_lbl = tk.Label(
+            ctx_hdr_r, text="", bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 8, "bold"),
+            padx=4, pady=1, anchor="e",
+        )
+        self._ctx_more_shown: bool | None = None
+        self.ctx_more_lbl.pack(side="left", padx=(0, 2))
+        self.ctx_more_lbl.bind("<Button-1>", self._on_ctx_more_click)
+        self._bind_hover(self.ctx_more_lbl, "More items are hidden below — scroll or click to view.")
+        self.led_chk_btn = None
+        self._bind_hover(self.ctx_hdr, "Active Workspace status (Green=Ready | Amber=Warning | Red=Offline).")
+        self._bind_hover(self.ctx_status_lbl, "Overall workspace status (Green=Ready | Amber=Warning | Red=Offline).")
+        self.ctx_hdr_bar = ctx_hdr_bar
+        self.ctx_hdr_r = ctx_hdr_r
+        self.active_skills_var = tk.StringVar(value="")
+        self.active_skills_lbl = tk.Label(ctx_box, textvariable=self.active_skills_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w", padx=8, pady=1)
+        self.ctx_body = ttk.Frame(ctx_box, padding=(4, 4, 4, 2))
+        self.ctx_body.pack(fill="both", expand=True)
+        ctx_body = self.ctx_body
+
+        list_wrap = tk.Frame(ctx_body, bg="#ffffff", bd=1, relief="sunken")
+        list_wrap.pack(fill="both", expand=True)
+        self.ctx_canvas = tk.Canvas(list_wrap, bg="#ffffff", highlightthickness=0, height=self._px(84))
+        ctx_sb = ttk.Scrollbar(list_wrap, orient="vertical", command=self.ctx_canvas.yview)
+        self.ctx_list_frame = tk.Frame(self.ctx_canvas, bg="#ffffff", padx=6, pady=4)
+        self._ctx_win_id = self.ctx_canvas.create_window((0, 0), window=self.ctx_list_frame, anchor="nw")
+
+        def _on_ctx_yscroll(first: str, last: str) -> None:
+            ctx_sb.set(first, last)
+            self._update_ctx_more_indicator()
+
+        self.ctx_canvas.configure(yscrollcommand=_on_ctx_yscroll)
+        self.ctx_canvas.pack(side="left", fill="both", expand=True)
+        ctx_sb.pack(side="right", fill="y")
+        self.ctx_list_frame.bind(
+            "<Configure>",
+            lambda _e: (
+                self.ctx_canvas.configure(scrollregion=self.ctx_canvas.bbox("all")),
+                self._update_ctx_more_indicator(),
+            ),
+        )
+        self.ctx_canvas.bind(
+            "<Configure>",
+            lambda e: (
+                self.ctx_canvas.itemconfigure(self._ctx_win_id, width=e.width),
+                self._update_ctx_more_indicator(),
+            ),
+        )
+        # Compact bottom-right up/down collapse icon button inside Active Workspace (Item #2)
+        self.ctx_foot_bar = tk.Frame(ctx_body, bg=UI_BG)
+        self.ctx_foot_bar.pack(fill="x", pady=(2, 0))
+        self.toggle_panels_btn = tk.Button(
+            self.ctx_foot_bar, text="\u25b2", command=self._toggle_console_top_panels,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, activeforeground=BTN_EN_FG,
+            width=3, padx=2, pady=0,
+        )
+        self.toggle_panels_btn.pack(side="right")
+        self._bind_hover(self.toggle_panels_btn, "Collapse the Active Workspace panel.")
+
+        self._ctx_restore_btn = tk.Button(
+            ctx_hdr_r, text="\u25bc", command=self._toggle_console_top_panels,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, activeforeground=BTN_EN_FG,
+            width=3, padx=2, pady=0,
+        )
+        self._bind_hover(self._ctx_restore_btn, "Expand the Active Workspace panel.")
+
+        self._led_rows: dict[str, tuple[tk.Canvas, int, tk.Label]] = {}
+        self.console_paned.add(self.ctx_box, minsize=0, height=self._px(112), stretch="never")
+
+        # Pane 2: Embedded Cline Interactive Console (with Direct Chat / Transcript fallback)
+        self.resp_box = ttk.Frame(self.console_paned)
+        self.cline_embed = ecl.EmbeddedClineHost(
+            self.resp_box,
+            command_builder=self._build_embedded_cline_cmd,
+            on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
+            hover_binder=self._bind_hover,
+            logs_dir_provider=self._get_cline_logs_dir,
+            root_logs_dir_provider=lambda: IDE_ROOT / "Logs",
+            context_provider=self._get_cline_capture_context,
+            headless=self._start_hidden,
+        )
+        self.chat_out = scrolledtext.ScrolledText(
+            self.resp_box, state="disabled", wrap="word", font=("Segoe UI", 10), bg=UI_CARD_BG, fg="#000000",
+        )
+        self.chat_out.tag_config("user", foreground="#000000", font=("Segoe UI", 10, "bold"))
+        self.chat_out.tag_config("cline", foreground="#000000", font=("Segoe UI", 10, "bold"))
+        self.chat_out.tag_config("err", foreground=BRAG_STATUS_FG["red"], font=("Segoe UI", 10, "bold"))
+        self.chat_out.tag_config("diag", foreground="#000000", font=("Segoe UI", 10, "bold"))
+        self.console_paned.add(self.resp_box, minsize=self._px(120), stretch="always")
+
+        # Pane 3: Fixed-Height Live Activity Pane (shown only in non-embedded modes e.g. Direct Chat)
+        self.act_bar = tk.Frame(self.console_paned, bg=UI_BAR_BG, bd=1, relief="sunken", padx=6, pady=3)
+        self.activity_var = tk.StringVar(value="Idle - Ready")
+        w_stop, self.stop_btn = self._make_sq_btn(
+            self.act_bar, "Clear", self._on_cancel_or_clear,
+            "Disabled: no AI request is running and both Response and Send panels are empty.",
+            size=38, state="disabled",
+        )
+        self.cancel_clear_btn = self.stop_btn
+        w_stop.pack(side="right", anchor="center")
+        tk.Label(self.act_bar, text="Activity:", bg=UI_BAR_BG, fg="#000000", font=("Segoe UI", 9, "bold")).pack(side="left")
+        tk.Label(self.act_bar, textvariable=self.activity_var, bg=UI_BAR_BG, fg="#000000",
+                 font=("Consolas", 9), anchor="w").pack(side="left", fill="both", expand=True, padx=6)
+
+        # Pane 4: User Input Pane (shown only in non-embedded modes e.g. Direct Chat)
+        self.inp_box = ttk.Frame(self.console_paned, padding=(0, 2, 0, 0))
+        w_send, self.send_btn = self._make_sq_btn(
+            self.inp_box, "Send", self._send_chat,
+            "Send your instruction to the active AI agent (Enter; Shift+Enter for newline; enabled only when ready and input is non-empty).",
+            size=72, state="disabled",
+        )
+        w_send.pack(side="right", anchor="center")
+        self.chat_in = tk.Text(self.inp_box, height=4, wrap="word", font=("Segoe UI", 10), bg="#ffffff", fg="#000000", insertbackground="#000000")
+        self.chat_in.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        self.chat_in.bind("<Return>", self._on_chat_in_return)
+        self.chat_in.bind("<KP_Enter>", self._on_chat_in_return)
+        self.chat_in.bind("<KeyRelease>", self._on_input_change)
+        self.chat_in.bind("<<Paste>>", lambda _e: self.after(10, self._on_input_change))
+        self.chat_in.bind("<<Cut>>", lambda _e: self.after(10, self._on_input_change))
+        self._sync_console_view_mode(launch_cline=False)
+
+        # Keep Activity bar fixed height when dragging splitters above or below it
+        self.console_paned.bind("<ButtonPress-1>", self._on_console_sash_press)
+        self.console_paned.bind("<B1-Motion>", self._on_console_sash_drag)
+        self.console_paned.bind("<ButtonRelease-1>", self._on_console_sash_release)
+
+    def _on_chat_in_return(self, event: tk.Event) -> str | None:
+        """Send on plain Enter (Shift+Enter inserts a newline)."""
+        if event.state & 0x0001:  # Shift held -> allow newline
+            return None
+        self._send_chat()
+        return "break"
+
+    def _on_ctx_more_click(self, _event=None) -> None:
+        if hasattr(self, "ctx_canvas"):
+            self.ctx_canvas.yview_scroll(2, "units")
+            self._update_ctx_more_indicator()
+
+    def _update_ctx_more_indicator(self) -> None:
+        """Show 'More ▼' at bottom-right of Active Workspace whenever items are hidden below the viewport."""
+        if not hasattr(self, "ctx_more_lbl") or not hasattr(self, "ctx_canvas"):
+            return
+        try:
+            req_h = self.ctx_list_frame.winfo_reqheight()
+            vis_h = self.ctx_canvas.winfo_height()
+            if vis_h <= 1:
+                vis_h = self.ctx_canvas.winfo_reqheight()
+            _top, bot = self.ctx_canvas.yview()
+            has_hidden = (req_h > vis_h + 2) and (bot < 0.995)
+            if has_hidden == self._ctx_more_shown:
+                return
+            self._ctx_more_shown = has_hidden
+            if has_hidden:
+                self.ctx_more_lbl.configure(text="More \u25bc", bg=UI_HDR_BG, fg="#000000", cursor="hand2")
+            else:
+                self.ctx_more_lbl.configure(text="", bg=UI_HDR_BG, cursor="arrow")
+        except tk.TclError:
+            pass
+
+    def _autosize_ctx_box(self, max_items: int = 8) -> int:
+        """Size Active Workspace pane to display all listed items up to max_items (default 8)."""
+        if not hasattr(self, "ctx_box") or not hasattr(self, "ctx_list_frame"):
+            return 0
+        self.ctx_list_frame.update_idletasks()
+        self.ctx_hdr.update_idletasks()
+        rows = self.ctx_list_frame.winfo_children()
+        vis_n = min(len(rows), max(1, int(max_items)))
+        row_h_sum = 0
+        for r in rows[:vis_n]:
+            rh = max(r.winfo_reqheight() + 2, self._px(24))
+            row_h_sum += rh
+        list_pad = 12
+        hdr_h = max(self.ctx_hdr.winfo_reqheight(), self._px(22))
+        sk_h = self.active_skills_lbl.winfo_reqheight() if hasattr(self, "active_skills_lbl") else 0
+        chrome_h = hdr_h + sk_h + 16
+        min_btn_h = chrome_h + self._px(72)
+        target_h = max(min_btn_h, chrome_h + row_h_sum + list_pad)
+        self._saved_top_heights = (self._top_panel_max_h(), target_h)
+        if not self._top_panels_hidden and not self._workspace_hidden and str(self.ctx_box) in self._pane_names():
+            self.console_paned.paneconfigure(self.ctx_box, height=target_h)
+        self.after_idle(self._update_ctx_more_indicator)
+        return target_h
+
+    def _pane_names(self) -> list[str]:
+        return [str(p) for p in self.console_paned.panes()]
+
+    def _top_panel_max_h(self) -> int:
+        """Exact natural height required to fit all visible controls in the Console top panel."""
+        self.console_top_panel.update_idletasks()
+        return max(40, self.console_top_panel.winfo_reqheight() + 2)
+
+    def move_top_panel_splitter(self, target_y: int) -> None:
+        """Clamp the Project controls panel sash between 0 (hidden) and its exact control height."""
+        panes = self._pane_names()
+        key = str(self.console_top_panel)
+        if not panes or key not in panes:
+            return
+        idx = panes.index(key)
+        sash_w = int(self.console_paned.cget("sashwidth") or 6)
+        base_y = (self.console_paned.sash_coord(idx - 1)[1] + sash_w) if idx > 0 else 0
+        clamped = max(0, min(int(target_y), self._top_panel_max_h()))
+        self.console_paned.paneconfigure(self.console_top_panel, height="")
+        self.console_paned.sash_place(idx, 0, base_y + clamped)
+
+    def _select_preferred_hub_llm_slot(self) -> dict | None:
+        """Select the Hub's active LLM slot strictly from SQLite llm_slots (respecting Console selection & LLM 1 -> 2 -> 3 ladder)."""
+        selected_nums = set(self.get_selected_llm_slots()) if hasattr(self, "get_selected_llm_slots") else set()
+        slots = sorted(self._llm_slots or [], key=lambda x: int(x.get("slot", 9)))
+        pool = [s for s in slots if (not selected_nums or int(s.get("slot", 0)) in selected_nums) and s.get("enabled")]
+        if not pool:
+            pool = [s for s in slots if s.get("enabled")] or slots
+        # Prefer first ONLINE & REACHABLE slot (server online AND model available) in strict LLM 1 -> LLM 2 -> LLM 3 order
+        for s in pool:
+            sn = int(s.get("slot", 0))
+            if self._llm_slot_health_mode(sn) == "online" and (s.get("model") or "").strip():
+                return s
+        # Fallback: first configured slot in pool (LLM 1 first) only before probes complete
+        for s in pool:
+            if s.get("model") or s.get("base_url") or s.get("provider") == "gemini":
+                return s
+        return pool[0] if pool else None
+
+    def _expand_local_llm_context_for_router(self, slot: dict, required_tokens: int) -> tuple[bool, int, str]:
+        """Auto-Router Option A callback: expand managed LocalLLM context window, sync SQLite & UI cleanly."""
+        root = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+        ok, new_ctx, msg = pllm.expand_portable_llm_context(
+            root, slot, int(required_tokens or 0),
+            on_status=lambda m: self._q.put(("act", m)),
+        )
+        if ok and new_ctx > 0:
+            self._started_portable_llm = True
+            snum = int(slot.get("slot") or 0)
+            bk.set_live_slot_context(snum, new_ctx)
+            try:
+                saved = bk.save_llm_slot(
+                    snum,
+                    str(slot.get("name") or f"LLM {snum}"),
+                    str(slot.get("tier") or "Local"),
+                    str(slot.get("provider") or "openai"),
+                    str(slot.get("base_url") or ""),
+                    str(slot.get("model") or ""),
+                    int(new_ctx),
+                    int(slot.get("max_tokens") or 16384),
+                    bool(slot.get("enabled", 1)),
+                    db_path=self._db_path,
+                )
+                self._llm_slots = [saved if int(x["slot"]) == snum else x for x in self._llm_slots]
+            except Exception:
+                pass
+            self._q.put(("act", msg))
+        return ok, new_ctx, msg
+
+    def _confirm_auto_router_switch(self, req: dict) -> bool:
+        """Ask user permission on the Tk main thread before AutoSelect switches LLM Server / Model."""
+        if getattr(self, "_closing", False):
+            return False
+        if self._start_hidden:
+            return True
+        from_lbl = f"LLM {req.get('from_slot', '')}: {req.get('from_name', '')} ({req.get('from_model', '')})"
+        to_lbl = f"LLM {req.get('to_slot', '')}: {req.get('to_name', '')} ({req.get('to_model', '')})"
+        why = str(req.get("reason") or "Auto Select recommends switching LLM server/model.").strip()
+        urgency = "necessary" if req.get("is_mandatory") else "recommended"
+        msg = (
+            f"Auto Select wants to switch LLM Server / Model ({urgency}):\n\n"
+            f"Current:  {from_lbl}\n"
+            f"Proposed: {to_lbl}\n\n"
+            f"Why: {why}\n\n"
+            f"Allow switching to {req.get('to_name', 'proposed LLM')} ({req.get('to_model', '')})?"
+        )
+        ev = threading.Event()
+        ans = [False]
+
+        def _ask() -> None:
+            try:
+                ans[0] = bool(messagebox.askyesno("Confirm LLM Switch — Auto Select", msg, parent=self))
+            except Exception:
+                ans[0] = False
+            finally:
+                ev.set()
+
+        try:
+            self.after(0, _ask)
+            ev.wait(timeout=120.0)
+        except Exception:
+            return False
+        return bool(ans[0])
+
+    def _confirm_thinking_loop_stop(self, info: dict) -> bool:
+        """Ask user intervention on the Tk main thread ONLY when the LLM's thinking is actually looping."""
+        if getattr(self, "_closing", False):
+            return True
+        if self._start_hidden:
+            return True
+        slot_lbl = f"LLM {info.get('slot', '')} ({info.get('model', '')})"
+        why = str(info.get("reason") or "Repetitive thinking loop detected").strip()
+        exc = str(info.get("excerpt") or "").strip()
+        exc_blk = f"\nRepeating excerpt:\n\"{exc}\"\n" if exc else ""
+        msg = (
+            f"{slot_lbl} appears to be looping in its thinking:\n\n"
+            f"Reason: {why}\n"
+            f"{exc_blk}\n"
+            "Do you want to stop generation now so you can redirect or clarify?\n\n"
+            "• Click Yes to stop generation now.\n"
+            "• Click No to let the LLM keep thinking."
+        )
+        ev = threading.Event()
+        ans = [False]
+
+        def _ask() -> None:
+            try:
+                ans[0] = bool(messagebox.askyesno("LLM Thinking Loop Detected", msg, parent=self))
+            except Exception:
+                ans[0] = False
+            finally:
+                ev.set()
+
+        try:
+            self.after(0, _ask)
+            ev.wait(timeout=120.0)
+        except Exception:
+            return False
+        return bool(ans[0])
+
+    def _ensure_auto_router(self):
+        """Start/refresh the in-process loopback OpenAI-compatible Auto-Router proxy for per-turn Cline routing & thinking filter."""
+        try:
+            self._auto_router = bk.start_auto_router(
+                slots_provider=lambda: list(self._llm_slots or []),
+                states_provider=lambda: dict(self._llm_slot_states or {}),
+                vault_path=self._vault_path,
+                on_route=lambda info: self._q.put(("auto_route_hit", info)),
+                show_thinking_provider=lambda: bool(self.show_thinking_var.get()) if hasattr(self, "show_thinking_var") else True,
+                selected_slots_provider=lambda: (None if self._llm_auto_var.get() else (self.get_selected_llm_slots() or None)),
+                on_thinking_progress=lambda info: self._q.put(("thinking_progress", info)),
+                on_exchange=lambda rec: self._q.put(("auto_route_exchange", rec)),
+                local_ctx_expander=self._expand_local_llm_context_for_router,
+                on_status=lambda msg: self._q.put(("act", msg)),
+                on_confirm_switch=self._confirm_auto_router_switch,
+                is_auto_select_provider=lambda: bool(self._llm_auto_var.get()),
+                on_confirm_loop_stop=self._confirm_thinking_loop_stop,
+            )
+        except Exception:
+            self._auto_router = None
+        return getattr(self, "_auto_router", None)
+
+    def _use_auto_router_for_cline(self) -> bool:
+        """Route Embedded Cline through the local loopback proxy whenever active (supports Auto-Select, single-slot & Show Thinking filter)."""
+        rtr = getattr(self, "_auto_router", None)
+        if rtr is None or not getattr(rtr, "is_running", False):
+            return False
+        enabled = [s for s in (self._llm_slots or []) if s.get("enabled", 1) and (s.get("model") or "").strip()]
+        return len(enabled) >= 1
+
+    def _toggle_show_thinking(self) -> None:
+        show = bool(self.show_thinking_var.get())
+        bk.set_show_thinking_enabled(show, db_path=self._db_path)
+        msg = (
+            "Show Thinking: ON — Cline will display detailed model thinking blocks."
+            if show else
+            "Show Thinking: OFF — Detailed thinking hidden; pulsing Thinking... progress indicator stays active."
+        )
+        if hasattr(self, "help_var"):
+            self.help_var.set(msg)
+        if hasattr(self, "activity_var"):
+            self.activity_var.set(msg)
+
+    def _sync_cline_mode_labels(self) -> None:
+        """Highlight the active side (Plan=Green or Act=Amber) on the Plan/Act slider without redundant redraws."""
+        is_act = bool(self.cline_mode_act_var.get()) if hasattr(self, "cline_mode_act_var") else True
+        if hasattr(self, "cline_mode_plan_lbl"):
+            want_p = ("#1e7a46", "bold") if not is_act else ("#6c757d", "normal")
+            if getattr(self.cline_mode_plan_lbl, "_last_lbl_st", None) != want_p:
+                self.cline_mode_plan_lbl._last_lbl_st = want_p  # type: ignore[attr-defined]
+                self.cline_mode_plan_lbl.configure(fg=want_p[0], font=("Segoe UI", 9, want_p[1]))
+        if hasattr(self, "cline_mode_act_lbl"):
+            want_a = (BRAG_STATUS_FG["amber"], "bold") if is_act else ("#6c757d", "normal")
+            if getattr(self.cline_mode_act_lbl, "_last_lbl_st", None) != want_a:
+                self.cline_mode_act_lbl._last_lbl_st = want_a  # type: ignore[attr-defined]
+                self.cline_mode_act_lbl.configure(fg=want_a[0], font=("Segoe UI", 9, want_a[1]))
+
+    def _on_mode_var_changed(self) -> None:
+        if getattr(self, "_syncing_cline_mode", False):
+            return
+        want_act = (self.mode_var.get().strip().lower() != "plan")
+        self._syncing_cline_mode = True
+        try:
+            if hasattr(self, "cline_mode_act_var") and bool(self.cline_mode_act_var.get()) != want_act:
+                self.cline_mode_act_var.set(want_act)
+            self._sync_cline_mode_labels()
+        finally:
+            self._syncing_cline_mode = False
+
+    def _sync_cline_mode_from_disk(self, *, data_dir: Path | None = None, force: bool = False) -> str | None:
+        """Keep the Plan/Act slider synced to Cline CLI's actual mode in settings/global-settings.json (e.g. Tab inside TUI)."""
+        disk_mode, mt = bk.read_cline_global_mode(data_dir=data_dir)
+        if not force and mt <= getattr(self, "_cline_mode_file_mtime", 0.0):
+            return None
+        self._cline_mode_file_mtime = mt
+        if disk_mode not in ("Plan", "Act"):
+            return None
+        cur = "Plan" if (self.mode_var.get().strip().lower() == "plan") else "Act"
+        if disk_mode == cur:
+            return disk_mode
+        self._syncing_cline_mode = True
+        try:
+            self.mode_var.set(disk_mode)
+            if hasattr(self, "cline_mode_act_var") and bool(self.cline_mode_act_var.get()) != (disk_mode == "Act"):
+                self.cline_mode_act_var.set(disk_mode == "Act")
+            self._sync_cline_mode_labels()
+        finally:
+            self._syncing_cline_mode = False
+        return disk_mode
+
+    def _set_cline_mode(self, mode: str, *, send_key: bool = True, data_dir: Path | None = None) -> str:
+        """Switch Cline between Plan and Act mode, persist in global-settings.json + SQLite, and sync live with Embedded Cline (Tab)."""
+        norm = "Plan" if str(mode or "").strip().lower() == "plan" else "Act"
+        disk_before, _mt_b = bk.read_cline_global_mode(data_dir=data_dir)
+        prev = disk_before if disk_before in ("Plan", "Act") else ("Plan" if (self.mode_var.get().strip().lower() == "plan") else "Act")
+        changed = (norm != prev)
+        self._syncing_cline_mode = True
+        try:
+            self.mode_var.set(norm)
+            if hasattr(self, "cline_mode_act_var") and bool(self.cline_mode_act_var.get()) != (norm == "Act"):
+                self.cline_mode_act_var.set(norm == "Act")
+            self._sync_cline_mode_labels()
+        finally:
+            self._syncing_cline_mode = False
+        bk.set_cline_mode(norm, db_path=self._db_path, data_dir=data_dir)
+        _, new_mt = bk.read_cline_global_mode(data_dir=data_dir)
+        self._cline_mode_file_mtime = max(float(getattr(self, "_cline_mode_file_mtime", 0.0)), new_mt)
+        sent = False
+        if send_key and changed and hasattr(self, "cline_embed") and self.cline_embed is not None:
+            sent = bool(self.cline_embed.send_toggle_mode_key())
+        msg = (
+            f"Cline Mode: {norm} ({'read-only planning' if norm == 'Plan' else 'execution enabled'})"
+            + (" — synced live with Embedded Cline." if sent else ".")
+        )
+        if hasattr(self, "help_var"):
+            self.help_var.set(msg)
+        if hasattr(self, "activity_var"):
+            self.activity_var.set(msg)
+        return norm
+
+    def _toggle_cline_mode(self) -> None:
+        """Handle clicks on the Plan/Act ToggleSwitch."""
+        if getattr(self, "_syncing_cline_mode", False):
+            return
+        norm = "Act" if bool(self.cline_mode_act_var.get()) else "Plan"
+        self._set_cline_mode(norm, send_key=True)
+
+    def _get_cline_logs_dir(self) -> Path:
+        """Return <Active Project>\\Logs (or <APP_ROOT>\\Logs) for datetime-stamped Cline screen logs."""
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        base = Path(pdir) if (pdir and Path(pdir).is_dir()) else IDE_ROOT
+        logs_dir = base / "Logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        return logs_dir
+
+    def _get_cline_capture_context(self) -> dict[str, str]:
+        return {
+            "project": self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "",
+            "workspace": self._format_active_workspace_summary(),
+            "llm": self._format_active_llm_summary(),
+            "mode": self.mode_var.get().strip() if hasattr(self, "mode_var") else "Act",
+        }
+
+    def _resolve_scoped_workspace_info(self) -> dict:
+        """Resolve active Workspace + project-scoped services/URL cleanly (shared by header & capture summary)."""
+        ptype = (self.platform_var.get().strip() if hasattr(self, "platform_var") else "") or "IT Services"
+        is_web_proj = ptype in ("WordPress & Websites", "PHP")
+        ws: dict | None = None
+        child_svcs: list[dict] = []
+        pid = None
+        try:
+            pid = self._active_project_db_id()
+            all_ws = bk.list_targets_db(db_path=self._db_path)
+            if pid is not None:
+                proj_ws = [w for w in all_ws if w.get("project_id") == pid and w.get("target_type") == "computer"]
+                if proj_ws:
+                    ws = proj_ws[0]
+            if ws is None:
+                ws = next((w for w in all_ws if w.get("target_type") == "computer" and w.get("is_default")), None)
+            if ws is None:
+                ws = next((w for w in all_ws if w.get("target_type") == "computer"), None)
+            if ws is not None:
+                wid = int(ws["id"])
+                for w in all_ws:
+                    if w.get("parent_workspace_id") != wid or w.get("target_type") not in ("service", "url", "database", "connection"):
+                        continue
+                    w_pid = w.get("project_id")
+                    if pid is not None:
+                        if w_pid is not None and int(w_pid) != int(pid):
+                            continue
+                        if w_pid is None and (not is_web_proj):
+                            svc_low = str(w.get("service_app") or w.get("name") or "").lower()
+                            if "wordpress" in svc_low or w.get("target_type") == "url":
+                                continue
+                    elif w_pid is not None:
+                        continue
+                    child_svcs.append(w)
+        except Exception:
+            ws, child_svcs = None, []
+
+        svc_names: list[str] = []
+        url_val = ""
+        ws_host_lbl = ""
+        if ws:
+            wname = str(ws.get("name") or ws.get("short_name") or "localhost").strip()
+            whost = str(ws.get("host") or "127.0.0.1").strip()
+            wport = int(ws.get("port") or 0)
+            whost_p = f"{whost}:{wport}" if wport > 0 else whost
+            ws_host_lbl = f"{wname} ({whost_p})" if wname.lower() != whost.lower() else whost_p
+            ws_belongs = (pid is not None and ws.get("project_id") is not None and int(ws["project_id"]) == int(pid))
+            ws_svc = str(ws.get("service_app") or "").strip()
+            if ws_svc and (ws_belongs or is_web_proj or ("wordpress" not in ws_svc.lower())):
+                svc_names.append(f"{ws_svc}:{wport}" if (wport > 0 and f":{wport}" not in ws_svc) else ws_svc)
+            ws_uri = str(ws.get("uri_or_path") or "").strip()
+            if ws_uri.lower().startswith(("http://", "https://")) and (ws_belongs or is_web_proj):
+                url_val = ws_uri
+        for cs in child_svcs:
+            sn = str(cs.get("service_app") or cs.get("name") or "").strip()
+            cp = int(cs.get("port") or 0)
+            if sn:
+                lbl = f"{sn}:{cp}" if (cp > 0 and f":{cp}" not in sn) else sn
+                if lbl not in svc_names:
+                    svc_names.append(lbl)
+            cu = str(cs.get("uri_or_path") or "").strip()
+            if not url_val and cu.lower().startswith(("http://", "https://")):
+                url_val = cu
+        return {
+            "ws": ws, "ptype": ptype, "is_web_proj": is_web_proj,
+            "host_label": ws_host_lbl or "localhost (127.0.0.1)",
+            "services": svc_names, "url": url_val,
+        }
+
+    def _format_active_workspace_summary(self) -> str:
+        """Format active Workspace as: <name> (<host/IP>[:port]) | <service/app> | <url> (scoped strictly to active project)."""
+        info = self._resolve_scoped_workspace_info()
+        if not info["ws"]:
+            return "localhost (127.0.0.1)"
+        parts = [info["host_label"]]
+        if info["services"]:
+            parts.append(", ".join(info["services"][:3]))
+        if info["url"]:
+            parts.append(info["url"])
+        return "  |  ".join(parts)
+
+    def _format_active_llm_summary(self) -> str:
+        """Always return a concise description of the active LLM currently in use."""
+        slot_num = self._resolve_in_use_llm_slot()
+        if slot_num is None:
+            if not self._llm_slot_states:
+                en = sorted(
+                    [s for s in (self._llm_slots or []) if s.get("enabled", 1) and (s.get("model") or "").strip()],
+                    key=lambda x: int(x.get("slot", 9)),
+                )
+                if en:
+                    s0 = en[0]
+                    return f"LLM {s0['slot']}: {(s0.get('name') or '').strip()} ({(s0.get('model') or '').strip()}) [Checking...]"
+            return "None (Offline)"
+        sc = next((s for s in (self._llm_slots or []) if int(s["slot"]) == int(slot_num)), None)
+        if not sc:
+            return f"LLM {slot_num}"
+        mdl = (sc.get("model") or "").strip() or "(no model)"
+        name = (sc.get("name") or f"LLM {slot_num}").strip()
+        return f"LLM {slot_num}: {name} ({mdl})"
+
+    def _format_active_project_header_info(self) -> str:
+        """Format Active Project header: <Project Name> [<Project Type>] | <URL (for Web/WP)> or <Service:Port / Workspace> (no LLM)."""
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        pname = (getattr(self, "_project_name", "") or (Path(pdir).name if pdir else "") or "(No Project Selected)").strip()
+        info = self._resolve_scoped_workspace_info()
+        parts = [f"{pname} [{info['ptype']}]"]
+        if info["is_web_proj"] and info["url"]:
+            parts.append(info["url"])
+        elif info["services"]:
+            parts.append(", ".join(info["services"][:3]))
+        elif info["ws"] and info["host_label"]:
+            parts.append(info["host_label"])
+        return "  |  ".join(parts)
+
+    def _format_project_root_row(self) -> tuple[str, str, str]:
+        """Return (led_color, row_text, tooltip) for the reinstated Project title & root folder row above the LLMs."""
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        pname = (getattr(self, "_project_name", "") or (Path(pdir).name if pdir else "")).strip()
+        if not pdir:
+            return (
+                "amber",
+                "Project: (No Project Selected)  |  Root Folder: (None)",
+                "No project folder selected. Click Browse to choose a project root folder.",
+            )
+        exists = Path(pdir).is_dir()
+        col = "green" if exists else "red"
+        status_txt = "OK" if exists else "Not Found"
+        return (
+            col,
+            f"Project: {pname}  |  {pdir}  ({status_txt})",
+            f"Active Project '{pname}' root folder: {pdir} ({status_txt}). Click Browse to open/change.",
+        )
+
+    def _refresh_ctx_header_summary(self) -> None:
+        """Keep Active Project header updated in-place (Project Name [Type] + URL or Service:Port; LLMs shown below)."""
+        if hasattr(self, "ctx_ws_info_var"):
+            hdr_txt = f"|  {self._format_active_project_header_info()}"
+            if self.ctx_ws_info_var.get() != hdr_txt:
+                self.ctx_ws_info_var.set(hdr_txt)
+        if hasattr(self, "ctx_active_llm_var"):
+            llm_s = self._format_active_llm_summary()
+            if self.ctx_active_llm_var.get() != llm_s:
+                self.ctx_active_llm_var.set(llm_s)
+
+    def _update_thinking_progress(self, info: dict) -> None:
+        phase = str((info or {}).get("phase") or "done")
+        prev_phase = str(getattr(self, "_thinking_state", {}).get("phase") or "done")
+        self._thinking_state = dict(info or {"phase": "done"})
+        if phase == "done":
+            if getattr(self, "_thinking_pulse_job", None) is not None:
+                try:
+                    self.after_cancel(self._thinking_pulse_job)
+                except Exception:
+                    pass
+                self._thinking_pulse_job = None
+            if hasattr(self, "thinking_progress_var"):
+                self.thinking_progress_var.set("")
+            if hasattr(self, "thinking_progress_lbl"):
+                try:
+                    self.thinking_progress_lbl.configure(bg=UI_BG, fg="#0c2d57")
+                except tk.TclError:
+                    pass
+            if prev_phase in ("thinking", "responding") and hasattr(self, "cline_embed"):
+                self.cline_embed.flush_active_screen_log()
+            return
+        if prev_phase == "done" and hasattr(self, "cline_embed"):
+            self.cline_embed.trigger_capture_session(reason="turn_start")
+        if phase == "responding":
+            if getattr(self, "_thinking_pulse_job", None) is not None:
+                try:
+                    self.after_cancel(self._thinking_pulse_job)
+                except Exception:
+                    pass
+                self._thinking_pulse_job = None
+            if hasattr(self, "thinking_progress_var"):
+                self.thinking_progress_var.set("Responding...")
+            if hasattr(self, "thinking_progress_lbl"):
+                self.thinking_progress_lbl.configure(bg="#dcfce7", fg="#14532d")
+            return
+        pct = int(info.get("pct") or 5)
+        rem_s = max(1, int(round(float(info.get("est_rem_s") or 1.0))))
+        if hasattr(self, "thinking_progress_var"):
+            self.thinking_progress_var.set(f"Thinking... {pct}% (~{rem_s}s left)")
+        if hasattr(self, "thinking_progress_lbl"):
+            self.thinking_progress_lbl.configure(bg="#dbeafe")
+        if getattr(self, "_thinking_pulse_job", None) is None:
+            self._tick_thinking_pulse()
+
+    def _tick_thinking_pulse(self) -> None:
+        self._thinking_pulse_job = None
+        if str(self._thinking_state.get("phase") or "done") != "thinking":
+            return
+        self._thinking_pulse_on = not self._thinking_pulse_on
+        if hasattr(self, "thinking_progress_lbl"):
+            try:
+                self.thinking_progress_lbl.configure(
+                    bg="#dbeafe",
+                    fg=("#0c2d57" if self._thinking_pulse_on else "#1e40af"),
+                )
+            except tk.TclError:
+                pass
+        try:
+            self._thinking_pulse_job = self.after(420, self._tick_thinking_pulse)
+        except tk.TclError:
+            pass
+
+    def _sync_embedded_cline_llm(self, *, restart_if_running: bool = False) -> dict | None:
+        """Write Hub's active LLM (or in-process Auto-Router proxy when Auto Select is on) strictly to <APP_ROOT>\\Cline\\data."""
+        slot = self._select_preferred_hub_llm_slot()
+        if slot is None:
+            return None
+        try:
+            if self._use_auto_router_for_cline():
+                bk.bootstrap_portable_cline_config(
+                    self._llm_slots, preferred_slot=slot, vault_path=self._vault_path,
+                )
+                en_slots = [s for s in (self._llm_slots or []) if s.get("enabled", 1) and (s.get("model") or "").strip()]
+                pool_ctx = max((int(bk._effective_slot_context(s) or 32768) for s in en_slots), default=65536)
+                bk.activate_auto_router_for_cline(self._auto_router.base_url, context_window=pool_ctx)
+                if hasattr(self._auto_router, "reset_cooldowns"):
+                    self._auto_router.reset_cooldowns()
+            else:
+                bk.bootstrap_portable_cline_config(
+                    self._llm_slots, preferred_slot=slot, vault_path=self._vault_path,
+                )
+            sn = int(slot.get("slot", 1))
+            self._llm_in_use_slot = sn if self._llm_slot_health_mode(sn) == "online" else None
+            if hasattr(self, "_sync_llm_in_use_badges"):
+                self._sync_llm_in_use_badges()
+        except Exception:
+            pass
+        if (
+            restart_if_running
+            and not self._start_hidden
+            and hasattr(self, "cline_embed")
+            and self.cline_embed is not None
+            and self.cline_embed.is_running
+            and self.agent_var.get() == "Cline"
+        ):
+            wdir = self.topic_dir_var.get().strip() or str(IDE_ROOT)
+            self.cline_embed.start(wdir, self._conv_id, force_restart=True)
+        return slot
+
+    def _build_embedded_cline_cmd(self, cwd: str, conv_id: str | None = None) -> list[str] | None:
+        bin_path = bk.find_agent_cli("Cline")
+        if not bin_path:
+            return None
+        work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(IDE_ROOT)
+        slot = self._sync_embedded_cline_llm(restart_if_running=False)
+        args = bk.resolve_cline_invocation(bin_path) + bk.portable_cline_cli_args() + ["--tui", "-c", work_dir]
+        if getattr(self, "mode_var", None) is not None and self.mode_var.get().strip().lower() == "plan":
+            args.append("-p")
+        if self._use_auto_router_for_cline():
+            args.extend(["-P", "openai-compatible", "-m", bk.AUTO_ROUTER_MODEL_ID])
+        elif slot:
+            cli_prov = bk.cline_cli_provider_id(slot)
+            mdl = (slot.get("model") or "").strip()
+            if cli_prov and cli_prov != "unknown":
+                args.extend(["-P", cli_prov])
+            if mdl and mdl != "unknown":
+                args.extend(["-m", mdl])
+        if conv_id:
+            args.extend(["--id", conv_id])
+        return args
+
+    def _pro_fetch_models_adapter(self, provider: str, base_url: str, api_key: str = "", *, timeout: float = 4.0) -> tuple[bool, list[str], str]:
+        slot = {"slot": 1, "provider": (provider or "openai").strip().lower(), "base_url": (base_url or "").strip(), "name": "Console Setup"}
+        try:
+            mdls = bk.fetch_slot_models(slot, api_key=api_key, vault_path=self._vault_path, timeout=timeout)
+            return (True, mdls, f"Loaded {len(mdls)} model(s).") if mdls else (False, [], "No models reported by server.")
+        except Exception as ex:
+            return False, [], str(ex)[:100]
+
+    def _build_pro_setup_initial_state(self) -> dict:
+        slots = [s for s in (self._llm_slots or []) if s.get("enabled", 1) and (s.get("model") or "").strip()]
+        s1 = slots[0] if slots else ((self._llm_slots or [{}])[0])
+        prov = str(s1.get("provider") or "openai")
+        s_num = int(s1.get("slot") or 1)
+        api_k = bk.get_llm_slot_api_key(s_num, prov, vault_path=self._vault_path, server_name=str(s1.get("name") or "")) or ""
+        comps = [t for t in bk.list_targets_db(db_path=self._db_path) if str(t.get("target_type") or "") == "computer"]
+        c0 = comps[0] if comps else {}
+        c0_svcs, c0_flds = [], []
+        if c0.get("id"):
+            for ch in bk.list_targets_db(parent_target_id=int(c0["id"]), db_path=self._db_path):
+                if str(ch.get("target_type") or "") == "folder":
+                    if ch.get("uri_or_path"):
+                        c0_flds.append(str(ch["uri_or_path"]))
+                else:
+                    c0_svcs.append({"name": str(ch.get("service_app") or ch.get("name") or ""), "description": str(ch.get("name") or ""), "port": int(ch.get("port") or 0)})
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        pname = Path(pdir).name if (pdir and Path(pdir).is_dir()) else ""
+        ptype = self.platform_var.get().strip() if hasattr(self, "platform_var") else "IT Services"
+        ttitle = ""
+        if hasattr(self, "console_task_var"):
+            tv = self.console_task_var.get().strip()
+            if tv and not tv.startswith("(") and tv != "All Tasks":
+                ttitle = tv
+        db_tasks: list[dict] = []
+        active_proj_db_id: int | None = None
+        active_gh_url = ""
+        active_gh_dir = ""
+        if pdir:
+            try:
+                p_res = str(Path(pdir).resolve()).lower()
+                for pr in bk.query_projects_db(db_path=self._db_path):
+                    if str(Path(str(pr.get("folder_path") or "")).resolve()).lower() == p_res:
+                        active_proj_db_id = int(pr["id"])
+                        active_gh_url = str(pr.get("github_repo_url") or "")
+                        active_gh_dir = str(pr.get("github_local_dir") or "")
+                        for idx_t, t in enumerate(pr.get("tasks") or []):
+                            tdir_s = str(t.get("task_dir") or "")
+                            saved_fields: dict = {}
+                            saved_folders: list[str] = []
+                            tpl_title = ""
+                            saved_pkind = ""
+                            saved_piid = ""
+                            if tdir_s:
+                                tj = Path(tdir_s) / "task.json"
+                                if tj.is_file():
+                                    try:
+                                        tdoc = json.loads(tj.read_text(encoding="utf-8-sig"))
+                                        if isinstance(tdoc, dict):
+                                            saved_fields = dict(tdoc.get("fields") or {})
+                                            saved_folders = list(tdoc.get("folders") or [])
+                                            tpl_title = str(tdoc.get("template_title") or "")
+                                            saved_pkind = str(tdoc.get("parent_kind") or "")
+                                            saved_piid = str(tdoc.get("parent_iid") or "")
+                                    except Exception:
+                                        pass
+                            p_tid = t.get("parent_task_id")
+                            if p_tid:
+                                eff_pk, eff_pi = "task", f"dbtask_{p_tid}"
+                            elif saved_pkind == "workspace" or saved_piid == "workspace":
+                                eff_pk, eff_pi = "workspace", "workspace"
+                            else:
+                                eff_pk, eff_pi = "project", "project"
+                            db_tasks.append({
+                                "uid": f"dbtask_{t['id']}",
+                                "db_id": int(t["id"]),
+                                "title": str(t.get("title") or f"Task #{idx_t + 1}"),
+                                "item_type": str(t.get("item_type") or "Task"),
+                                "priority": str(t.get("priority") or "Medium"),
+                                "status": str(t.get("status") or "Open"),
+                                "app_area": str(t.get("app_area") or ""),
+                                "ui_element": str(t.get("ui_element") or ""),
+                                "description": str(t.get("description") or ""),
+                                "comments": str(t.get("comments") or ""),
+                                "created_date": str(t.get("created_date") or ""),
+                                "actual_date": str(t.get("actual_date") or ""),
+                                "template_title": tpl_title,
+                                "parent_kind": eff_pk,
+                                "parent_iid": eff_pi,
+                                "parent_task_id": p_tid,
+                                "workspace_id": t.get("workspace_id"),
+                                "task_dir": tdir_s,
+                                "folders": saved_folders,
+                                "fields": saved_fields,
+                                "hidden": False,
+                            })
+                        break
+            except Exception:
+                db_tasks = []
+        # Also include any non-deleted records from the enhancements table under their exact parent
+        try:
+            known_task_uids = {t["uid"] for t in db_tasks}
+            enh_rows = bk.list_enhancements(project_id=active_proj_db_id, db_path=self._db_path) if active_proj_db_id is not None else []
+            for er in enh_rows:
+                etid = er.get("task_id")
+                p_iid = f"dbtask_{int(etid)}" if (etid and f"dbtask_{int(etid)}" in known_task_uids) else "project"
+                p_kind = "task" if p_iid != "project" else "project"
+                db_tasks.append({
+                    "uid": f"dbenh_{er['id']}",
+                    "db_id": None,
+                    "enh_id": int(er["id"]),
+                    "title": str(er.get("title") or f"Item #{er['id']}"),
+                    "item_type": str(er.get("request_type") or "Error Report"),
+                    "priority": str(er.get("priority") or "Medium"),
+                    "status": str(er.get("status") or "Open"),
+                    "app_area": str(er.get("app_area") or ""),
+                    "ui_element": str(er.get("ui_element") or ""),
+                    "description": str(er.get("description") or ""),
+                    "comments": str(er.get("notes") or ""),
+                    "created_date": str(er.get("created_at") or ""),
+                    "actual_date": str(er.get("closed_at") or ""),
+                    "template_title": "",
+                    "parent_kind": p_kind,
+                    "parent_iid": p_iid,
+                    "parent_task_id": int(etid) if p_kind == "task" else None,
+                    "workspace_id": er.get("workspace_id"),
+                    "task_dir": "",
+                    "folders": [],
+                    "fields": {},
+                    "hidden": False,
+                })
+        except Exception:
+            pass
+        has_task = bool(ttitle) or bool(db_tasks)
+        return {
+            "llm": {"provider": prov, "base_url": str(s1.get("base_url") or "http://127.0.0.1:11438/v1"), "model": str(s1.get("model") or ""), "api_key": api_k},
+            "workspace": {
+                "name": str(c0.get("name") or "localhost"), "host": str(c0.get("host") or "127.0.0.1"),
+                "os_type": str(c0.get("os_type") or bk.detect_host_os_label()), "protocol": str(c0.get("protocol") or "local"),
+                "port": int(c0.get("port") or 0), "url": str(c0.get("uri_or_path") or ""), "services": c0_svcs, "folders": c0_flds,
+            },
+            "project": {
+                "name": pname, "project_type": ptype, "folder": pdir,
+                "extra_folders": list(getattr(self, "_extra_folders", []) or []),
+                "github_repo_url": active_gh_url,
+                "github_local_dir": active_gh_dir,
+                "fields": {},
+            },
+            "task": {"title": ttitle, "fields": {}, "folders": []},
+            "tasks": db_tasks,
+            "verified": {"llm": bool(slots), "workspace": bool(c0), "project": bool(pdir and Path(pdir).is_dir()), "task": bool(has_task)},
+        }
+
+    def _pro_verify_llm_cb(self, llm_data: dict, api_key: str) -> tuple[bool, str]:
+        prov = (llm_data.get("provider") or "openai").strip().lower()
+        url = (llm_data.get("base_url") or "").strip()
+        mdl = (llm_data.get("model") or "").strip()
+        ok_p, mdls, pmsg = self._pro_fetch_models_adapter(prov, url, api_key, timeout=3.5)
+        if not ok_p:
+            return False, pmsg
+        if mdls and mdl not in mdls:
+            return False, f"Model '{mdl}' not reported by server ({len(mdls)} available)."
+        tier = "Cloud" if prov == "gemini" else ("Local" if ("127.0.0.1" in url or "localhost" in url) else "LAN")
+        self._apply_console_llm_change(1, f"{tier} LLM", tier, prov, url, mdl, api_key)
+        return True, f"Verified & Saved to Slot 1 ({prov} / {mdl})"
+
+    def _pro_verify_workspace_cb(self, ws_data: dict) -> tuple[bool, str]:
+        comp = bk.upsert_target_db(
+            "computer", ws_data["name"], host=ws_data["host"],
+            port=int(ws_data.get("port") or 0) or None, protocol=ws_data.get("protocol") or "local",
+            os_type=ws_data.get("os_type") or bk.detect_host_os_label(),
+            uri_or_path=ws_data.get("url") or "", db_path=self._db_path,
+        )
+        cid = int(comp["id"])
+        for svc in hpb.normalize_service_entries(ws_data.get("services") or []):
+            bk.upsert_child_service_db(
+                cid, svc.get("description") or svc["name"], service_app=svc["name"],
+                port=int(svc.get("port") or 0) or None, protocol="tcp", db_path=self._db_path,
+            )
+        for fld in (ws_data.get("folders") or []):
+            bk.upsert_child_folder_db(cid, str(fld), db_path=self._db_path)
+        self._refresh_context_strip()
+        return True, f"Verified & Saved Workspace '{ws_data['name']}' to Hub DB"
+
+    def _pro_verify_project_cb(self, proj_data: dict) -> tuple[bool, str]:
+        pdir = str(proj_data.get("folder") or "").strip()
+        pname = str(proj_data.get("name") or "").strip()
+        ptype = str(proj_data.get("project_type") or "IT Services").strip()
+        extra_f = [str(f).strip() for f in (proj_data.get("extra_folders") or []) if str(f).strip()]
+        proj.create_project(pdir, ptype, project_name=pname)
+        brief = hpb.compile_structured_brief(
+            entity_type="project", title=pname, project_type=ptype,
+            workspace=proj_data.get("workspace") or {}, template=proj_data.get("template"),
+            values=dict(proj_data.get("fields") or {}), folders=[pdir] + extra_f,
+        )
+        try:
+            (Path(pdir) / "project_brief.md").write_text(brief["brief_markdown"], encoding="utf-8")
+        except Exception:
+            pass
+        rec = bk.upsert_project_db(pdir, pname, ptype, db_path=self._db_path)
+        self._active_project_id = int(rec["id"])
+        gh_url = str(proj_data.get("github_repo_url") or "").strip()
+        gh_dir = str(proj_data.get("github_local_dir") or "").strip()
+        if gh_url or gh_dir:
+            try:
+                bk.update_project_db(
+                    int(rec["id"]),
+                    {"github_repo_url": gh_url, "github_local_dir": gh_dir},
+                    db_path=self._db_path,
+                )
+            except Exception:
+                pass
+        self._extra_folders = extra_f
+        self.platform_var.set(ptype)
+        self.topic_dir_var.set(pdir)
+        self._refresh_context_strip()
+        return True, f"Verified & Saved Project '{pname}' ({ptype})"
+
+    def _pro_verify_task_cb(self, task_data: dict) -> tuple[bool, str, dict]:
+        title = str(task_data.get("title") or "").strip()
+        item_type = str(task_data.get("item_type") or "Task").strip() or "Task"
+        priority = str(task_data.get("priority") or "Medium").strip() or "Medium"
+        status = str(task_data.get("status") or "Open").strip() or "Open"
+        app_area = str(task_data.get("app_area") or "").strip()
+        ui_elem = str(task_data.get("ui_element") or "").strip()
+        desc = str(task_data.get("description") or "").strip()
+        comments = str(task_data.get("comments") or "").strip()
+        pdir = str(task_data.get("project_folder") or self.topic_dir_var.get() or "").strip()
+        ptype = str(task_data.get("project_type") or self.platform_var.get() or "IT Services").strip()
+        tflds = [str(f).strip() for f in (task_data.get("folders") or []) if str(f).strip()]
+        existing_tdir = str(task_data.get("task_dir") or "").strip()
+        tdir = Path(existing_tdir) if existing_tdir else (Path(pdir) / "Tasks" / re.sub(r'[<>:"/\\|?*]+', "_", title)[:80])
+        tdir.mkdir(parents=True, exist_ok=True)
+        brief = hpb.compile_structured_brief(
+            entity_type="task", title=title, project_type=ptype,
+            workspace=task_data.get("workspace") or {}, template=task_data.get("template"),
+            values=dict(task_data.get("fields") or {}), folders=tflds,
+        )
+        brief.update({
+            "item_type": item_type,
+            "priority": priority,
+            "status": status,
+            "app_area": app_area,
+            "ui_element": ui_elem,
+            "description": desc,
+            "comments": comments,
+            "template_title": str(task_data.get("template_title") or ""),
+            "parent_kind": str(task_data.get("parent_kind") or "project"),
+            "parent_iid": str(task_data.get("parent_iid") or "project"),
+            "fields": dict(task_data.get("fields") or {}),
+            "folders": tflds,
+        })
+        (tdir / "task.md").write_text(brief["brief_markdown"], encoding="utf-8")
+        (tdir / "task.json").write_text(json.dumps(brief, indent=2, ensure_ascii=False), encoding="utf-8")
+        enh_id = task_data.get("enh_id")
+        if enh_id is not None and item_type in ("Error Report", "Enhancement Request"):
+            e_st = "Closed" if status in ("Closed", "Completed") else ("In Progress" if status == "In Progress" else "Open")
+            e_rec = bk.upsert_enhancement(
+                title=title,
+                request_type=item_type,
+                description=desc,
+                app_area=app_area or "Console Toolbar",
+                ui_element=ui_elem or "General",
+                priority=priority,
+                status=e_st,
+                project_id=self._active_project_db_id(),
+                task_id=task_data.get("parent_task_id"),
+                project_folder=pdir,
+                notes=comments,
+                item_id=int(enh_id),
+                db_path=self._db_path,
+            )
+            meta = dict(e_rec or {})
+            meta["enh_id"] = int(e_rec["id"]) if e_rec else int(enh_id)
+            meta["task_dir"] = str(tdir)
+            return True, f"Verified & Saved {item_type} '{title}'", meta
+        t_rec = bk.upsert_task_db(
+            pdir, str(tdir), title, ptype,
+            description=desc,
+            status=status,
+            comments=comments,
+            parent_task_id=task_data.get("parent_task_id"),
+            item_type=item_type,
+            priority=priority,
+            app_area=app_area,
+            ui_element=ui_elem,
+            db_path=self._db_path,
+        )
+        if hasattr(self, "console_task_var"):
+            self.console_task_var.set(title)
+        meta = dict(t_rec or {})
+        meta["task_dir"] = str(tdir)
+        return True, f"Verified & Saved {item_type} '{title}'", meta
+
+    def _send_work_item_to_cline(self, item_payload: dict) -> dict:
+        """Export Task / Error / Enhancement to .md + .json, enable Plan mode, switch to Cline view, and start processing."""
+        title = str(item_payload.get("title") or "Request").strip()
+        item_type = str(item_payload.get("item_type") or "Task").strip() or "Task"
+        pdir = str(item_payload.get("project_folder") or self.topic_dir_var.get() or str(IDE_ROOT)).strip()
+        tdir_s = str(item_payload.get("task_dir") or "").strip()
+        out_dir = Path(tdir_s) if tdir_s else (Path(pdir) / "Tasks" / re.sub(r'[<>:"/\\|?*]+', "_", title)[:80])
+        res = bk.export_work_item_for_cline(out_dir, item_payload)
+        was_running = bool(hasattr(self, "cline_embed") and self.cline_embed is not None and self.cline_embed.is_running)
+        # 1. Force Plan mode (green slider + global-settings.json + Tab if Cline already running in Act mode)
+        self._set_cline_mode("Plan", send_key=was_running)
+        # 2. Switch view from Project Explorer to Embedded Cline Console
+        self._sync_console_view_mode(launch_cline=True)
+        # 3. Auto-paste & submit the request in Plan mode
+        if hasattr(self, "cline_embed") and self.cline_embed is not None:
+            self.cline_embed.send_prompt_text(
+                res["prompt"],
+                auto_submit=True,
+                settle_ms=(450 if was_running else 2600),
+            )
+        msg = f"Sent {item_type} '{title}' to Cline in Plan mode -> {res['md_path']}"
+        if hasattr(self, "help_var"):
+            self.help_var.set(msg)
+        if hasattr(self, "activity_var"):
+            self.activity_var.set(msg)
+        return res
+
+    def _has_any_online_llm(self) -> bool:
+        """Return True whenever at least one LLM server + model is currently online."""
+        for s in (self._llm_slots or []):
+            snum = int(s["slot"])
+            if self._llm_slot_health_mode(snum) == "online":
+                return True
+        gf = getattr(self, "_cline_gate_frame", None)
+        if gf is not None and bool(getattr(gf, "verified", {}).get("llm")):
+            return True
+        return False
+
+    def _open_or_close_project_btn(self) -> None:
+        """Single toolbar button: closes the open project if one is open, else opens a Project.md."""
+        if bool(self.topic_dir_var.get().strip()):
+            self.close_active_project()
+        else:
+            self._open_project_dialog()
+
+    def _open_cline_from_console_btn(self) -> None:
+        gf = getattr(self, "_cline_gate_frame", None)
+        if gf is not None:
+            self._sync_console_view_mode(launch_cline=True)
+            return
+        self.show_console_setup_form()
+
+    def _on_pro_setup_gate_change(self, ready: bool, missing: list[str]) -> None:
+        self._sync_console_toolbar_visibility()
+        if hasattr(self, "help_var"):
+            if self._has_any_online_llm():
+                self.help_var.set("Ready — an LLM is online. Click 'Open in Cline' anytime, or manage items in Project Explorer.")
+            else:
+                self.help_var.set("Connect or verify at least one online LLM to enable 'Open in Cline'.")
+
+    def _load_setup_hidden_items(self) -> list[dict]:
+        try:
+            raw = bk.get_app_kv("project_setup_hidden_items", "[]", db_path=self._db_path)
+            arr = json.loads(raw) if raw else []
+            return arr if isinstance(arr, list) else []
+        except Exception:
+            return []
+
+    def _save_setup_hidden_items(self, items: list[dict]) -> None:
+        try:
+            bk.set_app_kv("project_setup_hidden_items", json.dumps(items, ensure_ascii=False), db_path=self._db_path)
+        except Exception:
+            pass
+
+    def _on_setup_soft_delete(self, kind: str, rec: dict) -> None:
+        """Persist soft-delete (hide) of any Project Setup branch or leaf into SQLite so it remains recoverable."""
+        gf = getattr(self, "_cline_gate_frame", None)
+        if gf is not None:
+            self._save_setup_hidden_items(list(getattr(gf, "_hidden_items", []) or []))
+        try:
+            if kind == "project":
+                pid = self._active_project_db_id()
+                if pid is not None:
+                    rec["db_id"] = int(pid)
+                    bk.soft_delete_entity("project", int(pid), db_path=self._db_path)
+            elif kind == "workspace":
+                host = str(rec.get("host") or "").strip().lower()
+                label = str(rec.get("label") or "").strip().lower()
+                for w in bk.list_targets_db(db_path=self._db_path):
+                    if str(w.get("host") or "").strip().lower() == host or str(w.get("name") or "").strip().lower() == label:
+                        rec["db_id"] = int(w["id"])
+                        bk.soft_delete_entity("workspace", int(w["id"]), db_path=self._db_path)
+                        break
+            elif kind == "task":
+                if rec.get("enh_id") is not None:
+                    bk.soft_delete_entity("enhancement", int(rec["enh_id"]), db_path=self._db_path)
+                else:
+                    tid = rec.get("db_id") or self._active_task_db_id()
+                    if tid is not None:
+                        rec["db_id"] = int(tid)
+                        bk.soft_delete_entity("task", int(tid), db_path=self._db_path)
+            if gf is not None:
+                self._save_setup_hidden_items(list(getattr(gf, "_hidden_items", []) or []))
+        except Exception:
+            pass
+        if hasattr(self, "enhancements_tab"):
+            self.enhancements_tab.refresh_parent_options()
+        if hasattr(self, "help_var"):
+            self.help_var.set(f"Hidden {kind.title()} '{rec.get('label', kind)}' — click 'Show Hidden' to recover anytime.")
+
+    def _on_setup_restore_deleted(self, kind: str, rec: dict) -> None:
+        """Restore a previously hidden branch or leaf in SQLite and refresh parent lists."""
+        gf = getattr(self, "_cline_gate_frame", None)
+        if gf is not None:
+            self._save_setup_hidden_items(list(getattr(gf, "_hidden_items", []) or []))
+        try:
+            if rec.get("enh_id") is not None:
+                bk.restore_deleted_entity("enhancement", int(rec["enh_id"]), db_path=self._db_path)
+            else:
+                db_id = rec.get("db_id")
+                if db_id is not None and kind in ("project", "workspace", "task"):
+                    bk.restore_deleted_entity(kind, int(db_id), db_path=self._db_path)
+        except Exception:
+            pass
+        if hasattr(self, "enhancements_tab"):
+            self.enhancements_tab.refresh_parent_options()
+        if hasattr(self, "help_var"):
+            self.help_var.set(f"Restored {kind.title()} '{rec.get('label', kind)}' cleanly.")
+
+    def _on_setup_permanent_delete(self, kind: str, rec: dict) -> None:
+        """Permanently delete a previously hidden branch or leaf from SQLite and hidden-items metadata."""
+        gf = getattr(self, "_cline_gate_frame", None)
+        if gf is not None:
+            self._save_setup_hidden_items(list(getattr(gf, "_hidden_items", []) or []))
+        try:
+            if rec.get("enh_id") is not None:
+                bk.hard_delete_entity("enhancement", int(rec["enh_id"]), db_path=self._db_path)
+            else:
+                db_id = rec.get("db_id")
+                if db_id is not None and kind in ("project", "workspace", "service", "folder", "task"):
+                    bk.hard_delete_entity(kind, int(db_id), db_path=self._db_path)
+        except Exception:
+            pass
+        if hasattr(self, "help_var"):
+            self.help_var.set(f"Permanently deleted {kind.title()} '{rec.get('label', kind)}'.")
+
+    def show_console_setup_form(self) -> setup_ui.SharedConsoleSetupForm:
+        """Mount the two-pane Project Explorer form inside Console (with inline Errors & Enhancements below Details)."""
+        if getattr(self, "_cline_gate_frame", None) is not None:
+            try:
+                self._cline_gate_frame.pack_forget()
+                self._cline_gate_frame.destroy()
+            except Exception:
+                pass
+        self.cline_embed.pack_forget()
+        self.chat_out.pack_forget()
+        form = setup_ui.SharedConsoleSetupForm(
+            self.resp_box,
+            self,
+            edition="core",
+            app_root=IDE_ROOT,
+            initial_state=self._build_pro_setup_initial_state(),
+            fetch_models_fn=self._pro_fetch_models_adapter,
+            pick_best_model_fn=pllm.pick_best_local_model,
+            detect_os_fn=bk.detect_host_os_label,
+            on_verify_llm=self._pro_verify_llm_cb,
+            on_verify_workspace=self._pro_verify_workspace_cb,
+            on_verify_project=self._pro_verify_project_cb,
+            on_verify_task=self._pro_verify_task_cb,
+            on_open_cline=lambda: self._sync_console_view_mode(launch_cline=True),
+            on_gate_change=self._on_pro_setup_gate_change,
+            external_launch_btn=getattr(self, "launch_cline_btn", None),
+            is_llm_online_fn=self._has_any_online_llm,
+            on_back=(lambda: self._sync_console_view_mode(launch_cline=True)) if self._has_any_online_llm() else None,
+            on_open_admin_llm=None,
+            on_open_admin_workspaces=None,
+            on_open_projects_tab=None,
+            on_soft_delete=self._on_setup_soft_delete,
+            on_restore_deleted=self._on_setup_restore_deleted,
+            on_permanent_delete=self._on_setup_permanent_delete,
+            on_send_to_cline=self._send_work_item_to_cline,
+            hidden_items_init=self._load_setup_hidden_items(),
+        )
+        form.pack(fill="both", expand=True)
+        self._cline_gate_frame = form
+        self._sync_console_toolbar_visibility()
+        return form
+
+    def _is_cline_console_active(self) -> bool:
+        return (
+            getattr(self, "_cline_gate_frame", None) is None
+            and self.agent_var.get() == "Cline"
+            and (not self._console_show_transcript)
+            and bool(self.cline_embed.winfo_manager())
+        )
+
+    def _sync_console_toolbar_visibility(self) -> None:
+        """Synchronize uniform Console toolbar buttons for Project Setup vs. Cline Console."""
+        cline_vis = self._is_cline_console_active()
+        setup_vis = getattr(self, "_cline_gate_frame", None) is not None
+
+        if hasattr(self, "open_close_project_btn"):
+            if str(self.open_close_project_btn.cget("text")) != "Open Project":
+                self.open_close_project_btn.configure(text="Open Project")
+            self._set_btn_state(
+                self.open_close_project_btn, "normal",
+                tip="Select a folder: auto-loads an existing Project or opens the New Project & Workspace setup form.",
+            )
+
+        if hasattr(self, "launch_cline_btn"):
+            if setup_vis:
+                if str(self.launch_cline_btn.cget("text")) != "Open in Cline":
+                    self.launch_cline_btn.configure(text="Open in Cline")
+                self._set_btn_state(self.launch_cline_btn, "normal", tip="Return to Embedded Cline Console.")
+            else:
+                if str(self.launch_cline_btn.cget("text")) != "Project Explorer":
+                    self.launch_cline_btn.configure(text="Project Explorer")
+                self._set_btn_state(self.launch_cline_btn, "normal", tip="Open Project Explorer to inspect or configure Workspace, Project, Tasks, and Errors/Enhancements.")
+
+        for wrap_attr, btn_attr in (
+            ("_new_task_wrap", "console_new_task_btn"),
+            ("_clear_history_wrap", "clear_history_btn"),
+        ):
+            wrap = getattr(self, wrap_attr, None)
+            btn = getattr(self, btn_attr, None)
+            if wrap is None or btn is None:
+                continue
+            if cline_vis:
+                if not wrap.winfo_manager():
+                    wrap.pack(side="left", anchor="center", padx=(4, 0))
+            else:
+                if wrap.winfo_manager():
+                    wrap.pack_forget()
+
+    def _sync_console_view_mode(self, launch_cline: bool = True) -> None:
+        """Always display Embedded Cline panel by default (Project Setup is strictly on-demand via button)."""
+        if not hasattr(self, "cline_embed") or not hasattr(self, "chat_out"):
+            return
+        if getattr(self, "_cline_gate_frame", None) is not None:
+            try:
+                self._cline_gate_frame.pack_forget()
+                self._cline_gate_frame.destroy()
+            except Exception:
+                pass
+            self._cline_gate_frame = None
+        use_embed = (self.agent_var.get() == "Cline") and (not self._console_show_transcript)
+        panes = self._pane_names() if hasattr(self, "console_paned") else []
+        if use_embed:
+            if self.chat_out.winfo_manager():
+                self.chat_out.pack_forget()
+            if hasattr(self, "act_bar") and str(self.act_bar) in panes:
+                self.console_paned.forget(self.act_bar)
+            if hasattr(self, "inp_box") and str(self.inp_box) in panes:
+                self.console_paned.forget(self.inp_box)
+            if not self.cline_embed.winfo_manager():
+                self.cline_embed.pack(fill="both", expand=True)
+            if launch_cline and not self._start_hidden:
+                self.cline_embed.start(self.topic_dir_var.get().strip() or str(IDE_ROOT), self._conv_id)
+            self.cline_embed._sync_overlay(force=True)
+        else:
+            if self.cline_embed.winfo_manager():
+                self.cline_embed.pack_forget()
+            self.cline_embed._sync_overlay(force=True)
+            if not self.chat_out.winfo_manager():
+                self.chat_out.pack(fill="both", expand=True)
+            if hasattr(self, "act_bar") and str(self.act_bar) not in panes:
+                self.console_paned.add(self.act_bar, minsize=self._act_fixed_h, height=self._act_fixed_h, stretch="never")
+            if hasattr(self, "inp_box") and str(self.inp_box) not in panes:
+                self.console_paned.add(self.inp_box, minsize=self._px(82), height=self._px(92), stretch="always")
+        self._sync_console_toolbar_visibility()
+
+    def _toggle_console_top_panels(self) -> None:
+        """Collapse or restore the Active Workspace panel cleanly using its corner up/down icon button."""
+        panes = self._pane_names()
+        if not self._top_panels_hidden:
+            h1 = self.ctx_box.winfo_height()
+            if h1 > 40:
+                self._saved_top_heights = (0, max(self._px(110), h1))
+            if hasattr(self, "ctx_body") and self.ctx_body.winfo_manager():
+                self.ctx_body.pack_forget()
+            if hasattr(self, "_ctx_restore_btn") and not self._ctx_restore_btn.winfo_manager():
+                self._ctx_restore_btn.pack(side="right", padx=(4, 0))
+            if str(self.ctx_box) in panes:
+                self.console_paned.paneconfigure(self.ctx_box, height=self._px(28))
+            self._top_panels_hidden = True
+            self.toggle_panels_btn.configure(text="\u25bc")
+            self._hover_tips[self.toggle_panels_btn] = "Expand the Active Workspace panel."
+        else:
+            _h0, h1 = self._saved_top_heights
+            if hasattr(self, "_ctx_restore_btn") and self._ctx_restore_btn.winfo_manager():
+                self._ctx_restore_btn.pack_forget()
+            if hasattr(self, "ctx_body") and not self.ctx_body.winfo_manager():
+                self.ctx_body.pack(fill="both", expand=True)
+            if str(self.ctx_box) in panes:
+                self.console_paned.paneconfigure(self.ctx_box, height=max(self._px(110), h1))
+            self._top_panels_hidden = False
+            self.toggle_panels_btn.configure(text="\u25b2")
+            self._hover_tips[self.toggle_panels_btn] = "Collapse the Active Workspace panel."
+        if hasattr(self, "cline_embed") and self.cline_embed is not None:
+            self.after_idle(lambda: self.cline_embed._sync_overlay(force=True))
+
+    def _activity_sash_indices(self) -> tuple[int, int] | None:
+        panes = self._pane_names()
+        key = str(self.act_bar)
+        if key not in panes:
+            return None
+        idx = panes.index(key)
+        if idx < 1 or idx >= len(panes) - 1:
+            return None
+        return (idx - 1, idx)
+
+    def move_activity_splitter(self, which: str, target_y: int) -> None:
+        """Slide the fixed-height Activity bar via either its top or bottom splitter without resizing it."""
+        pair = self._activity_sash_indices()
+        if not pair:
+            return
+        s_above, s_below = pair
+        sashw = int(self.console_paned.cget("sashwidth") or 6)
+        h_act = self._act_fixed_h
+        total_h = self.console_paned.winfo_height()
+        if total_h <= 0:
+            return
+        resp_top = (self.console_paned.sash_coord(s_above - 1)[1] + sashw) if s_above > 0 else 0
+        min_resp = self._px(80)
+        min_inp = self._px(82)
+        if which == "above":
+            y_top = max(resp_top + min_resp, min(int(target_y), total_h - min_inp - h_act - sashw))
+            y_bot = y_top + sashw + h_act
+        else:
+            y_bot = max(resp_top + min_resp + sashw + h_act, min(int(target_y), total_h - min_inp))
+            y_top = y_bot - h_act - sashw
+        self.console_paned.sash_place(s_above, 0, y_top)
+        self.console_paned.sash_place(s_below, 0, y_bot)
+
+    def _on_console_sash_press(self, event) -> None:
+        ident = self.console_paned.identify(event.x, event.y)
+        if ident and len(ident) >= 2 and ident[1] == "sash":
+            self._drag_sash_idx = int(ident[0])
+        else:
+            self._drag_sash_idx = None
+
+    def _on_console_sash_drag(self, event):
+        if self._drag_sash_idx is None:
+            return None
+        panes = self._pane_names()
+        if self._drag_sash_idx == 0 and panes and panes[0] == str(self.console_top_panel):
+            self.move_top_panel_splitter(event.y)
+            return "break"
+        pair = self._activity_sash_indices()
+        if not pair:
+            return None
+        s_above, s_below = pair
+        if self._drag_sash_idx == s_above:
+            self.move_activity_splitter("above", event.y)
+            return "break"
+        if self._drag_sash_idx == s_below:
+            self.move_activity_splitter("below", event.y)
+            return "break"
+        return None
+
+    def _on_console_sash_release(self, _event) -> None:
+        self._drag_sash_idx = None
+
+
+
+
+
+
+
+
+    # (Legacy Pro Projects tab removed; archived in Archive\Pro_Edition_Deprecated)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    def _on_shared_platform_select(self) -> None:
+        """Handle Platform selection on the shared drill-down bar (filters Projects/Tasks & loads matching Cline Skills)."""
+        val = (self.pm_flt_platform.get() or "").strip()
+        if val in bk.PLATFORMS:
+            self.console_platform_var.set(val)
+            self.platform_var.set(val)
+        else:
+            self.console_platform_var.set(self.platform_var.get())
+        self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
+        self._refresh_projects_tree(sync_disk=False)
+
+    def _refresh_console_project_task_selectors(self) -> None:
+        """Populate shared Project & Task dropdowns (filtered by Platform, ordered logically) on both Console and Projects tabs."""
+        if not hasattr(self, "project_cb") or not hasattr(self, "task_cb"):
+            return
+        projs: list[dict] = []
+        if not self._start_hidden or self._db_path is not None:
+            try:
+                raw_pf = self.pm_flt_platform.get() if hasattr(self, "pm_flt_platform") else "All Project Types"
+                pf_arg = "" if raw_pf in ("", "All", "All Platforms", "All Project Types") else raw_pf
+                projs = bk.query_projects_db(platform=pf_arg, db_path=self._db_path)
+            except Exception:
+                projs = []
+        projs.sort(key=lambda r: str(r.get("title") or "").lower())
+        cur_pdir = self.topic_dir_var.get().strip()
+        cur_pnorm = self._norm_path(cur_pdir)
+        self._console_project_map.clear()
+        p_labels: list[str] = []
+        active_p_lbl = ""
+        active_p_rec: dict | None = None
+        for pr in projs:
+            lbl = f"{pr.get('title') or Path(pr.get('folder_path', '')).name} [{pr.get('platform', '')}]"
+            if lbl in self._console_project_map:
+                lbl = f"{lbl} (#{pr['id']})"
+            self._console_project_map[lbl] = pr
+            p_labels.append(lbl)
+            if cur_pnorm and self._norm_path(pr.get("folder_path", "")) == cur_pnorm:
+                active_p_lbl = lbl
+                active_p_rec = pr
+        if not active_p_lbl and cur_pdir:
+            fallback_lbl = f"{self._project_name or Path(cur_pdir).name} [{self.platform_var.get()}]"
+            self._console_project_map[fallback_lbl] = {"folder_path": cur_pdir, "title": self._project_name, "platform": self.platform_var.get(), "tasks": []}
+            p_labels.insert(0, fallback_lbl)
+            active_p_lbl = fallback_lbl
+        for cb_attr in ("project_cb", "pm_project_cb"):
+            cb = getattr(self, cb_attr, None)
+            if cb is not None:
+                cb.configure(values=p_labels)
+        if active_p_lbl:
+            self.console_project_var.set(active_p_lbl)
+
+        self._console_task_map.clear()
+        t_labels = ["(No Active Task)"]
+        active_t_lbl = "(No Active Task)"
+        cur_tnorm = self._norm_path(self._task_dir)
+        task_list = list(active_p_rec.get("tasks") or []) if active_p_rec else []
+        if not task_list and cur_pdir and Path(cur_pdir).is_dir():
+            for td_rec in bk.list_tasks(cur_pdir):
+                task_list.append({"title": td_rec["name"], "task_dir": td_rec["task_dir"], "platform": td_rec.get("platform", ""), "status": td_rec.get("status", "Not Started")})
+        _st_rank = {"In Progress": 0, "Started": 1, "Not On Schedule": 2, "On Schedule": 3, "Failed": 4, "Not Started": 5, "Scheduled": 6, "Completed": 7, "Cancelled": 8}
+        task_list.sort(key=lambda tr: (_st_rank.get(str(tr.get("status") or ""), 5), str(tr.get("title") or tr.get("name") or "").lower()))
+        for tr in task_list:
+            tname = str(tr.get("title") or tr.get("name") or Path(tr.get("task_dir", "")).name)
+            tlbl = tname if tname not in self._console_task_map else f"{tname} ({Path(tr.get('task_dir', '')).name})"
+            self._console_task_map[tlbl] = tr
+            t_labels.append(tlbl)
+            if cur_tnorm and self._norm_path(tr.get("task_dir", "")) == cur_tnorm:
+                active_t_lbl = tlbl
+        for cb_attr in ("task_cb", "pm_task_cb"):
+            cb = getattr(self, cb_attr, None)
+            if cb is not None:
+                cb.configure(values=t_labels)
+        self.console_task_var.set(active_t_lbl)
+        active_t_rec = self._console_task_map.get(active_t_lbl) if active_t_lbl != "(No Active Task)" else None
+        self._sync_console_platform_display(active_p_rec=active_p_rec, active_t_rec=active_t_rec)
+
+    def _sync_console_platform_display(
+        self,
+        active_p_rec: dict | None = None,
+        active_t_rec: dict | None = None,
+    ) -> str:
+        """Compute read-only Platform text from active Task's Platform (if populated) else Project's Platform."""
+        plat = ""
+        if active_t_rec:
+            tid = active_t_rec.get("id")
+            if tid and (not self._start_hidden or self._db_path is not None):
+                try:
+                    t_db = bk.get_task_db(int(tid), db_path=self._db_path)
+                    if t_db and str(t_db.get("platform") or "").strip():
+                        plat = str(t_db["platform"]).strip()
+                    else:
+                        eff = bk.get_effective_task_config_db(int(tid), db_path=self._db_path)
+                        if str(eff.get("platform") or "").strip():
+                            plat = str(eff["platform"]).strip()
+                except Exception:
+                    pass
+            if not plat and str(active_t_rec.get("platform") or "").strip():
+                plat = str(active_t_rec["platform"]).strip()
+        elif self._task_dir and Path(self._task_dir).is_dir():
+            try:
+                t_rec = bk.load_task(self._task_dir)
+                if t_rec and str(t_rec.get("platform") or "").strip():
+                    plat = str(t_rec["platform"]).strip()
+            except Exception:
+                pass
+        if not plat and active_p_rec and str(active_p_rec.get("platform") or "").strip():
+            plat = str(active_p_rec["platform"]).strip()
+        if not plat:
+            plat = self.platform_var.get().strip() or "IT Services"
+        self.console_platform_var.set(plat)
+        return plat
+
+    def _on_console_project_select(self, _e=None) -> None:
+        lbl = self.console_project_var.get()
+        pr = self._console_project_map.get(lbl)
+        if not pr or not pr.get("folder_path"):
+            return
+        if self._norm_path(pr["folder_path"]) == self._norm_path(self.topic_dir_var.get()):
+            return
+        if not self._confirm_discard_dirty_task("switching Projects"):
+            self._refresh_console_project_task_selectors()
+            return
+        self.open_project_dir(pr["folder_path"], prompt_init=False)
+        self._record_dev_event("Console", "project_cb", "select_project", {"project": pr.get("title")}, {"folder": pr["folder_path"]})
+
+    def _on_console_task_select(self, _e=None) -> None:
+        lbl = self.console_task_var.get()
+        if lbl == "(No Active Task)":
+            return
+        tr = self._console_task_map.get(lbl)
+        if not tr or not tr.get("task_dir"):
+            return
+        if self._norm_path(tr["task_dir"]) == self._norm_path(self._task_dir):
+            return
+        rec = self.load_task_dir(tr["task_dir"], force=False)
+        if rec:
+            tid = tr.get("id")
+            eff_plat = ""
+            if tid:
+                eff = bk.get_effective_task_config_db(int(tid), db_path=self._db_path)
+                eff_plat = str(eff.get("platform") or "").strip()
+            if not eff_plat:
+                eff_plat = str(rec.get("platform") or tr.get("platform") or "").strip()
+            if eff_plat in bk.PLATFORMS and eff_plat != self.platform_var.get():
+                self.platform_var.set(eff_plat)
+            self._sync_console_platform_display(active_t_rec=tr)
+            self._record_dev_event("Console", "task_cb", "select_task", {"task": rec.get("name")}, {"task_dir": rec.get("task_dir")})
+        else:
+            self._refresh_console_project_task_selectors()
+
+
+
+
+
+
+
+
+    def _load_llm_slots_ui(self) -> None:
+        """Load the 3 LLM slots from SQLite into Console LLM state and dropdown."""
+        if self._start_hidden and self._db_path is None:
+            self._llm_slots = [dict(x) for x in bk.db.DEFAULT_LLM_SLOTS]
+            self._saved_router_url = ""
+        else:
+            self._llm_slots = bk.load_llm_slots(db_path=self._db_path)
+            val = bk.get_app_kv("external_router_url", "", db_path=self._db_path)
+            self._saved_router_url = val.strip()
+        self._refresh_llm_dropdown()
+        try:
+            self._known_llm_servers = bk.discover_active_llm_servers(
+                portable_root=Path(self.port_dir_v.get().strip() or str(bk.IDE_ROOT)) if hasattr(self, "port_dir_v") else bk.IDE_ROOT,
+                db_path=self._db_path,
+                slots=self._llm_slots,
+                probe_live=False,
+            )
+        except Exception:
+            self._known_llm_servers = []
+        if not self._start_hidden:
+            self._probe_all_llm_slots(scan_lan=True)
+
+
+
+    def _scan_llm_servers_now(self, silent: bool = False) -> None:
+        """Run on-demand or startup localhost + LAN LLM server auto-discovery in the background."""
+        if not silent:
+            self.activity_var.set("Scanning localhost and local network (LAN) for active LLM servers...")
+        slots = list(self._llm_slots)
+        port_root = Path(self.port_dir_v.get().strip() or str(bk.IDE_ROOT)) if hasattr(self, "port_dir_v") else bk.IDE_ROOT
+        db_p = self._db_path
+        vp = self._vault_path
+
+        def worker():
+            try:
+                found = bk.discover_active_llm_servers(
+                    portable_root=port_root, db_path=db_p, slots=slots,
+                    probe_live=True, vault_path=vp, include_cloud_catalog=True, scan_network=True,
+                )
+            except Exception:
+                found = []
+            self._q.put(("llm_known_servers" if silent else "llm_known_servers_scan", found))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+
+    def _slot_is_enabled(self, slot_num: int) -> bool:
+        s = next((x for x in (self._llm_slots or []) if int(x.get("slot") or 0) == int(slot_num)), None)
+        return bool(s.get("enabled", 1)) if s is not None else False
+
+    def _count_other_enabled_llms(self, exclude_slot: int) -> int:
+        """Count how many LLM slots other than exclude_slot are currently enabled."""
+        return sum(
+            1 for s in (self._llm_slots or [])
+            if int(s["slot"]) != int(exclude_slot) and bool(s.get("enabled", 1))
+        )
+
+    def _llm_slot_health_mode(self, slot_num: int) -> str:
+        """Return exact LLM health mode: 'server_offline' (Red), 'model_unavailable' (Amber), or 'online'."""
+        snum = int(slot_num)
+        if snum not in self._llm_slot_states:
+            return "online" if getattr(self, "_start_hidden", False) else "server_offline"
+        col, msg = self._llm_slot_states.get(snum, ("red", "Offline"))
+        low = (msg or "").lower()
+        if col == "green":
+            return "online"
+        if col == "gray":
+            if "disabled" in low:
+                return "online"
+            if "checking" in low and getattr(self, "_start_hidden", False):
+                return "online"
+            return "server_offline"
+        if col == "amber":
+            if "web search" in low:
+                return "online"
+            return "model_unavailable"
+        if col == "red":
+            if any(k in low for k in ("model", "not loaded", "not configured", "api key")) and not any(
+                k in low for k in ("offline", "off-line", "unreachable", "no internet", "base url blank")
+            ):
+                return "model_unavailable"
+            return "server_offline"
+        return "server_offline"
+
+    def _is_local_llm_slot(self, slot_num: int) -> bool:
+        """Return True strictly when slot_num points to the managed LocalLLM (llama-server) instance."""
+        s = next((x for x in (self._llm_slots or []) if int(x.get("slot") or 0) == int(slot_num)), None)
+        if not s:
+            return False
+        root = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+        return bool(pllm.is_portable_llm_slot(s, root))
+
+    def _is_llm_slot_offline(self, slot_num: int) -> bool:
+        """Return True when the LLM slot's server or model is currently offline/unavailable."""
+        return self._llm_slot_health_mode(slot_num) != "online"
+
+    def _style_llm_toggle_widget(
+        self, btn, slot_num: int, on: bool, offline: bool = False, health_mode: str | None = None,
+    ) -> None:
+        mode = health_mode or self._llm_slot_health_mode(slot_num)
+        if offline and mode == "online":
+            mode = "server_offline"
+        if isinstance(btn, ToggleSwitch):
+            is_con_local = (
+                btn is getattr(self, "_console_llm_toggle_switches", {}).get(int(slot_num))
+                and self._is_local_llm_slot(slot_num)
+            )
+            busy_state = getattr(self, "_local_llm_toggle_busy", "") if is_con_local else ""
+            if busy_state in ("starting", "stopping"):
+                lbl_txt = "Starting..." if busy_state == "starting" else "Stopping..."
+                btn.set_status(
+                    False, state="disabled", text=lbl_txt,
+                    fg=BRAG_STATUS_FG["amber"], offline=True, offline_color="#d97706",
+                )
+                tip = f"LocalLLM server is {lbl_txt.lower()}"
+            elif mode == "server_offline":
+                _c, detail = self._llm_slot_states.get(int(slot_num), ("red", "Server unreachable"))
+                btn.set_status(
+                    False, state=("normal" if is_con_local else "disabled"), text="Offline",
+                    fg=BRAG_STATUS_FG["red"], offline=True, offline_color="#c62828",
+                )
+                tip = (
+                    f"LocalLLM server is OFFLINE ({detail}). Click to START LocalLLM server."
+                    if is_con_local
+                    else f"LLM {slot_num} server is OFFLINE ({detail})."
+                )
+            elif mode == "model_unavailable":
+                _c, detail = self._llm_slot_states.get(int(slot_num), ("amber", "Model unavailable"))
+                btn.set_status(
+                    False, state=("normal" if is_con_local else "disabled"), text="Offline",
+                    fg=BRAG_STATUS_FG["amber"], offline=True, offline_color="#d97706",
+                )
+                tip = (
+                    f"LocalLLM model unavailable ({detail}). Click to START / reload LocalLLM server."
+                    if is_con_local
+                    else f"LLM {slot_num} server is online, but the model is unavailable ({detail})."
+                )
+            elif on:
+                btn.set_status(True, state="normal", text="Active", fg=BRAG_STATUS_FG["green"], offline=False)
+                tip = (
+                    "LocalLLM server is ACTIVE (Green). Click to STOP LocalLLM server."
+                    if is_con_local
+                    else f"LLM {slot_num} is ACTIVE (Green). Toggle switch to turn off."
+                )
+            else:
+                btn.set_status(False, state="normal", text="Off", fg="#555555", offline=False)
+                tip = (
+                    "LocalLLM server is OFF. Click to START / activate LocalLLM server."
+                    if is_con_local
+                    else f"LLM {slot_num} is OFF. Toggle switch to activate."
+                )
+            self._hover_tips[btn] = tip
+            if btn.caption_lbl is not None:
+                self._hover_tips[btn.caption_lbl] = tip
+            return
+        if mode == "server_offline":
+            _c, detail = self._llm_slot_states.get(int(slot_num), ("red", "Server unreachable"))
+            btn.configure(
+                text="Offline", bg=BTN_DIS_BG, fg=BRAG_STATUS_FG["red"], disabledforeground=BRAG_STATUS_FG["red"],
+                activebackground=BTN_DIS_BG, activeforeground=BRAG_STATUS_FG["red"],
+                relief="flat", state="disabled", cursor="arrow",
+            )
+            self._hover_tips[btn] = f"LLM {slot_num} server is OFFLINE ({detail})."
+        elif mode == "model_unavailable":
+            _c, detail = self._llm_slot_states.get(int(slot_num), ("amber", "Model unavailable"))
+            btn.configure(
+                text="Offline", bg=BTN_DIS_BG, fg=BRAG_STATUS_FG["amber"], disabledforeground=BRAG_STATUS_FG["amber"],
+                activebackground=BTN_DIS_BG, activeforeground=BRAG_STATUS_FG["amber"],
+                relief="flat", state="disabled", cursor="arrow",
+            )
+            self._hover_tips[btn] = f"LLM {slot_num} server is online, but the model is unavailable ({detail})."
+        elif on:
+            btn.configure(
+                text="Enabled", bg=BTN_EN_BG, fg=BRAG_STATUS_FG["green"], disabledforeground=BRAG_STATUS_FG["green"],
+                activebackground=BTN_EN_ACT, activeforeground=BRAG_STATUS_FG["green"],
+                relief="raised", state="normal", cursor="hand2",
+            )
+            self._hover_tips[btn] = f"LLM {slot_num} is ENABLED (Green). Click to disable."
+        else:
+            btn.configure(
+                text="Disabled", bg=BTN_EN_BG, fg="#000000", disabledforeground=BTN_DIS_FG,
+                activebackground=BTN_EN_ACT, activeforeground="#000000",
+                relief="sunken", state="normal", cursor="hand2",
+            )
+            self._hover_tips[btn] = f"LLM {slot_num} is DISABLED. Click to enable."
+
+    def _style_llm_toggle(self, slot_num: int) -> None:
+        snum = int(slot_num)
+        on = self._slot_is_enabled(snum)
+        mode = self._llm_slot_health_mode(snum)
+        is_off = (mode != "online")
+        con_sw = getattr(self, "_console_llm_toggle_switches", {}).get(snum)
+        if con_sw is not None:
+            try:
+                self._style_llm_toggle_widget(con_sw, snum, on, offline=is_off, health_mode=mode)
+            except tk.TclError:
+                pass
+        cbtn = self._console_llm_toggle_btns.get(snum)
+        if cbtn is not None and cbtn is not con_sw:
+            try:
+                self._style_llm_toggle_widget(cbtn, snum, on, offline=is_off, health_mode=mode)
+            except tk.TclError:
+                pass
+
+    def _toggle_console_local_llm_server(
+        self,
+        slot_num: int,
+        *,
+        starter=None,
+        stopper=None,
+        running_checker=None,
+        wait_ready_sec: float = 120.0,
+        synchronous: bool = False,
+    ) -> bool:
+        """Start or stop the managed LocalLLM server directly from its Console Offline/Active toggle switch."""
+        if getattr(self, "_local_llm_toggle_busy", ""):
+            return False
+        snum = int(slot_num)
+        is_online = (self._llm_slot_health_mode(snum) == "online")
+        is_active = is_online and self._slot_is_enabled(snum)
+        want_start = not is_active
+        root = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+        slot_rec = next((x for x in (self._llm_slots or []) if int(x.get("slot") or 0) == snum), {}) or {}
+        model_fname, slot_port = pllm.resolve_slot_local_llm_target(slot_rec, root)
+
+        self._local_llm_toggle_busy = "starting" if want_start else "stopping"
+        self._style_llm_toggle(snum)
+        self._sync_llm_chat_link(snum, slot_rec)
+        port_lbl = f" on :{slot_port}" if slot_port else ""
+        act_msg = f"Starting LocalLLM server{port_lbl} (loading model)..." if want_start else f"Stopping LocalLLM server{port_lbl}..."
+        self.activity_var.set(act_msg)
+        self.help_var.set(act_msg)
+
+        def _worker():
+            chk_ready = running_checker or (lambda r: pllm.is_portable_llm_ready(r, port=slot_port))
+            chk_tcp = running_checker or (lambda r: pllm.is_portable_llm_running(r, port=slot_port))
+            try:
+                if want_start:
+                    if not chk_ready(root):
+                        if starter is not None:
+                            msg = str(starter(root) or "LocalLLM server started.")
+                        else:
+                            if not pllm.llama_server_exe(root).is_file():
+                                raise RuntimeError("LocalLLM binary is not installed under LocalLLM\\llama\\.")
+                            msg = pllm.start_portable_llm(
+                                root,
+                                model_filename=model_fname,
+                                port=slot_port,
+                            )
+                        self._started_portable_llm = True
+                        deadline = time.time() + max(1.0, float(wait_ready_sec))
+                        while time.time() < deadline:
+                            if self._closing:
+                                return
+                            if chk_ready(root):
+                                break
+                            if starter is None and not pllm.is_portable_llm_process_alive(root) and not chk_tcp(root):
+                                tail = ""
+                                try:
+                                    lp = pllm.server_log_path(root)
+                                    if lp.is_file():
+                                        tail = lp.read_text(encoding="utf-8", errors="ignore")[-240:].strip()
+                                except Exception:
+                                    pass
+                                raise RuntimeError(f"LocalLLM exited while loading model. {tail}")
+                            time.sleep(0.4)
+                        if not chk_ready(root):
+                            raise RuntimeError(f"LocalLLM did not become ready within {int(wait_ready_sec)}s (still loading or blocked).")
+                    else:
+                        msg = "LocalLLM server is already running."
+                    self._q.put(("local_llm_toggle_done", (snum, "started", True, msg)))
+                else:
+                    if stopper is not None:
+                        stopper(root)
+                    else:
+                        pllm.stop_portable_llm(root, port=slot_port)
+                    deadline = time.time() + 6.0
+                    while time.time() < deadline and chk_tcp(root):
+                        time.sleep(0.25)
+                    self._q.put(("local_llm_toggle_done", (snum, "stopped", True, "LocalLLM server stopped.")))
+            except Exception as ex:
+                self._q.put(("local_llm_toggle_done", (snum, ("started" if want_start else "stopped"), False, str(ex))))
+
+        if synchronous:
+            _worker()
+            self._poll_queue()
+        else:
+            threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def _toggle_llm_slot(self, slot_num: int, from_console: bool = False) -> bool:
+        """Toggle an LLM slot Enabled/Disabled (or start/stop LocalLLM server directly from Console)."""
+        if from_console and self._is_local_llm_slot(slot_num):
+            return self._toggle_console_local_llm_server(slot_num)
+        snum = int(slot_num)
+        cur_on = self._slot_is_enabled(snum)
+        want_enabled = not cur_on
+        if self._is_llm_slot_offline(snum):
+            self._style_llm_toggle(snum)
+            if snum in self._llm_menu_en_vars:
+                self._llm_menu_en_vars[snum].set(cur_on)
+            msg = f"LLM {snum} is Off-Line and cannot be enabled."
+            self.activity_var.set(msg)
+            return False
+        if (not want_enabled) and self._count_other_enabled_llms(snum) == 0:
+            self._style_llm_toggle(snum)
+            if snum in self._llm_menu_en_vars:
+                self._llm_menu_en_vars[snum].set(True)
+            msg = "At least one LLM model must remain enabled."
+            self.activity_var.set(msg)
+            if not self._start_hidden:
+                messagebox.showinfo("LLM Required", msg, parent=self)
+            return False
+        if snum in self._llm_menu_en_vars:
+            self._llm_menu_en_vars[snum].set(want_enabled)
+        self._persist_llm_slot_enabled(snum, want_enabled)
+        return True
+
+    def _persist_llm_slot_enabled(
+        self,
+        slot_num: int,
+        enabled: bool,
+        *,
+        preserve_state: tuple[str, str] | None = None,
+        trigger_probe: bool = True,
+    ) -> None:
+        """Persist an Enabled/Disabled change cleanly and synchronize Console immediately."""
+        snum = int(slot_num)
+        cur = next((s for s in self._llm_slots if int(s["slot"]) == snum), None)
+        if cur is None:
+            return
+        saved = bk.save_llm_slot(
+            snum,
+            str(cur.get("name") or f"LLM {snum}"),
+            str(cur.get("tier") or "Local"),
+            str(cur.get("provider") or "openai"),
+            str(cur.get("base_url") or ""),
+            str(cur.get("model") or ""),
+            int(cur.get("context_window") or 32768),
+            int(cur.get("max_tokens") or 16384),
+            bool(enabled),
+            db_path=self._db_path,
+        )
+        self._llm_slots = [saved if int(x["slot"]) == snum else x for x in self._llm_slots]
+        self._llm_probe_gen += 1
+        if preserve_state is not None:
+            self._llm_slot_states[snum] = preserve_state
+        elif not enabled:
+            self._llm_slot_states[snum] = ("gray", "Disabled")
+            if self._llm_in_use_slot == snum:
+                self._llm_in_use_slot = None
+        else:
+            self._llm_slot_states[snum] = ("gray", "Checking...")
+        self._style_llm_toggle(snum)
+        self._refresh_llm_dropdown()
+        self._refresh_context_strip()
+        self._sync_llm_ready_from_slot_states()
+        self._update_send_state(set_activity=False)
+        self.activity_var.set(f"LLM {snum} ({saved.get('name', '')}) {'enabled' if enabled else 'disabled'}.")
+        if trigger_probe and (not self._start_hidden):
+            self._probe_all_llm_slots(force=True)
+
+    def get_selected_llm_slots(self) -> list[int]:
+        """Return list of active slot numbers (all enabled slots if Auto Select, else user's checked subset)."""
+        enabled_nums = [int(s["slot"]) for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])) if s.get("enabled", 1)]
+        if self._llm_auto_var.get():
+            return enabled_nums
+        picked = [n for n in enabled_nums if n in self._llm_sel_vars and bool(self._llm_sel_vars[n].get())]
+        return picked if picked else enabled_nums
+
+    def set_selected_llm_slots(self, slot_nums: list[int] | None) -> None:
+        """Programmatically select Auto Select (None/empty) or one/more LLM slot numbers."""
+        if not slot_nums:
+            self._llm_auto_var.set(True)
+            for v in self._llm_sel_vars.values():
+                v.set(False)
+        else:
+            wanted = {int(n) for n in slot_nums}
+            self._llm_auto_var.set(False)
+            for n, v in self._llm_sel_vars.items():
+                v.set(n in wanted)
+        self._on_llm_choice_change(from_auto=not bool(slot_nums))
+
+    def _update_llm_choice_caption(self) -> None:
+        enabled = [s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])) if s.get("enabled", 1)]
+        if self._llm_auto_var.get():
+            self.llm_choice_var.set("Auto Select")
+            return
+        picked = [s for s in enabled if int(s["slot"]) in self._llm_sel_vars and self._llm_sel_vars[int(s["slot"])].get()]
+        if not picked:
+            self._llm_auto_var.set(True)
+            self.llm_choice_var.set("Auto Select")
+        elif len(picked) == 1:
+            s = picked[0]
+            mdl = (s.get("model") or "").strip() or "(no model)"
+            self.llm_choice_var.set(f"LLM {s['slot']} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})")
+        else:
+            names = " + ".join(f"LLM {s['slot']} [{s.get('tier', 'Local')}]" for s in picked)
+            self.llm_choice_var.set(f"Multi ({len(picked)}): {names}")
+
+    def _refresh_llm_dropdown(self) -> None:
+        self.llm_menu.delete(0, "end")
+        self._llm_choice_map = {"Auto Select": None}
+        self.llm_menu.add_checkbutton(
+            label="Auto Select (All Enabled LLMs)",
+            variable=self._llm_auto_var,
+            command=lambda: self._on_llm_choice_change(from_auto=True),
+        )
+        self.llm_menu.add_separator()
+        enabled_slots = [s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])) if s.get("enabled", 1)]
+        valid_nums = {int(s["slot"]) for s in enabled_slots}
+        for old_k in list(self._llm_sel_vars):
+            if old_k not in valid_nums:
+                self._llm_sel_vars.pop(old_k, None)
+        for s in enabled_slots:
+            snum = int(s["slot"])
+            if snum not in self._llm_sel_vars:
+                self._llm_sel_vars[snum] = tk.BooleanVar(value=False)
+            mdl = (s.get("model") or "").strip() or "(no model)"
+            lbl = f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})"
+            self._llm_choice_map[lbl] = snum
+            self.llm_menu.add_checkbutton(
+                label=lbl,
+                variable=self._llm_sel_vars[snum],
+                command=lambda n=snum: self._on_llm_choice_change(from_auto=False, toggled_slot=n),
+            )
+        self.llm_menu.add_separator()
+        en_sub = tk.Menu(self.llm_menu, tearoff=0)
+        for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])):
+            snum = int(s["slot"])
+            is_on = bool(s.get("enabled", 1))
+            is_off = self._is_llm_slot_offline(snum)
+            var = self._llm_menu_en_vars.get(snum)
+            if var is None:
+                var = tk.BooleanVar(value=is_on)
+                self._llm_menu_en_vars[snum] = var
+            else:
+                var.set(is_on)
+            suffix = " [Off-Line]" if is_off else ""
+            en_sub.add_checkbutton(
+                label=f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')}{suffix}",
+                variable=var,
+                state="disabled" if is_off else "normal",
+                command=lambda n=snum: self._toggle_llm_slot(n, from_console=True),
+            )
+        self.llm_menu.add_cascade(label="Enable / Disable Models", menu=en_sub)
+        self._update_llm_choice_caption()
+
+    def _on_llm_choice_change(self, from_auto: bool = False, toggled_slot: int | None = None) -> None:
+        if from_auto:
+            if self._llm_auto_var.get():
+                for v in self._llm_sel_vars.values():
+                    v.set(False)
+            elif not any(v.get() for v in self._llm_sel_vars.values()):
+                self._llm_auto_var.set(True)
+        else:
+            any_checked = any(v.get() for v in self._llm_sel_vars.values())
+            self._llm_auto_var.set(not any_checked)
+        self._update_llm_choice_caption()
+        picked = self.get_selected_llm_slots()
+        if (not self._llm_auto_var.get()) and len(picked) == 1:
+            slot = next((s for s in self._llm_slots if int(s["slot"]) == picked[0]), None)
+            self._llm_in_use_slot = int(picked[0])
+            if slot and (slot.get("model") or "").strip() and not self._start_hidden:
+                try:
+                    info = bk.activate_llm_slot(slot)
+                    self._llm_switched = bool(self._conv_id or self._chat_turns)
+                    self._refresh_llm_bar()
+                    self.activity_var.set("LLM selection updated.")
+                except Exception as ex:
+                    self.activity_var.set(f"LLM switch warning: {ex}")
+        elif not (self._chat_proc and self._chat_proc.poll() is None):
+            self._llm_in_use_slot = None
+        if self._task_dir:
+            self.mark_task_dirty()
+        if not self._start_hidden:
+            self._sync_embedded_cline_llm(restart_if_running=True)
+        self._refresh_context_strip()
+
+
+    def _remove_console_llm_slot(self, slot_num: int) -> bool:
+        """Remove an LLM slot from Console Active Workspace & disable it (when >1 LLM is listed; protects sole online LLM)."""
+        snum = int(slot_num)
+        listed = [
+            int(x["slot"]) for x in self._llm_slots
+            if int(x["slot"]) not in self._console_hidden_llm_slots
+        ]
+        if len(listed) <= 1 or snum not in listed:
+            self.activity_var.set("At least one LLM Server/Model must remain listed.")
+            return False
+        online = [
+            int(x["slot"]) for x in self._llm_slots
+            if int(x["slot"]) not in self._console_hidden_llm_slots
+            and bool(x.get("enabled", 1))
+            and not self._is_llm_slot_offline(int(x["slot"]))
+            and self._llm_slot_states.get(int(x["slot"]), ("gray", ""))[0] in ("green", "amber")
+        ]
+        if online == [snum]:
+            self.activity_var.set("At least one online LLM Server/Model must remain active.")
+            return False
+        slot = next((x for x in self._llm_slots if int(x["slot"]) == snum), None)
+        if not slot:
+            return False
+        saved = bk.save_llm_slot(
+            snum,
+            str(slot.get("name") or f"LLM {snum}"),
+            str(slot.get("tier") or "Local"),
+            str(slot.get("provider") or "openai"),
+            str(slot.get("base_url") or ""),
+            str(slot.get("model") or ""),
+            int(slot.get("context_window") or 32768),
+            int(slot.get("max_tokens") or 16384),
+            False,
+            db_path=self._db_path,
+        )
+        self._llm_slots = [saved if int(x["slot"]) == snum else x for x in self._llm_slots]
+        self._console_hidden_llm_slots.add(snum)
+        self._llm_slot_states[snum] = ("gray", "Removed / Disabled")
+        if self._llm_in_use_slot == snum:
+            self._llm_in_use_slot = None
+        self._refresh_llm_dropdown()
+        self._refresh_context_strip()
+        self._refresh_llm_bar()
+        self.activity_var.set(f"Removed LLM {snum} ({saved.get('name', '')}) from Console Active Workspace.")
+        return True
+
+    def _apply_console_llm_change(
+        self, slot_num: int, name: str, tier: str, provider: str, base_url: str, model: str, api_key: str = "",
+    ) -> dict:
+        """Persist a quick Console LLM Server/Model change (enforcing localhost/Cloud-only model changes & unload-first)."""
+        slot = next((x for x in self._llm_slots if int(x["slot"]) == int(slot_num)), {})
+        sname = (name or "").strip() or f"LLM Slot {slot_num}"
+        prov = (provider or "openai").strip().lower()
+        clean_tier = (tier or "Local").strip()
+        clean_url = (base_url or "").strip()
+        clean_model = (model or "").strip()
+        old_model = str(slot.get("model") or "").strip()
+        old_url = str(slot.get("base_url") or "").strip()
+
+        cand_cfg = {"slot": int(slot_num), "name": sname, "tier": clean_tier, "provider": prov, "base_url": clean_url, "model": clean_model}
+        can_change_model, lock_reason = bk.is_slot_model_changeable(cand_cfg)
+        if not can_change_model and old_model and clean_model != old_model:
+            # Protect shared LAN LLM servers from model changes that would interrupt other users
+            if old_url.rstrip("/").lower() == clean_url.rstrip("/").lower() or str(slot.get("tier") or "").strip().lower() == "lan":
+                self.activity_var.set(lock_reason)
+                if not self._start_hidden:
+                    messagebox.showinfo("LAN Server Model Locked", lock_reason, parent=self)
+                clean_model = old_model
+
+        if (api_key or "").strip():
+            bk.save_llm_slot_api_key(int(slot_num), prov, api_key.strip(), vault_path=self._vault_path, server_name=sname)
+        saved = bk.save_llm_slot(
+            int(slot_num), sname, clean_tier, prov, clean_url, clean_model,
+            int(slot.get("context_window") or 32768), int(slot.get("max_tokens") or 16384), True, db_path=self._db_path,
+        )
+        self._llm_slots = [saved if int(x["slot"]) == int(slot_num) else x for x in self._llm_slots]
+        self._console_hidden_llm_slots.discard(int(slot_num))
+        # Localhost LLM model switch: ALWAYS unload currently running model(s) before loading the new model
+        if not self._start_hidden and can_change_model and bk.is_localhost_url(clean_url) and clean_model:
+            root = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+            is_pllm = pllm.is_portable_llm_slot(saved, root)
+            if is_pllm:
+                m_fname, m_port = pllm.resolve_slot_local_llm_target(saved, root)
+                eff_port = int(m_port or pllm.load_manifest(root).get("port") or pllm.DEFAULT_PORT)
+                if m_fname:
+                    try:
+                        pllm.save_manifest(root, {"active_model": m_fname, "active_alias": clean_model or Path(m_fname).stem, "port": eff_port})
+                    except Exception:
+                        pass
+                if pllm.llama_server_exe(root).is_file():
+                    self.activity_var.set(f"Unloading previous localhost model & loading {clean_model}...")
+                    def _sync_local_srv():
+                        try:
+                            unloaded = bk.unload_localhost_llm_models(saved, exclude_model=clean_model, portable_root=root)
+                            if unloaded:
+                                self._q.put(("act", f"Unloaded previous localhost model(s): {', '.join(unloaded)}"))
+                            live_list = bk.fetch_openai_models(clean_url or f"http://127.0.0.1:{eff_port}/v1", "", timeout=1.5)
+                            if clean_model not in live_list:
+                                pllm.stop_portable_llm(root, port=eff_port)
+                                msg_s = pllm.start_portable_llm(root, model_filename=m_fname, port=eff_port)
+                                self._started_portable_llm = True
+                                self._q.put(("act", f"LocalLLM restarted with {clean_model}: {msg_s}"))
+                            ok_ld, ld_msg = pllm.load_llama_model(eff_port, clean_model, portable_root=root, wait_sec=120.0)
+                            self._q.put(("local_llm_toggle_done", (int(slot_num), "started", ok_ld, ld_msg)))
+                        except Exception as ex_s:
+                            self._q.put(("local_llm_toggle_done", (int(slot_num), "started", False, str(ex_s))))
+                    threading.Thread(target=_sync_local_srv, daemon=True).start()
+            else:
+                def _unload_other_local():
+                    try:
+                        unloaded = bk.unload_localhost_llm_models(saved, exclude_model=clean_model, portable_root=root)
+                        if unloaded:
+                            self._q.put(("act", f"Unloaded previous localhost model(s): {', '.join(unloaded)}"))
+                    except Exception:
+                        pass
+                threading.Thread(target=_unload_other_local, daemon=True).start()
+        self._style_llm_toggle(int(slot_num))
+        self._refresh_llm_dropdown()
+        self._refresh_context_strip()
+        if not self._start_hidden:
+            self._sync_embedded_cline_llm(restart_if_running=True)
+        self._probe_all_llm_slots(force=True)
+        return saved
+
+    def _open_chat_url(self, url: str) -> bool:
+        """Open an LLM server's web chat interface URL in the user's default browser."""
+        u = (url or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return False
+        try:
+            webbrowser.open(u)
+            self.activity_var.set(f"Opened Chat UI: {u}")
+            return True
+        except Exception as ex:
+            self.activity_var.set(f"Could not open Chat UI ({u}): {ex}")
+            return False
+
+    def _change_console_llm_slot(self, slot_num: int) -> None:
+        """Open a quick Console dialog to change an LLM slot's Server/Model without going to System Administration."""
+        slot = next((x for x in self._llm_slots if int(x["slot"]) == int(slot_num)), None)
+        if not slot:
+            return
+        if not self._known_llm_servers:
+            try:
+                self._known_llm_servers = bk.discover_active_llm_servers(db_path=self._db_path, scan_lan=False)
+            except Exception:
+                self._known_llm_servers = []
+        dlg = ttk.Frame(self._console_inline_host, padding=10)
+        hdr = tk.Frame(dlg, bg=UI_HDR_BG, bd=1, relief="groove")
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr, text=f"Change LLM {slot_num} Server / Model (Inline)", bg=UI_HDR_BG, fg="#000000",
+            font=("Segoe UI", 9, "bold"), anchor="w", padx=8, pady=3,
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(hdr, text="Back / Cancel", command=self._close_console_inline_panel).pack(side="right", padx=4, pady=2)
+        frm = ttk.Frame(dlg, padding=6)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        srv_names = [
+            str(x.get("name") or "").strip() for x in self._known_llm_servers
+            if str(x.get("name") or "").strip() and str(x.get("name") or "").strip().lower() != "custom"
+        ]
+        cur_name = str(slot.get("name") or "")
+        if cur_name and cur_name not in srv_names:
+            srv_names.insert(0, cur_name)
+        name_v = tk.StringVar(value=cur_name)
+        tier_v = tk.StringVar(value=str(slot.get("tier") or "Local"))
+        prov_v = tk.StringVar(value=str(slot.get("provider") or "openai"))
+        url_v = tk.StringVar(value=str(slot.get("base_url") or ""))
+        mdl_v = tk.StringVar(value=str(slot.get("model") or ""))
+        key_v = tk.StringVar(value="")
+        st_v = tk.StringVar(value="Choose a Server and Model, then click Apply.")
+
+        ttk.Label(frm, text="LLM Server:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=3)
+        srv_cb = ttk.Combobox(frm, textvariable=name_v, values=srv_names, width=42)
+        srv_cb.grid(row=0, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Label(frm, text="Tier / Provider:").grid(row=1, column=0, sticky="w", pady=3)
+        tp = ttk.Frame(frm)
+        tp.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Combobox(tp, textvariable=tier_v, values=("Local", "LAN", "Cloud"), state="readonly", width=10).pack(side="left")
+        ttk.Combobox(tp, textvariable=prov_v, values=("openai", "anthropic", "gemini", "ollama"), state="readonly", width=12).pack(side="left", padx=(6, 0))
+        ttk.Label(frm, text="Chat URL:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", pady=3)
+        chat_url_holder: list[str] = [""]
+        chat_link_lbl = tk.Label(
+            frm, text="Not available", bg=UI_BG, fg="#6c757d",
+            font=("Segoe UI", 9), anchor="w", cursor="", padx=6, pady=2,
+            highlightthickness=0, highlightbackground="#93c5fd",
+        )
+        chat_link_lbl.grid(row=2, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=3)
+        chat_link_lbl.bind("<Button-1>", lambda _e: self._open_chat_url(chat_url_holder[0]) if chat_url_holder[0] else None)
+        chat_link_lbl.bind("<Enter>", lambda _e: chat_link_lbl.configure(bg="#dbeafe", fg="#1e40af") if chat_url_holder[0] else None, add="+")
+        chat_link_lbl.bind("<Leave>", lambda _e: chat_link_lbl.configure(bg="#e8f0fe", fg="#1d4ed8") if chat_url_holder[0] else None, add="+")
+        ttk.Label(frm, text="API URL:").grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Entry(frm, textvariable=url_v).grid(row=3, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Label(frm, text="Model:", font=("Segoe UI", 9, "bold")).grid(row=4, column=0, sticky="w", pady=3)
+        mdl_cb = ttk.Combobox(frm, textvariable=mdl_v, width=34)
+        mdl_cb.grid(row=4, column=1, sticky="ew", padx=(6, 4), pady=3)
+
+        def _refresh_chat_url_link(*_a, probe_bg: bool = False) -> None:
+            cfg_c = {
+                "slot": int(slot_num), "name": name_v.get().strip(),
+                "tier": tier_v.get().strip(), "provider": prov_v.get().strip().lower() or "openai",
+                "base_url": url_v.get().strip(),
+            }
+            cu = bk.resolve_llm_chat_url(cfg_c, probe_webui=False)
+            chat_url_holder[0] = cu
+            if cu:
+                chat_link_lbl.configure(
+                    text=f"{cu}  \u2197", bg="#e8f0fe", fg="#1d4ed8",
+                    font=("Segoe UI", 9, "bold", "underline"), cursor="hand2",
+                    highlightthickness=1, highlightbackground="#93c5fd",
+                )
+                self._bind_hover(chat_link_lbl, f"Open web chat interface in browser: {cu}")
+            else:
+                chat_link_lbl.configure(
+                    text="Not available", bg=UI_BG, fg="#6c757d",
+                    font=("Segoe UI", 9), cursor="", highlightthickness=0,
+                )
+                self._bind_hover(chat_link_lbl, "No browser chat interface detected for this LLM server.")
+                if probe_bg and cfg_c["base_url"] and not self._start_hidden:
+                    def _bg_cu(snap=dict(cfg_c)) -> None:
+                        found_u = bk.resolve_llm_chat_url(snap, probe_webui=True)
+                        if found_u and not self._closing:
+                            try:
+                                self.after(0, lambda u=found_u: _refresh_chat_url_link(probe_bg=False) if dlg.winfo_exists() else None)
+                            except (tk.TclError, RuntimeError):
+                                pass
+                    threading.Thread(target=_bg_cu, daemon=True).start()
+
+        def _sync_model_lock(*_a) -> bool:
+            cfg_now = {
+                "slot": int(slot_num), "name": name_v.get().strip(),
+                "tier": tier_v.get().strip(), "provider": prov_v.get().strip().lower() or "openai",
+                "base_url": url_v.get().strip(),
+            }
+            _refresh_chat_url_link(probe_bg=True)
+            ok_chg, why_lock = bk.is_slot_model_changeable(cfg_now)
+            if ok_chg:
+                mdl_cb.configure(state="normal")
+                fetch_btn.configure(state="normal")
+            else:
+                mdl_cb.configure(state="disabled")
+                fetch_btn.configure(state="disabled")
+                st_v.set(why_lock)
+            return ok_chg
+
+        def _fetch() -> None:
+            if not _sync_model_lock():
+                return
+            if self._start_hidden:
+                return
+            st_v.set("Fetching models from server...")
+            cfg = {"slot": int(slot_num), "name": name_v.get().strip(), "provider": prov_v.get().strip().lower() or "openai", "base_url": url_v.get().strip(), "tier": tier_v.get().strip()}
+            k = key_v.get().strip()
+            def _w() -> None:
+                try:
+                    mdls = bk.fetch_slot_models(cfg, api_key=k)
+                except Exception as exc:
+                    if not self._closing:
+                        try:
+                            self.after(0, lambda e=exc: st_v.set(f"Fetch failed: {e}") if dlg.winfo_exists() else None)
+                        except (tk.TclError, RuntimeError):
+                            pass
+                    return
+                def _ok() -> None:
+                    if dlg.winfo_exists():
+                        mdl_cb.configure(values=mdls)
+                        if mdls and mdl_v.get().strip() not in mdls:
+                            mdl_v.set(mdls[0])
+                        if _sync_model_lock():
+                            st_v.set(f"Loaded {len(mdls)} model(s)." if mdls else "No models returned; enter model ID manually.")
+                if not self._closing:
+                    try:
+                        self.after(0, _ok)
+                    except (tk.TclError, RuntimeError):
+                        pass
+            threading.Thread(target=_w, daemon=True).start()
+
+        fetch_btn = ttk.Button(frm, text="Fetch", command=_fetch, width=8)
+        fetch_btn.grid(row=4, column=2, sticky="e", pady=3)
+        ttk.Label(frm, text="API Key (opt.):").grid(row=5, column=0, sticky="w", pady=3)
+        ttk.Entry(frm, textvariable=key_v, show="*").grid(row=5, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+
+        def _pick(_e=None) -> None:
+            srv = next((x for x in self._known_llm_servers if str(x.get("name") or "").strip().lower() == name_v.get().strip().lower()), None)
+            if srv:
+                tier_v.set(str(srv.get("tier") or tier_v.get()))
+                prov_v.set(str(srv.get("provider") or "openai"))
+                url_v.set(str(srv.get("base_url") or ""))
+                if srv.get("model"):
+                    mdl_v.set(str(srv.get("model")))
+                if _sync_model_lock():
+                    _fetch()
+
+        srv_cb.bind("<<ComboboxSelected>>", _pick)
+        name_v.trace_add("write", lambda *_a: _refresh_chat_url_link(probe_bg=False))
+        prov_v.trace_add("write", lambda *_a: _refresh_chat_url_link(probe_bg=False))
+        tier_v.trace_add("write", _sync_model_lock)
+        url_v.trace_add("write", _sync_model_lock)
+        ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 4))
+
+        def _apply() -> None:
+            self._apply_console_llm_change(slot_num, name_v.get(), tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get())
+            self._close_console_inline_panel()
+
+        bf = ttk.Frame(frm)
+        bf.grid(row=7, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        ttk.Button(bf, text="Apply", command=_apply, width=10).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text="Cancel", command=self._close_console_inline_panel, width=10).pack(side="left")
+        dlg._chat_link_lbl = chat_link_lbl  # type: ignore[attr-defined]
+        dlg._chat_url_holder = chat_url_holder  # type: ignore[attr-defined]
+        self._show_console_inline_panel(dlg)
+        if _sync_model_lock():
+            _fetch()
+
+
+
+
+    def _trigger_post_error_health_and_diagnosis(
+        self, err_text: str, failed_slot: int | None = None,
+    ) -> None:
+        """After a Console error: deep-probe failing LLM + check all LLMs, log sanitized snapshot, and auto-diagnose."""
+        if self._diag_in_flight:
+            return
+        if self._start_hidden and self._log_dir is None:
+            return
+        self._diag_in_flight = True
+        self.activity_var.set("Running post-error LLM health check & auto-diagnosis...")
+        slots = [dict(s) for s in self._llm_slots]
+        web_on = bool(self.web_var.get())
+        agent_name = self.agent_var.get()
+        topic_name = self.topic_var.get()
+        log_dir = self._log_dir
+        diag_caller = self._diag_caller
+
+        def worker():
+            try:
+                probed: dict[int, tuple[str, str]] = {}
+                for s in slots:
+                    snum = int(s["slot"])
+                    probed[snum] = bk.probe_llm_slot(
+                        s, web_search_on=web_on, deep_check=(snum == failed_slot),
+                    )
+                self._q.put(("llm_slots_probe", probed))
+                health_summary = {str(k): {"rag": v[0], "detail": v[1]} for k, v in probed.items()}
+                bk.log_event(
+                    "llm", "error_health_check",
+                    status="warn" if any(v[0] == "red" for v in probed.values()) else "ok",
+                    details={"failed_slot": failed_slot, "slots": health_summary},
+                    log_dir=log_dir,
+                )
+                any_online = any(v[0] in ("green", "amber") for v in probed.values())
+                parts = []
+                for s in sorted(slots, key=lambda x: int(x["slot"])):
+                    sn = int(s["slot"])
+                    rc, rm = probed.get(sn, ("gray", "Not tested"))
+                    parts.append(f"LLM {sn}: {rc.upper()}" + (f" ({rm[:65]})" if rc != "green" else ""))
+                hc_line = " | ".join(parts) + (" — running Auto-Diagnosis..." if any_online else " — no online LLM available.")
+                self._q.put(("diag_health", (failed_slot, probed, hc_line)))
+                if not any_online:
+                    res = {
+                        "ok": False, "slot": None, "name": "", "model": "", "tier": "",
+                        "diagnosis": "", "reason": "All configured LLMs failed health check; no LLM is online to diagnose this error.",
+                    }
+                else:
+                    ctx = {
+                        "failed_slot": failed_slot, "agent": agent_name,
+                        "topic": topic_name, "health": health_summary,
+                    }
+                    res = bk.diagnose_error_with_available_llms(
+                        err_text, failed_slot, slots, probed,
+                        context_info=ctx, llm_caller=diag_caller,
+                    )
+                bk.log_event(
+                    "llm", "error_diagnosis",
+                    status="ok" if res.get("ok") else "warn",
+                    details={
+                        "failed_slot": failed_slot,
+                        "diag_slot": res.get("slot"),
+                        "diag_model": res.get("model"),
+                        "reason": res.get("reason"),
+                        "summary": (res.get("diagnosis") or "")[:320],
+                    },
+                    log_dir=log_dir,
+                )
+                self._q.put(("auto_diag", res))
+            except Exception as ex:
+                bk.log_error("auto_diag_worker", ex, log_dir=log_dir)
+            finally:
+                self._diag_in_flight = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_llm_health(self) -> None:
+        """Periodic 30-second silent background check of all visible LLM servers (zero flicker, non-blocking)."""
+        self._llm_health_poll_job = None
+        if getattr(self, "_closing", False):
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        should_probe = (
+            (not self._start_hidden)
+            and (not self._llm_probe_in_flight)
+            and (not getattr(self, "_local_llm_toggle_busy", ""))
+            and (not getattr(self, "_chat_busy", False))
+        )
+        if should_probe:
+            try:
+                if str(self.state()) == "iconic":
+                    should_probe = False
+            except tk.TclError:
+                pass
+        if should_probe:
+            self._probe_all_llm_slots(force=False, scan_lan=False, periodic=True)
+        try:
+            self._llm_health_poll_job = self.after(self.LLM_HEALTH_POLL_MS, self._poll_llm_health)
+        except tk.TclError:
+            pass
+
+    def _probe_all_llm_slots(self, force: bool = False, scan_lan: bool = False, periodic: bool = False) -> None:
+        if self._llm_probe_in_flight:
+            if force:
+                self._llm_probe_pending = True
+            return
+        self._llm_probe_in_flight = True
+        self._llm_probe_pending = False
+        gen = self._llm_probe_gen
+        hidden_set = set(getattr(self, "_console_hidden_llm_slots", set()) or set())
+        slots = [
+            dict(s) for s in self._llm_slots
+            if (not periodic) or (int(s["slot"]) not in hidden_set)
+        ]
+        prev_snap = dict(self._llm_slot_states)
+        web_on = bool(self.web_var.get())
+
+        def worker():
+            res = {}
+            models_by_slot: dict[int, list[str]] = {}
+            try:
+                for s in slots:
+                    snum = int(s["slot"])
+                    res[snum] = bk.probe_llm_slot(s, web_search_on=web_on)
+                    try:
+                        bk.resolve_llm_chat_url(s, probe_webui=True)
+                    except Exception:
+                        pass
+                    was_green = (prev_snap.get(snum, ("", ""))[0] == "green")
+                    if res[snum][0] != "red" and s.get("enabled", 1) and ((not periodic) or (not was_green)):
+                        try:
+                            m_list = bk.fetch_slot_models(s)
+                            if m_list:
+                                models_by_slot[snum] = m_list
+                        except Exception:
+                            pass
+            finally:
+                for snum, m_list in models_by_slot.items():
+                    self._q.put(("llm_models", (snum, m_list, "", True)))
+                self._q.put(("llm_slots_probe", (gen, res)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        if scan_lan and not self._start_hidden:
+            self._scan_llm_servers_now(silent=True)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    def _is_default_topic_dir(self, path_str: str) -> bool:
+        norm = str(Path(path_str)).lower().rstrip("\\/") if path_str else ""
+        return any(str(Path(v["dir"])).lower().rstrip("\\/") == norm for v in bk.PLATFORMS.values())
+
+    def _reset_console_transcript(self, status_msg: str = "Idle - Project ready") -> None:
+        self._conv_id = None
+        self._synced_stamp = ""
+        self._native_opened = False
+        self._llm_switched = False
+        self._chat_turns.clear()
+        self._trace.clear()
+        self.chat_out.configure(state="normal")
+        self.chat_out.delete("1.0", "end")
+        self.chat_out.configure(state="disabled")
+        self.activity_var.set(status_msg)
+        if hasattr(self, "stop_btn"):
+            self._sync_cancel_clear_btn()
+
+    def _on_topic_change(self, reset_dir: bool = True) -> None:
+        platform = self.platform_var.get()
+        cur_dir = self.topic_dir_var.get().strip()
+        has_proj_md = bool(cur_dir) and (Path(cur_dir) / bk.PROJECT_MD_NAME).is_file()
+        if reset_dir:
+            if not has_proj_md or self._is_default_topic_dir(cur_dir):
+                self.topic_dir_var.set(bk.PLATFORMS[platform]["dir"])
+                self._project_name = Path(bk.PLATFORMS[platform]["dir"]).name
+                self._extra_folders.clear()
+                self._conv_id = None
+                self._synced_stamp = ""
+                self._native_opened = False
+                self._chat_turns.clear()
+                self._llm_switched = False
+            else:
+                self._sync_active_project_md()
+        if platform == "WordPress & Websites":
+            self.wp_bar.pack(fill="x", pady=(4, 0))
+            if not self._top_panels_hidden and str(self.console_top_panel) in self._pane_names():
+                self.console_paned.paneconfigure(self.console_top_panel, height=self._top_panel_max_h())
+        else:
+            self.wp_bar.pack_forget()
+            if not self._top_panels_hidden and str(self.console_top_panel) in self._pane_names():
+                self.console_paned.paneconfigure(self.console_top_panel, height=self._top_panel_max_h())
+        self.console_platform_var.set(platform)
+        self._refresh_context_strip()
+        if self._updates:
+            self._apply_updates(self._updates, verbose=False)
+
+    def _collect_project_target_records(self) -> list[dict]:
+        """Collect non-secret target descriptors for Project.md."""
+        return [entry for _key, entry, _is_conn in self._collect_console_targets()]
+
+    def _on_input_change(self, _e=None) -> None:
+        """Enable Send only when text is non-empty and mark active Task dirty as soon as user types."""
+        if self._task_dir:
+            cur_draft = self.chat_in.get("1.0", "end-1c")
+            if cur_draft != self._saved_draft_text:
+                self.mark_task_dirty()
+        self._update_send_state(set_activity=False)
+
+    def _sync_active_project_md(self, cline_session_id: str | None = None) -> None:
+        pdir = self.topic_dir_var.get().strip()
+        if not pdir or not (Path(pdir) / bk.PROJECT_MD_NAME).is_file():
+            return
+        db_targets: list[dict] = []
+        desc = ""
+        pid = self._active_project_db_id()
+        if pid is not None and (not self._start_hidden or self._db_path is not None):
+            try:
+                prec = bk.get_project_db(pid, db_path=self._db_path)
+                if prec:
+                    desc = str(prec.get("description") or "")
+                db_targets = bk.list_project_targets_db(pid, include_ancestors=False, include_children=True, db_path=self._db_path)
+            except Exception:
+                pass
+        eff_sid = cline_session_id if cline_session_id is not None else (self._conv_id or None)
+        bk.sync_project_md(
+            pdir,
+            self.topic_var.get(),
+            extra_folders=self._extra_folders,
+            targets=self._collect_project_target_records(),
+            web_server=self.web_srv_var.get().strip(),
+            database=self.db_var.get().strip(),
+            project_name=self._project_name,
+            description=desc or None,
+            llm_slots=self._llm_slots,
+            db_targets=db_targets or None,
+            cline_session_id=eff_sid,
+        )
+        if not self._start_hidden or self._db_path is not None:
+            try:
+                bk.upsert_project_db(pdir, self._project_name, platform=self.platform_var.get(), db_path=self._db_path)
+            except Exception:
+                pass
+        if self._task_dir:
+            self.mark_task_dirty()
+
+    def close_active_project(self) -> bool:
+        """Cleanly close the active Project (persisting Project.md & session) and leave Console chatting to active LLM."""
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return False
+        pdir = self.topic_dir_var.get().strip()
+        if not pdir:
+            return False
+        if not self._start_hidden and not self._confirm_discard_dirty_task("closing the active Project"):
+            return False
+        # Save latest Project.md descriptors, checksummed artifact bundle & Cline session ID
+        try:
+            self._sync_active_project_md()
+            bk.export_project_bundle(pdir, db_path=self._db_path)
+        except Exception:
+            pass
+        if hasattr(self, "cline_embed") and self.cline_embed is not None:
+            try:
+                self.cline_embed.stop()
+            except Exception:
+                pass
+        closed_name = self._project_name or Path(pdir).name or "Project"
+        self.topic_dir_var.set("")
+        self._project_name = ""
+        self._extra_folders = []
+        self._task_name = ""
+        self._task_dir = ""
+        self._task_dirty = False
+        self._saved_draft_text = ""
+        self._conv_id = None
+        self._synced_stamp = ""
+        self._native_opened = False
+        if not self._start_hidden:
+            bk.clear_last_project()
+        # Switch Console cleanly into Direct Chat against the active LLM model
+        if "Direct Chat" in list(self.agent_cb["values"]):
+            self.agent_var.set("Direct Chat")
+            self._update_snap_btn_label()
+            self._sync_console_view_mode(launch_cline=False)
+        self.console_project_var.set("(No Active Project — Direct LLM Chat)")
+        self.console_task_var.set("(No Active Task)")
+        self._reset_console_transcript(f"Closed Project '{closed_name}' — Console ready for Direct LLM Chat.")
+        self._refresh_context_strip()
+        self._update_send_state()
+        return True
+
+    def clear_console_history(self, sessions_db_override: Path | None = None) -> dict | None:
+        """Archive current Cline/Console context history into <Project>\\History\\ & SQLite, then clear active session."""
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return None
+        pdir = self.topic_dir_var.get().strip()
+        agent = self.agent_var.get()
+        sid = self._conv_id or ""
+        if not sid and pdir:
+            try:
+                sess = bk.get_cline_session(cwd=pdir)
+                if sess:
+                    sid = str(sess.get("session_id") or "")
+            except Exception:
+                pass
+        res = bk.archive_and_clear_cline_history(
+            pdir,
+            session_id=sid,
+            turns=list(self._chat_turns),
+            project_id=self._active_project_db_id(),
+            task_id=self._active_task_db_id(),
+            agent=agent,
+            db_path=self._db_path,
+            sessions_db_override=sessions_db_override,
+        )
+        self._conv_id = None
+        self._synced_stamp = ""
+        self._native_opened = False
+        self._chat_turns.clear()
+        if pdir and (Path(pdir) / bk.PROJECT_MD_NAME).is_file():
+            try:
+                self._sync_active_project_md(cline_session_id="")
+            except Exception:
+                pass
+        self._reset_console_transcript(f"New Cline Session started (archived {res.get('turn_count', 0)} turn(s)).")
+        if agent == "Cline" and hasattr(self, "cline_embed") and not self._start_hidden:
+            self.cline_embed.start(pdir or str(IDE_ROOT), None, force_restart=True)
+        self.activity_var.set(f"New Cline Session started (archived -> {Path(res['archive_md_path']).name}).")
+        return res
+
+    def create_project_in_dir(
+        self,
+        project_dir: str,
+        platform: str,
+        extra_folders: list[str] | None = None,
+        include_targets: bool = True,
+        web_server: str = "",
+        database: str = "",
+        project_name: str = "",
+        parent_project_id: int | None = None,
+        description: str = "",
+        extra_platforms: list[str] | None = None,
+        extra_ignores: list[str] | None = None,
+        move_reference_docs: bool = False,
+    ) -> dict:
+        """Create/initialize a Project folder, provision default Cross-OS + platform connectors, register in SQLite & switch Console."""
+        t = platform if platform in bk.PLATFORMS else "IT Services"
+        extras = [str(p).strip() for p in (extra_platforms or []) if str(p).strip() in bk.PLATFORMS and str(p).strip() != t]
+        ws = web_server or self.web_srv_var.get().strip()
+        db = database or self.db_var.get().strip()
+        targets = self._collect_project_target_records() if include_targets else []
+        info = bk.create_project(
+            project_dir, t,
+            extra_folders=extra_folders or [],
+            targets=targets,
+            web_server=ws, database=db,
+            project_name=project_name,
+            description=description,
+            llm_slots=self._llm_slots,
+            extra_platforms=extras,
+            extra_ignores=extra_ignores,
+            move_reference_docs=move_reference_docs,
+        )
+        self.platform_var.set(t)
+        self._extra_platforms = list(extras)
+        if ws:
+            self.web_srv_var.set(ws)
+        if db:
+            self.db_var.set(db)
+        self.topic_dir_var.set(info["project_dir"])
+        self._project_name = info["name"]
+        self._task_name = ""
+        self._task_dir = ""
+        self._task_dirty = False
+        self._saved_draft_text = ""
+        self._extra_folders = list(info["extra_folders"])
+        try:
+            bk.supplement_project_connectors(
+                info["project_dir"], [t] + extras, targets,
+                portable_root=IDE_ROOT, enable_mcps=(not self._start_hidden),
+            )
+        except Exception:
+            pass
+        self._reset_console_transcript(f"Project ready: {info['name']} ({t})")
+        self._on_topic_change(reset_dir=False)
+        if not self._start_hidden or self._db_path is not None:
+            try:
+                bk.mark_project_closed(info["project_dir"], False, db_path=self._db_path)
+                prec = bk.sync_project_db(info["project_dir"], db_path=self._db_path)
+                if prec:
+                    cfg = {
+                        "platform": t,
+                        "llm_models": [f"{s.get('provider')}/{s.get('model')}" for s in self._llm_slots if s.get("enabled", 1) and s.get("model")],
+                        "target_computers": [tg.get("alias") or tg.get("host") for tg in targets],
+                        "target_folders": list(info.get("folders") or [info["project_dir"]]),
+                    }
+                    upd: dict = {"config_json": cfg}
+                    if parent_project_id is not None:
+                        upd["parent_project_id"] = int(parent_project_id)
+                    bk.update_project_db(int(prec["id"]), upd, db_path=self._db_path)
+                self._refresh_projects_tree(sync_disk=False)
+            except Exception:
+                pass
+        self._refresh_console_project_task_selectors()
+        self._record_dev_event("Console", "new_project_btn", "create_project", {"platform": t, "parent_project_id": parent_project_id}, {"project_name": info["name"]})
+        if not self._start_hidden:
+            try:
+                bk.ensure_project_junction(info["project_dir"], info.get("name", ""))
+            except Exception:
+                pass
+            bk.save_last_project(info["project_dir"])
+        return info
+
+    def open_project_dir(self, project_dir: str, prompt_init: bool = True) -> dict | None:
+        """Open a Project root folder containing Project.md (resolving subfolders up to Project.md)."""
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return None
+        res_root = bk.resolve_project_root(project_dir)
+        if res_root.get("found"):
+            project_dir = str(res_root["root"])
+        info = bk.load_project(project_dir)
+        if not info["exists"]:
+            if prompt_init:
+                self.open_or_init_project_folder(project_dir)
+                return None
+            self.topic_dir_var.set(str(Path(project_dir)))
+            self._project_name = Path(project_dir).name or "Project"
+            self._task_name = ""
+            self._task_dir = ""
+            self._task_dirty = False
+            self._extra_folders.clear()
+            if not self._start_hidden:
+                try:
+                    bk.ensure_project_junction(project_dir, self._project_name)
+                except Exception:
+                    pass
+            self._reset_console_transcript(f"Opened folder: {project_dir}")
+            self._on_topic_change(reset_dir=False)
+            return info
+
+        norm_pf = bk.normalize_project_type(info.get("platform"))
+        if norm_pf in bk.PLATFORMS:
+            self.platform_var.set(norm_pf)
+        if info["web_server"]:
+            self.web_srv_var.set(info["web_server"])
+        if info["database"]:
+            self.db_var.set(info["database"])
+        self.topic_dir_var.set(info["project_dir"])
+        self._project_name = info["name"]
+        self._task_name = ""
+        self._task_dir = ""
+        self._task_dirty = False
+        self._extra_folders = list(info["extra_folders"])
+        self._apply_project_targets(info["targets"])
+        try:
+            bk.supplement_project_connectors(
+                info["project_dir"], [self.platform_var.get()] + list(getattr(self, "_extra_platforms", []) or []),
+                info["targets"], portable_root=IDE_ROOT, enable_mcps=(not self._start_hidden),
+            )
+        except Exception:
+            pass
+        self._reset_console_transcript(f"Opened Project: {info['name']} ({self.topic_var.get()})")
+        self._on_topic_change(reset_dir=False)
+        # Automatically restore Cline chat / context history from Project.md or Cline sessions.db
+        saved_sid = str(info.get("cline_session_id") or "").strip()
+        sess = bk.get_cline_session(session_id=saved_sid or None, cwd=info["project_dir"])
+        if sess:
+            self._conv_id = str(sess.get("session_id") or saved_sid)
+            turns = bk.read_session_turns(str(sess.get("messages_path") or ""))
+            if turns:
+                self._chat_turns = list(turns)
+                self._synced_stamp = f"{self._conv_id}|{sess.get('updated_at', '')}"
+                self._render_turns_to_console(self._chat_turns)
+                self.activity_var.set(f"Restored Cline history ({len(turns)} message(s)) for '{info['name']}'.")
+        elif saved_sid:
+            self._conv_id = saved_sid
+        self._sync_cline_session(auto=False)
+        if self._ui_ready and self.agent_var.get() == "Cline" and hasattr(self, "cline_embed") and not self._start_hidden:
+            if getattr(self, "_cline_gate_frame", None) is not None:
+                self.show_console_setup_form()
+            else:
+                self.cline_embed.start(info["project_dir"], self._conv_id, force_restart=True)
+        if not self._start_hidden or self._db_path is not None:
+            try:
+                bk.mark_project_closed(info["project_dir"], False, db_path=self._db_path)
+                bk.sync_project_db(info["project_dir"], db_path=self._db_path)
+                self._refresh_projects_tree(sync_disk=False)
+            except Exception:
+                pass
+        self._refresh_console_project_task_selectors()
+        if not self._start_hidden:
+            try:
+                bk.ensure_project_junction(info["project_dir"], info.get("name", ""))
+            except Exception:
+                pass
+            bk.save_last_project(info["project_dir"])
+        return info
+
+    def _apply_project_targets(self, proj_targets: list[dict]) -> None:
+        """Pre-fill non-secret target slots from Project.md without clobbering active sessions."""
+        if not proj_targets:
+            return
+        active_by_slot = {int(t.get("slot", 0)): t for t in bk.load_targets()}
+        for t in proj_targets:
+            slot = int(t.get("slot", 0) or 0)
+            if not (1 <= slot <= len(self._slots)) or slot in active_by_slot:
+                continue
+            sf = self._slots[slot - 1]
+            sf.load_entry(t)
+            if t.get("protocol") != "local":
+                sf.status_var.set("Loaded from Project.md (Not Logged In)")
+
+    def _show_console_inline_panel(self, panel: tk.Widget) -> None:
+        """Mount an inline form inside the Console parent panel (zero floating Toplevel)."""
+        if self._console_active_inline is not None:
+            try:
+                self._console_active_inline.destroy()
+            except Exception:
+                pass
+        for child in list(self._console_inline_host.winfo_children()):
+            child.pack_forget()
+        if hasattr(self, "cline_embed") and self.cline_embed is not None:
+            try:
+                self.cline_embed.set_visible(False)
+            except Exception:
+                pass
+        self.console_paned.pack_forget()
+        self._console_inline_host.pack(fill="both", expand=True)
+        panel.pack(fill="both", expand=True)
+        self._console_active_inline = panel
+
+    def _close_console_inline_panel(self) -> None:
+        """Close the active inline Console panel and restore the Console workspace."""
+        if self._console_active_inline is not None:
+            try:
+                self._console_active_inline.destroy()
+            except Exception:
+                pass
+        for child in list(self._console_inline_host.winfo_children()):
+            child.pack_forget()
+        self._console_active_inline = None
+        self._console_inline_host.pack_forget()
+        self.console_paned.pack(fill="both", expand=True)
+        if hasattr(self, "cline_embed") and self.cline_embed is not None:
+            try:
+                self.cline_embed._sync_overlay(force=True)
+            except Exception:
+                pass
+        self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
+
+
+
+
+    def open_playbook_form(self, entity_type: str = "task", host: str = "console") -> None:
+        """Open inline Guided Playbook Builder inside its parent panel (Console or Projects)."""
+        use_pm = (host == "pm") and hasattr(self, "_pm_inline_host")
+        parent_host = self._pm_inline_host if use_pm else self._console_inline_host
+        close_fn = self._close_pm_inline_panel if use_pm else self._close_console_inline_panel
+        pf = self.platform_var.get() if self.platform_var.get() in bk.PLATFORMS else "IT Services"
+        pid = self._active_project_db_id()
+        prebound = bk.list_project_targets(pid, db_path=self._db_path) if pid is not None else []
+        panel = pb_ui.InlinePlaybookPanel(
+            parent_host, self, entity_type=entity_type, platform=pf,
+            on_submit=lambda comp, send: self._on_playbook_submitted(comp, send, close_fn),
+            on_cancel=close_fn,
+        )
+        panel.configure_context(
+            entity_type=entity_type, platform=pf,
+            extra_platforms=list(getattr(self, "_extra_platforms", []) or []),
+            prebound_targets=prebound[:6],
+            lock_project_type=(entity_type != "project" and pid is not None),
+        )
+        if use_pm:
+            self._show_pm_inline_panel(panel)
+        else:
+            self._show_console_inline_panel(panel)
+
+    def _sync_active_skills_and_targets(self, *, sync_workspace: bool = False) -> list[dict]:
+        """Resolve optimal Agent Skills (Base Cross-OS + Platform(s) + Services) and sync workspace .cline/skills."""
+        pf = self.platform_var.get()
+        extras = list(getattr(self, "_extra_platforms", []) or [])
+        pid = self._active_project_db_id()
+        try:
+            canon = bk.list_project_targets(pid, db_path=self._db_path) if pid is not None else bk.list_targets(active_only=True, db_path=self._db_path)
+        except Exception:
+            canon = []
+        skills = bk.resolve_skills_for_context(pf, canon, extra_platforms=extras)
+        self._active_skills = skills
+        names = [s["name"] for s in skills if s.get("name")]
+        if hasattr(self, "active_skills_var"):
+            pf_lbl = pf + (f" + {', '.join(extras)}" if extras else "")
+            self.active_skills_var.set(f"Active Skills ({pf_lbl}): " + (", ".join(f"/{n}" for n in names) if names else "(none)"))
+        if sync_workspace and names:
+            wdir = self.topic_dir_var.get().strip()
+            if wdir and Path(wdir).is_dir():
+                try:
+                    bk.supplement_project_connectors(
+                        wdir, [pf] + extras, canon,
+                        portable_root=IDE_ROOT, enable_mcps=(not self._start_hidden),
+                    )
+                except Exception:
+                    pass
+        return skills
+
+    def _on_playbook_submitted(self, compiled: dict, send_to_console: bool, close_fn) -> None:
+        """Persist Playbook output for Project/Task/Task Action/Test/Test Action, attach Targets & optionally send."""
+        close_fn()
+        et = compiled.get("entity_type", "task")
+        title = compiled.get("title", "").strip() or "Guided Item"
+        pf = compiled.get("platform") or self.platform_var.get() or "IT Services"
+        all_plats = [str(p).strip() for p in (compiled.get("platforms") or [pf]) if str(p).strip() in bk.PLATFORMS] or [pf]
+        extra_plats = [p for p in all_plats if p != pf]
+        if extra_plats:
+            cur_ext = list(getattr(self, "_extra_platforms", []) or [])
+            for ep in extra_plats:
+                if ep not in cur_ext and ep != self.platform_var.get():
+                    cur_ext.append(ep)
+            self._extra_platforms = cur_ext
+        brief = compiled.get("brief_markdown", "")
+        tids = [int(x) for x in (compiled.get("target_ids") or [])]
+        pid = self._active_project_db_id()
+
+        if pf in bk.PLATFORMS:
+            self.platform_var.set(pf)
+            if hasattr(self, "console_platform_var"):
+                self.console_platform_var.set(pf)
+
+        if et == "project":
+            safe_dir = bk.PROJECTS_ROOT / "".join(c if c.isalnum() or c in " -_." else "_" for c in title).strip()
+            self.create_project_in_dir(str(safe_dir), pf, project_name=title)
+            new_pid = self._active_project_db_id()
+            if new_pid is not None:
+                bk.update_project_db(new_pid, {"description": brief[:4000]}, db_path=self._db_path)
+                if tids:
+                    bk.attach_targets_to_entity("project", new_pid, tids, enforce_parent_project_scope=False, db_path=self._db_path)
+        elif et == "task":
+            self.new_task(title)
+            tid = self._active_task_db_id()
+            if tid is not None:
+                bk.update_task_db(tid, {"description": brief[:4000]}, db_path=self._db_path)
+                if pid is not None and tids:
+                    for xid in tids:
+                        bk.attach_target_to_project(pid, xid, db_path=self._db_path)
+                    bk.attach_targets_to_entity("task", tid, tids, db_path=self._db_path)
+        elif et == "task_action":
+            tid = self._active_task_db_id()
+            if tid is None:
+                self.new_task(title)
+                tid = self._active_task_db_id()
+            if tid is not None:
+                act = bk.record_task_action(
+                    tid, title=title, action_type="llm_prompt", description=brief[:4000],
+                    agent=self.agent_var.get(), command_issued=brief[:4000],
+                    payload_json=compiled.get("payload_json", "{}"), db_path=self._db_path,
+                )
+                aid = act.get("action_id") or act.get("id")
+                if aid and pid is not None and tids:
+                    for xid in tids:
+                        bk.attach_target_to_project(pid, xid, db_path=self._db_path)
+                    try:
+                        bk.attach_targets_to_entity("task_action", int(aid), tids, db_path=self._db_path)
+                    except Exception:
+                        pass
+        elif et == "test_case":
+            code = "TC-PB-" + "".join(c for c in title.upper() if c.isalnum())[:10]
+            tc = bk.upsert_test_case_db(
+                code=code, title=title, level=(compiled.get("values", {}).get("test_level") or "integration").lower(),
+                scope_type="project" if pid else "global", project_id=pid, task_id=self._active_task_db_id(),
+                safety_mode=compiled.get("safety_mode") or "readonly",
+                steps=[{"title": title, "action_type": "verification", "command_hint": brief[:2000]}],
+                expected={"criteria": compiled.get("values", {}).get("expected", "")},
+                db_path=self._db_path,
+            )
+            if tc.get("id") and pid is not None and tids:
+                for xid in tids:
+                    bk.attach_target_to_project(pid, xid, db_path=self._db_path)
+                bk.attach_targets_to_entity("test_case", int(tc["id"]), tids, db_path=self._db_path)
+        elif et == "test_action":
+            tcs = bk.list_test_cases_db(project_id=pid, db_path=self._db_path) if pid else bk.list_test_cases_db(db_path=self._db_path)
+            tc_id = int(tcs[0]["id"]) if tcs else None
+            if tc_id is None:
+                tc = bk.upsert_test_case_db(
+                    code="TC-PB-AUTO", title=f"{title} Suite", project_id=pid,
+                    safety_mode=compiled.get("safety_mode") or "readonly", db_path=self._db_path,
+                )
+                tc_id = int(tc["id"])
+            ta = bk.upsert_test_action(
+                tc_id, title=title, action_type="verification",
+                safety_mode=compiled.get("safety_mode") or "readonly",
+                command_or_input={"brief": brief[:2000]},
+                expected={"criteria": compiled.get("values", {}).get("expected", "")},
+                db_path=self._db_path,
+            )
+            if ta.get("id") and pid is not None and tids:
+                for xid in tids:
+                    bk.attach_target_to_project(pid, xid, db_path=self._db_path)
+                bk.attach_targets_to_entity("test_action", int(ta["id"]), tids, db_path=self._db_path)
+
+        wdir_active = self.topic_dir_var.get().strip()
+        if wdir_active and Path(wdir_active).is_dir():
+            try:
+                base_pf = self.platform_var.get() or pf
+                merged_plats = [base_pf] + [p for p in (list(getattr(self, "_extra_platforms", []) or []) + all_plats) if p != base_pf]
+                bk.supplement_project_connectors(
+                    wdir_active, merged_plats,
+                    portable_root=IDE_ROOT, enable_mcps=(not self._start_hidden),
+                )
+            except Exception:
+                pass
+        self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
+        self._refresh_projects_tree(sync_disk=False)
+        self._refresh_context_strip()
+        self.activity_var.set(f"Saved Task Template ({bk.ENTITY_LABELS.get(et, et)}): {title}")
+        if send_to_console:
+            self._set_chat_in_text(brief)
+            self._on_input_change()
+            if hasattr(self, "cline_embed") and self.cline_embed is not None and self.agent_var.get() == "Cline":
+                try:
+                    self.clipboard_clear()
+                    self.clipboard_append(brief)
+                    self.activity_var.set("Playbook saved & copied to clipboard (ready to paste into Embedded Cline or Direct Chat).")
+                except Exception:
+                    pass
+
+    def _attach_project_wizard_targets(
+        self,
+        res: dict,
+        pname: str,
+        *,
+        add_active_folders: bool = False,
+    ) -> None:
+        """Persist Project target computer, site URL, and extra folders from wizard/create form cleanly."""
+        try:
+            pdir = str(Path(res["project_dir"]).resolve())
+            prow = bk.upsert_project_db(
+                pdir, pname, res["platform"],
+                description=res.get("description", ""), db_path=self._db_path,
+            )
+            pid = int(prow["id"])
+            tspec = res.get("target_spec") or {}
+            tmode = tspec.get("mode", "local")
+            comp_id: int | None = None
+            if tmode == "existing" and tspec.get("existing_target_id"):
+                comp_id = int(tspec["existing_target_id"])
+            elif tmode == "remote" and tspec.get("host"):
+                comp = bk.upsert_target_db(
+                    "computer", tspec.get("alias") or tspec["host"], host=tspec["host"],
+                    protocol=tspec.get("protocol", "ssh-dpapi"),
+                    port=(int(tspec["port"]) if tspec.get("port") else None),
+                    os_type=tspec.get("os_type", "Linux"), db_path=self._db_path,
+                )
+                comp_id = int(comp["id"])
+            else:
+                loc = bk.upsert_target_db(
+                    "computer", "localhost", short_name="localhost", host="127.0.0.1",
+                    protocol="local", port=None, os_type=bk.detect_host_os_label(), db_path=self._db_path,
+                )
+                comp_id = int(loc["id"])
+            if comp_id:
+                bk.attach_target_to_project_db(pid, comp_id, is_default=True, db_path=self._db_path)
+                if tspec.get("url"):
+                    svc = bk.upsert_child_service_db(
+                        comp_id, f"{pname} Site", target_type="url",
+                        protocol=("https" if str(tspec["url"]).lower().startswith("https") else "http"),
+                        port=(int(tspec["port"]) if tspec.get("port") else None),
+                        service_app=tspec.get("service_app", ""), uri_or_path=tspec["url"], db_path=self._db_path,
+                    )
+                    bk.attach_target_to_project_db(pid, int(svc["id"]), role="service", db_path=self._db_path)
+                for ef in (res.get("extra_folders") or []):
+                    if add_active_folders:
+                        self.add_active_folder(ef)
+                    fld = bk.upsert_child_folder_db(comp_id, ef, db_path=self._db_path)
+                    bk.attach_target_to_project_db(pid, int(fld["id"]), role="folder", db_path=self._db_path)
+            bk.export_project_bundle(pdir, db_path=self._db_path)
+        except Exception:
+            pass
+
+    def _new_project_dialog(self, initial_parent_id: int | None = None) -> None:
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return
+        if not self._confirm_discard_dirty_task("creating a New Project"):
+            return
+        bk.PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
+        init_dir = str(bk.PROJECTS_ROOT)
+        if initial_parent_id is not None:
+            p_rec = bk.get_project_db(initial_parent_id, db_path=self._db_path)
+            if p_rec and p_rec.get("folder_path") and Path(p_rec["folder_path"]).is_dir():
+                init_dir = p_rec["folder_path"]
+
+        host = self._console_inline_host
+        close_fn = self._close_console_inline_panel
+
+        def on_created(res: dict) -> None:
+            close_fn()
+            pname = res.get("name") or res.get("project_name") or Path(res["project_dir"]).name
+            self.create_project_in_dir(
+                res["project_dir"], res["platform"],
+                include_targets=res.get("include_targets", True),
+                web_server=res.get("web_server", ""), database=res.get("database", ""),
+                project_name=pname,
+                parent_project_id=res.get("parent_project_id"),
+            )
+            self._attach_project_wizard_targets(res, pname, add_active_folders=True)
+            self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
+
+        existing_projs = bk.query_projects_db(db_path=self._db_path) if (not self._start_hidden or self._db_path is not None) else []
+        existing_tgts = bk.list_targets_db(db_path=self._db_path) if (not self._start_hidden or self._db_path is not None) else []
+        panel = wiz_ui.InlineProjectTargetWizard(
+            host, initial_dir=init_dir, initial_platform=self.platform_var.get(),
+            web_server=self.web_srv_var.get(), database=self.db_var.get(),
+            parent_projects=existing_projs, initial_parent_id=initial_parent_id,
+            existing_targets=existing_tgts,
+            on_confirm=on_created, on_cancel=close_fn,
+        )
+        self._show_console_inline_panel(panel)
+
+    def _open_project_dialog(self, switch_to_console: bool = False) -> None:
+        """Prompt user for a folder: auto-load if valid Cline project files exist, else open combined Project & Workspace form."""
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return
+        if not self._confirm_discard_dirty_task("opening a Project"):
+            return
+        bk.PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
+        d = filedialog.askdirectory(
+            parent=self,
+            title="Open Project Folder (Auto-Loads Existing Project or Initializes New Project)",
+            initialdir=str(bk.PROJECTS_ROOT),
+        )
+        if not d:
+            return
+        self.open_or_init_project_folder(d, switch_to_console=switch_to_console)
+
+    def _finalize_created_project_form(self, res: dict, close_fn, *, switch_to_console: bool = False) -> None:
+        close_fn()
+        pname = res.get("name") or Path(res["project_dir"]).name
+        extra_plats = list(res.get("extra_platforms") or [])
+        self.create_project_in_dir(
+            res["project_dir"], res["platform"],
+            extra_folders=res.get("extra_folders") or [],
+            include_targets=res.get("include_targets", True),
+            web_server=res.get("web_server", ""), database=res.get("database", ""),
+            project_name=pname, description=res.get("description", ""), extra_platforms=extra_plats,
+            extra_ignores=res.get("extra_ignores"),
+            move_reference_docs=bool(res.get("move_reference_docs", False)),
+        )
+        self._attach_project_wizard_targets(res, pname, add_active_folders=False)
+        self._sync_active_skills_and_targets(sync_workspace=True)
+        self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
+
+    def open_or_init_project_folder(self, folder_path: str, *, switch_to_console: bool = False) -> dict | None:
+        """Auto-load folder if valid Project.md + .clinerules + .clineignore exist; else show InlineOpenCreateProjectForm."""
+        v = bk.validate_project_folder(folder_path)
+        use_pm = False
+        host = self._console_inline_host
+        close_fn = self._close_console_inline_panel
+        if v.get("valid"):
+            res = self.open_project_dir(v["project_dir"], prompt_init=False)
+            self._sync_active_skills_and_targets(sync_workspace=True)
+            self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
+            return {"action": "loaded", "project_dir": v["project_dir"], "info": res}
+
+        existing_tgts = bk.list_targets_db(db_path=self._db_path) if (not self._start_hidden or self._db_path is not None) else []
+        panel = wiz_ui.InlineOpenCreateProjectForm(
+            host,
+            initial_dir=v.get("project_dir") or str(folder_path),
+            missing_files=v.get("missing") or [],
+            initial_platform=self.platform_var.get(),
+            web_server=self.web_srv_var.get(),
+            database=self.db_var.get(),
+            existing_targets=existing_tgts,
+            on_confirm=lambda r: self._finalize_created_project_form(r, close_fn, switch_to_console=switch_to_console),
+            on_cancel=close_fn,
+        )
+        if use_pm:
+            self._show_pm_inline_panel(panel)
+        else:
+            self._show_console_inline_panel(panel)
+        return {"action": "form", "project_dir": v.get("project_dir") or str(folder_path), "missing": v.get("missing") or [], "panel": panel}
+
+    def _browse_project_folder(self) -> None:
+        if not self._confirm_discard_dirty_task("changing the Project folder"):
+            return
+        d = filedialog.askdirectory(
+            parent=self,
+            title="Select Project Folder",
+            initialdir=self.topic_dir_var.get() or str(bk.DEV_ROOT),
+        )
+        if d:
+            self.open_project_dir(d, prompt_init=True)
+
+    def _browse_topic_dir(self) -> None:
+        self._browse_project_folder()
+
+    def add_active_folder(self, folder_path: str) -> bool:
+        """Add an additional active folder while keeping the Project folder strictly first."""
+        norm = str(Path(folder_path)) if (folder_path or "").strip() else ""
+        if not norm:
+            return False
+        folders = bk.normalize_folders(self.topic_dir_var.get().strip(), self._extra_folders + [norm])
+        new_extras = folders[1:]
+        if new_extras == self._extra_folders:
+            return False
+        self._extra_folders = new_extras
+        self._sync_active_project_md()
+        self._refresh_context_strip()
+        return True
+
+    def remove_active_folder(self, idx: int) -> None:
+        if 0 <= idx < len(self._extra_folders):
+            self._extra_folders.pop(idx)
+            self._sync_active_project_md()
+            self._refresh_context_strip()
+
+    def _add_active_folder(self) -> None:
+        d = filedialog.askdirectory(
+            parent=self,
+            title="Add Active Folder",
+            initialdir=self.topic_dir_var.get() or str(bk.DEV_ROOT),
+        )
+        if d:
+            self.add_active_folder(d)
+
+    def _browse_extra_folder(self, idx: int) -> None:
+        if not (0 <= idx < len(self._extra_folders)):
+            return
+        d = filedialog.askdirectory(
+            parent=self,
+            title="Change Active Folder",
+            initialdir=self._extra_folders[idx] or self.topic_dir_var.get() or str(bk.DEV_ROOT),
+        )
+        if d:
+            self._extra_folders[idx] = str(Path(d))
+            folders = bk.normalize_folders(self.topic_dir_var.get().strip(), self._extra_folders)
+            self._extra_folders = folders[1:]
+            self._sync_active_project_md()
+            self._refresh_context_strip()
+
+    def _remove_extra_folder(self, idx: int) -> None:
+        self.remove_active_folder(idx)
+
+    def _render_turns_to_console(self, turns: list[tuple[str, str]]) -> None:
+        self.chat_out.configure(state="normal")
+        self.chat_out.delete("1.0", "end")
+        for role, text in turns:
+            if role == "user":
+                self.chat_out.insert("end", "You:\n", "user")
+            else:
+                self.chat_out.insert("end", f"{self._effective_cli_agent(self.agent_var.get())}:\n", "cline")
+            self.chat_out.insert("end", text + "\n\n")
+        self.chat_out.see("end")
+        self.chat_out.configure(state="disabled")
+
+    def _norm_path(self, p: str) -> str:
+        return str(Path(p)).lower().rstrip("\\/") if (p or "").strip() else ""
+
+    def _confirm_discard_dirty_task(self, action_desc: str) -> bool:
+        """If active Task has unsaved changes, ask Save / Discard / Cancel cleanly."""
+        if not (self._task_dir and self._task_dirty):
+            return True
+        ans = messagebox.askyesnocancel(
+            "Unsaved Task Changes",
+            f"The active Task '{self._task_name}' has unsaved changes.\n\n"
+            f"Save changes before {action_desc}?\n\n"
+            "Yes = Save & Continue | No = Discard Changes | Cancel = Cancel",
+            icon="warning",
+            parent=self,
+        )
+        if ans is None:
+            return False
+        if ans is True:
+            self.save_active_task()
+        return True
+
+    def mark_task_dirty(self) -> None:
+        """Mark the currently loaded Task as having unsaved changes and refresh Task buttons."""
+        if self._task_dir:
+            self._task_dirty = True
+            self._sync_task_buttons()
+
+    def _sync_task_buttons(self) -> None:
+        """Update Load/ReLoad and Save button captions, visual disabled styling & concise hover reasons."""
+        busy = bool(self._chat_proc and self._chat_proc.poll() is None)
+        if hasattr(self, "new_task_btn"):
+            self._set_btn_state(
+                self.new_task_btn,
+                "disabled" if busy else "normal",
+                tip=("Disabled while an AI request is running." if busy else "Create a new Task under Project\\Tasks\\ and start fresh."),
+            )
+        active_key = self._norm_path(self._task_dir)
+        for tkey, (load_btn, save_btn, lbl, tname, msg_cnt) in list(self._task_buttons.items()):
+            is_loaded = bool(active_key) and (tkey == active_key)
+            if busy:
+                self._set_btn_state(load_btn, "disabled", tip="Disabled while an AI request is running.")
+                self._set_btn_state(save_btn, "disabled", tip="Disabled while an AI request is running.")
+                continue
+            if not is_loaded:
+                load_btn.configure(text="Load")
+                self._set_btn_state(load_btn, "normal", tip=f"Load Task '{tname}' into the Console.")
+                self._set_btn_state(save_btn, "disabled", tip=f"Disabled: Task '{tname}' is not currently loaded.")
+                lbl.configure(text=f"Task: {tname} ({msg_cnt} msg)")
+            elif not self._task_dirty:
+                load_btn.configure(text="Load")
+                self._set_btn_state(load_btn, "disabled", tip=f"Disabled: Task '{tname}' is already loaded with no unsaved changes.")
+                self._set_btn_state(save_btn, "disabled", tip=f"Disabled: no unsaved changes in Task '{tname}'.")
+                lbl.configure(text=f"Task [Active]: {tname} ({len(self._chat_turns)} msg)")
+            else:
+                load_btn.configure(text="ReLoad")
+                self._set_btn_state(load_btn, "normal", tip=f"ReLoad '{tname}' from disk (warns and discards unsaved changes; Cancel supported).")
+                self._set_btn_state(save_btn, "normal", tip=f"Save latest unsaved changes, draft, Agent & LLM to Task '{tname}'.")
+                lbl.configure(text=f"Task [Active*]: {tname} ({len(self._chat_turns)} msg - unsaved)")
+
+    def new_task(self, task_name: str) -> dict | None:
+        """Create a new Task under <Project Folder>\\Tasks\\ and load it clean."""
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return None
+        pdir = self.topic_dir_var.get().strip()
+        if not pdir or not Path(pdir).is_dir():
+            return None
+        llm = bk.get_active_llm()
+        ag = self.agent_var.get()
+        rec = bk.create_task(
+            pdir, task_name, platform=self.platform_var.get(),
+            agent=ag, llm_provider=llm.get("provider", ""),
+            llm_model=llm.get("model", ""), llm_base_url=llm.get("base_url", ""),
+        )
+        self._task_name = rec["name"]
+        self._task_dir = rec["task_dir"]
+        self._task_dirty = False
+        self._saved_draft_text = ""
+        self._task_llm = {
+            "provider": rec["llm_provider"], "model": rec["llm_model"], "base_url": rec["llm_base_url"],
+        }
+        self._set_chat_in_text("")
+        self._reset_console_transcript(f"New Task started: {rec['name']}")
+        if not self._start_hidden or self._db_path is not None:
+            try:
+                bk.upsert_task_db(
+                    pdir, rec["task_dir"], rec["name"], platform=self.platform_var.get(),
+                    agent=ag, llm_provider=llm.get("provider", ""),
+                    llm_model=llm.get("model", ""), llm_base_url=llm.get("base_url", ""),
+                    db_path=self._db_path,
+                )
+                self._refresh_projects_tree(sync_disk=False)
+            except Exception:
+                pass
+        self._refresh_context_strip()
+        self._refresh_console_project_task_selectors()
+        self._record_dev_event("Console", "new_task_btn", "create_task", {"name": rec["name"]}, {"task_dir": rec["task_dir"]})
+        return rec
+
+    def save_active_task(self, task_name: str = "") -> dict | None:
+        """Save the active Task transcript, draft input, Agent, LLM & session under Project\\Tasks\\."""
+        pdir = self.topic_dir_var.get().strip()
+        if not pdir or not Path(pdir).is_dir():
+            return None
+        name = (task_name or self._task_name).strip()
+        if not name:
+            return None
+        llm = bk.get_active_llm()
+        ag = self.agent_var.get()
+        draft = self.chat_in.get("1.0", "end-1c")
+        rec = bk.save_task(
+            pdir, name, list(self._chat_turns),
+            session_id=self._conv_id, platform=self.platform_var.get(),
+            task_dir=self._task_dir or None,
+            agent=ag, llm_provider=llm.get("provider", ""),
+            llm_model=llm.get("model", ""), llm_base_url=llm.get("base_url", ""),
+            draft_prompt=draft,
+        )
+        self._task_name = rec["name"]
+        self._task_dir = rec["task_dir"]
+        self._task_dirty = False
+        self._saved_draft_text = rec["draft_prompt"]
+        self._task_llm = {
+            "provider": rec["llm_provider"], "model": rec["llm_model"], "base_url": rec["llm_base_url"],
+        }
+        if not self._start_hidden or self._db_path is not None:
+            try:
+                bk.upsert_task_db(
+                    pdir, rec["task_dir"], rec["name"], platform=self.platform_var.get(),
+                    agent=ag, llm_provider=llm.get("provider", ""),
+                    llm_model=llm.get("model", ""), llm_base_url=llm.get("base_url", ""),
+                    db_path=self._db_path,
+                )
+                self._refresh_projects_tree(sync_disk=False)
+            except Exception:
+                pass
+        self._refresh_context_strip()
+        self._audit_event("task", "save", "ok", {"name": rec["name"], "turns": len(self._chat_turns), "agent": ag, "llm": llm.get("model", "")})
+        self.activity_var.set(f"Saved Task: {rec['name']} ({Path(rec['task_dir']).name})")
+        return rec
+
+    def load_task_dir(self, task_dir: str, force: bool = False) -> dict | None:
+        """Load or ReLoad a Task from <Project Folder>\\Tasks\\ into the Console."""
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return None
+        target_key = self._norm_path(task_dir)
+        active_key = self._norm_path(self._task_dir)
+        if not force and self._task_dirty and active_key:
+            if target_key == active_key:
+                ok = messagebox.askokcancel(
+                    "ReLoad Task",
+                    f"ReLoading Task '{self._task_name}' will discard your latest unsaved changes "
+                    "and restore the last saved version.\n\nDo you want to continue?",
+                    icon="warning",
+                    parent=self,
+                )
+                if not ok:
+                    return None
+            else:
+                if not self._confirm_discard_dirty_task("loading another Task"):
+                    return None
+        rec = bk.load_task(task_dir)
+        if not rec:
+            return None
+        self._task_name = rec["name"]
+        self._task_dir = rec["task_dir"]
+        self._task_dirty = False
+        self._conv_id = rec["session_id"] or None
+        self._synced_stamp = ""
+        self._native_opened = False
+        self._llm_switched = False
+        self._chat_turns = list(rec["turns"])
+        draft = rec.get("draft_prompt") or ""
+        self._saved_draft_text = draft
+        self._set_chat_in_text(draft)
+        saved_ag = rec.get("agent") or ""
+        if saved_ag and saved_ag in list(self.agent_cb["values"]):
+            self.agent_var.set(saved_ag)
+            self._update_snap_btn_label()
+        self._task_llm = {
+            "provider": rec.get("llm_provider") or "",
+            "model": rec.get("llm_model") or "",
+            "base_url": rec.get("llm_base_url") or "",
+        }
+        if not self._start_hidden and self._task_llm["provider"] and self._task_llm["model"]:
+            cur_llm = bk.get_active_llm()
+            if (cur_llm.get("provider"), cur_llm.get("model"), cur_llm.get("base_url", "")) != (
+                self._task_llm["provider"], self._task_llm["model"], self._task_llm["base_url"],
+            ):
+                try:
+                    bk.set_active_llm(
+                        self._task_llm["provider"], self._task_llm["model"], self._task_llm["base_url"],
+                    )
+                    self._refresh_llm_bar()
+                except Exception:
+                    pass
+        self._render_turns_to_console(self._chat_turns)
+        self._refresh_context_strip()
+        self._refresh_console_project_task_selectors()
+        self.activity_var.set(f"Loaded Task: {rec['name']} ({len(self._chat_turns)} message(s))")
+        return rec
+
+    def _new_task_dialog(self) -> None:
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return
+        if not self._confirm_discard_dirty_task("creating a New Task"):
+            return
+        host = "pm" if getattr(self.nb, "selected", 0) == 1 else "console"
+        self.open_playbook_form(entity_type="task", host=host)
+
+    def _set_chat_in_text(self, text: str = "") -> None:
+        """Safely replace text in chat_in even if it is currently disabled."""
+        prev = str(self.chat_in.cget("state"))
+        if prev != "normal":
+            self.chat_in.configure(state="normal")
+        self.chat_in.delete("1.0", "end")
+        if text:
+            self.chat_in.insert("1.0", text)
+        if prev != "normal":
+            self.chat_in.configure(state=prev)
+
+    def _compute_llm_pool_rag(self) -> str:
+        """Compute LLM availability RAG: green (all LLMs online/ready), amber (>=1 LLM available), red (0 LLMs available)."""
+        llm_cols = [v for k, v in self._led_states.items() if k.startswith("llm_") and v in ("red", "amber", "green")]
+        if llm_cols:
+            if all(c == "green" for c in llm_cols):
+                return "green"
+            if any(c in ("green", "amber") for c in llm_cols):
+                return "amber"
+            return "red"
+        return "green" if self._llm_ready[0] else "red"
+
+    def _compute_console_rag(self) -> str:
+        """Compute aggregate RAG ('red' > 'amber' > 'green') from Folders, Targets & selected LLM availability."""
+        op_vals = [
+            v for k, v in self._led_states.items()
+            if k in ("local",) or k.startswith("f") or k.startswith("t")
+        ]
+        op_vals.append(self._compute_llm_pool_rag())
+        if "red" in op_vals:
+            return "red"
+        if "amber" in op_vals:
+            return "amber"
+        return "green"
+
+    def _update_console_rag_colors(self) -> None:
+        rag = self._compute_console_rag()
+        prev_rag = getattr(self, "_console_rag", None)
+        self._console_rag = rag
+        if prev_rag == rag and getattr(self, "_ctx_rag_initialized", False):
+            return
+        self._ctx_rag_initialized = True
+        if hasattr(self, "ctx_hdr"):
+            if str(self.ctx_hdr.cget("bg")) != UI_HDR_BG or str(self.ctx_hdr.cget("fg")) != "#000000":
+                self.ctx_hdr.configure(bg=UI_HDR_BG, fg="#000000")
+        if hasattr(self, "ctx_status_lbl"):
+            word = {"green": "Green", "amber": "Amber", "red": "Red"}.get(rag, "Green")
+            want_fg = BRAG_STATUS_FG.get(rag, "#000000")
+            if str(self.ctx_status_lbl.cget("text")) != word or str(self.ctx_status_lbl.cget("fg")) != want_fg:
+                self.ctx_status_lbl.configure(text=word, bg=UI_HDR_BG, fg=want_fg)
+
+    def _add_led_row(
+        self,
+        key: str,
+        color: str,
+        text: str,
+        actions: list[tuple[str, object, str]] | None = None,
+        tip: str = "",
+        end_badge: tuple[str, str, str] | None = None,
+        chat_url: str = "",
+    ) -> list[tk.Button]:
+        row = tk.Frame(self.ctx_list_frame, bg="#ffffff", height=self._px(24))
+        row.pack_propagate(False)
+        row.pack(fill="x", pady=1)
+        created_btns: list[tk.Button] = []
+        if actions:
+            for lbl_txt, cmd, btip in reversed(actions):
+                if lbl_txt == "__TOGGLE__":
+                    sw_box = tk.Frame(row, bg="#ffffff")
+                    sw_box.pack(side="right", padx=(6, 2))
+                    sw_cap = tk.Label(
+                        sw_box, text="Active", width=10, anchor="e",
+                        bg="#ffffff", fg=BRAG_STATUS_FG["green"],
+                        font=("Segoe UI", 8, "bold"), cursor="hand2",
+                    )
+                    sw_cap.pack(side="left", padx=(0, 4))
+                    sw_var = tk.BooleanVar(value=True)
+                    sw = ToggleSwitch(
+                        sw_box, variable=sw_var, command=cmd,
+                        width=self._px(34), height=self._px(18),
+                        external_toggle=True, caption_lbl=sw_cap,
+                    )
+                    sw.pack(side="left")
+                    self._bind_hover(sw, btip)
+                    self._bind_hover(sw_cap, btip)
+                    self._folder_row_widgets.extend([sw, sw_cap])
+                    created_btns.insert(0, sw)
+                    continue
+                if lbl_txt in ("Browse", "Remove", "Change"):
+                    if not hasattr(self, "_inline_btn_font"):
+                        self._inline_btn_font = tkfont.Font(root=self, family="Segoe UI", size=8, weight="bold")
+                    uni_px = max(self._px(54), max(self._inline_btn_font.measure(t) for t in ("Browse", "Remove", "Change")) + self._px(16))
+                    bw = max(54, int(round(uni_px / max(1.0, self._dpi_scale))))
+                else:
+                    bw = 74 if lbl_txt in ("Enabled", "Disabled", "Off-Line") else (54 if len(lbl_txt) <= 6 else 62)
+                wrap, btn = self._make_inline_btn(row, lbl_txt, cmd, btip, width=bw, height=22)
+                wrap.pack(side="right", padx=(4, 0))
+                self._folder_row_widgets.append(btn)
+                created_btns.insert(0, btn)
+        if key.startswith("llm_"):
+            try:
+                snum_k = int(key.split("_", 1)[1])
+            except ValueError:
+                snum_k = 0
+            if snum_k:
+                link_lbl = tk.Label(
+                    row, text="Chat UI \u2197", bg="#e8f0fe", fg="#1d4ed8",
+                    font=("Segoe UI", 8, "bold", "underline"), cursor="hand2",
+                    padx=7, pady=1, highlightthickness=1, highlightbackground="#93c5fd",
+                )
+                link_lbl._chat_url = (chat_url or "").strip()  # type: ignore[attr-defined]
+                link_lbl.bind("<Button-1>", lambda _e, lw=link_lbl: self._open_chat_url(getattr(lw, "_chat_url", "")))
+                link_lbl.bind("<Enter>", lambda _e, lw=link_lbl: lw.configure(bg="#dbeafe", fg="#1e40af"), add="+")
+                link_lbl.bind("<Leave>", lambda _e, lw=link_lbl: lw.configure(bg="#e8f0fe", fg="#1d4ed8"), add="+")
+                if link_lbl._chat_url:
+                    link_lbl.pack(side="right", padx=(6, 4))
+                    self._bind_hover(link_lbl, f"Open Chat UI in browser: {link_lbl._chat_url}")
+                self._console_llm_chat_links[snum_k] = link_lbl
+                self._folder_row_widgets.append(link_lbl)
+        if end_badge is not None:
+            b_txt, b_bg, b_fg = end_badge
+            badge = tk.Label(row, text=b_txt, bg=b_bg, fg=b_fg, font=("Segoe UI", 8, "bold"), padx=6, pady=1)
+            badge.pack(side="right", padx=(6, 2))
+            if key.startswith("llm_"):
+                try:
+                    self._llm_in_use_badges[int(key.split("_", 1)[1])] = badge
+                except ValueError:
+                    pass
+            if tip:
+                self._bind_hover(badge, tip)
+                self._ctx_hover_widgets.append(badge)
+        cv = tk.Canvas(row, width=14, height=14, bg="#ffffff", highlightthickness=0)
+        cv.pack(side="left", padx=(0, 6))
+        oval = cv.create_oval(2, 2, 12, 12, fill=BRAG_DOT_HEX.get(color.lower(), "#9aa5b1"), outline="#000000", width=1)
+        lbl = tk.Label(row, text=text, bg="#ffffff", fg="#000000", font=("Consolas", 9), anchor="w")
+        lbl.pack(side="left", fill="x", expand=True)
+        if tip:
+            for hw in (row, cv, lbl):
+                self._bind_hover(hw, tip)
+                self._ctx_hover_widgets.append(hw)
+        self._led_rows[key] = (cv, oval, lbl)
+        return created_btns
+
+    def _collect_console_targets(self) -> list[tuple[str, dict, bool]]:
+        """Collect all connected targets plus any configured (not yet connected) target forms."""
+        by_slot = {int(t.get("slot", 0)): t for t in bk.load_targets()}
+        rows: list[tuple[str, dict, bool]] = []
+        for sf in self._slots:
+            if sf.slot in by_slot:
+                rows.append((f"t{sf.slot}", by_slot[sf.slot], True))
+            else:
+                host = sf.host_var.get().strip()
+                if host:
+                    try:
+                        cfg = sf.get_config()
+                    except ValueError:
+                        cfg = {"slot": sf.slot, "os": sf.os_var.get(), "protocol": "ssh-dpapi", "host": host, "port": 22, "user": sf.user_var.get().strip()}
+                    cfg["alias"] = cfg.get("alias") or f"target{sf.slot}"
+                    rows.append((f"t{sf.slot}", cfg, False))
+        return rows
+
+    def _brag_dot_color(self, brag: str) -> str:
+        b = (brag or "").strip().lower()
+        return b if b in ("blue", "green", "amber", "red") else "green"
+
+    def _resolve_in_use_llm_slot(self) -> int | None:
+        """Always resolve '<== Active Model' to the first available online & reachable LLM Server/Model (or None if none online)."""
+        selected_nums = set(self.get_selected_llm_slots())
+        pool = [s for s in self._llm_slots if s.get("enabled", 1) and int(s["slot"]) in selected_nums]
+        if not pool:
+            self._llm_in_use_slot = None
+            return None
+        online_pool = sorted(
+            [
+                s for s in pool
+                if self._llm_slot_health_mode(int(s["slot"])) == "online" and (s.get("model") or "").strip()
+            ],
+            key=lambda s: int(s["slot"]),
+        )
+        if not online_pool:
+            self._llm_in_use_slot = None
+            return None
+        if self._llm_in_use_slot is not None and any(int(s["slot"]) == self._llm_in_use_slot for s in online_pool):
+            return self._llm_in_use_slot
+        return int(online_pool[0]["slot"])
+
+    def _format_llm_row_text(
+        self, s: dict, col: str, msg: str, is_active: bool, is_manual: bool, selected_nums: set[int],
+    ) -> str:
+        snum = int(s["slot"])
+        mdl = (s.get("model") or "").strip() or "(no model)"
+        mark = " [Selected]" if (is_manual and snum in selected_nums) else ""
+        arrow = " <== Active Model" if is_active else ""
+        base = f"LLM {snum} [{s.get('tier', 'Local')}]{mark}: {s.get('name', '')} ({mdl}){arrow}"
+        if col == "green":
+            return base
+        clean_msg = (msg or "").strip()
+        if clean_msg and clean_msg.lower() != "ready":
+            return f"{base}  -  {clean_msg}"
+        return base
+
+    def _style_llm_row_label(self, lbl: tk.Label, is_active: bool) -> None:
+        want = ("bold" if is_active else "normal", "#000000")
+        if getattr(lbl, "_last_row_style", None) == want:
+            return
+        lbl._last_row_style = want  # type: ignore[attr-defined]
+        lbl.configure(
+            font=("Consolas", 9, "bold") if is_active else ("Consolas", 9),
+            fg="#000000",
+        )
+
+    def _set_led_row_visual(self, cv: tk.Canvas, oval: int, lbl: tk.Label, dot_hex: str, text: str, *, active: bool = False, muted: bool = False) -> None:
+        """Update an LED row's dot, text, and font/color strictly when changed (zero redundant repaints)."""
+        if getattr(cv, "_last_dot_hex", None) != dot_hex:
+            cv._last_dot_hex = dot_hex  # type: ignore[attr-defined]
+            cv.itemconfig(oval, fill=dot_hex)
+        if str(lbl.cget("text")) != text:
+            lbl.configure(text=text)
+        if muted:
+            want = ("normal", "#6c757d")
+            if getattr(lbl, "_last_row_style", None) != want:
+                lbl._last_row_style = want  # type: ignore[attr-defined]
+                lbl.configure(font=("Consolas", 9), fg="#6c757d")
+        else:
+            self._style_llm_row_label(lbl, active)
+
+    def _sync_llm_in_use_badges(self) -> None:
+        active_slot = self._resolve_in_use_llm_slot()
+        selected_nums = set(self.get_selected_llm_slots())
+        is_manual = not self._llm_auto_var.get()
+        for s in self._llm_slots:
+            snum = int(s["slot"])
+            rkey = f"llm_{snum}"
+            if rkey not in self._led_rows:
+                continue
+            cv, oval, lbl = self._led_rows[rkey]
+            hmode = self._llm_slot_health_mode(snum)
+            is_off = (hmode != "online")
+            is_on = bool(s.get("enabled", 1))
+            if not is_on or is_off:
+                dot_col = ("red" if hmode == "server_offline" else "amber") if is_off else "gray"
+                mdl = (s.get("model") or "").strip() or "(no model)"
+                _, det_msg = self._llm_slot_states.get(snum, (dot_col, "Offline"))
+                st_sfx = (det_msg or "Offline") if is_off else "Disabled"
+                self._set_led_row_visual(
+                    cv, oval, lbl, BRAG_DOT_HEX[dot_col],
+                    f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})  -  {st_sfx}",
+                    active=False, muted=True,
+                )
+                continue
+            col, msg = self._llm_slot_states.get(snum, ("green", "Ready"))
+            is_active = (snum == active_slot)
+            self._set_led_row_visual(
+                cv, oval, lbl, BRAG_DOT_HEX.get(col, "#9aa5b1"),
+                self._format_llm_row_text(s, col, msg, is_active, is_manual, selected_nums),
+                active=is_active, muted=False,
+            )
+        self._refresh_ctx_header_summary()
+
+    def _compute_llm_slot_display(
+        self,
+        s: dict,
+        *,
+        selected_nums: set[int],
+        is_manual: bool,
+        in_use_slot: int | None,
+        disabled_suffix: str = "Disabled",
+    ) -> dict:
+        """Compute canonical (led_col, row_text, tip_text, is_active, is_muted, is_on, is_off, hmode) for an LLM slot."""
+        snum = int(s["slot"])
+        rkey = f"llm_{snum}"
+        is_on = bool(s.get("enabled", 1))
+        hmode = self._llm_slot_health_mode(snum)
+        is_off = (hmode != "online")
+        if is_on and not is_off:
+            col, msg = self._llm_slot_states.get(snum, ("green", "Ready"))
+            if col in ("green", "amber", "red") and snum in selected_nums:
+                self._led_states[rkey] = col
+            else:
+                self._led_states.pop(rkey, None)
+            is_active = (snum == in_use_slot)
+            row_txt = self._format_llm_row_text(s, col, msg, is_active, is_manual, selected_nums)
+            tip_txt = f"LLM {snum} ({col.upper()}{' | Active Model' if is_active else ''}): {msg}"
+            return {"col": col, "row_txt": row_txt, "tip_txt": tip_txt, "active": is_active, "muted": False, "is_on": is_on, "is_off": is_off, "hmode": hmode}
+        if is_off:
+            col = "red" if hmode == "server_offline" else "amber"
+            _, detail_msg = self._llm_slot_states.get(snum, (col, "Offline"))
+            if snum in selected_nums and is_on:
+                self._led_states[rkey] = col
+            else:
+                self._led_states.pop(rkey, None)
+            mdl = (s.get("model") or "").strip() or "(no model)"
+            row_txt = f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})  -  {detail_msg or 'Offline'}"
+            tip_txt = f"LLM {snum} (OFFLINE): {detail_msg or 'Offline'}"
+            return {"col": col, "row_txt": row_txt, "tip_txt": tip_txt, "active": False, "muted": True, "is_on": is_on, "is_off": is_off, "hmode": hmode}
+        self._led_states.pop(rkey, None)
+        mdl = (s.get("model") or "").strip() or "(no model)"
+        row_txt = f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})  -  {disabled_suffix}"
+        tip_txt = f"LLM {snum} (Disabled). Toggle switch to activate."
+        return {"col": "gray", "row_txt": row_txt, "tip_txt": tip_txt, "active": False, "muted": True, "is_on": is_on, "is_off": is_off, "hmode": hmode}
+
+    def _effective_console_chat_url(self, slot_num: int, slot: dict) -> str:
+        """Return Chat UI URL only when the LLM slot is enabled, online, and not starting/stopping."""
+        snum = int(slot_num)
+        if not bool(slot.get("enabled", 1)):
+            return ""
+        if self._is_local_llm_slot(snum) and getattr(self, "_local_llm_toggle_busy", "") in ("starting", "stopping"):
+            return ""
+        if self._llm_slot_health_mode(snum) != "online":
+            return ""
+        return bk.resolve_llm_chat_url(slot, probe_webui=False)
+
+    def _sync_llm_chat_link(self, slot_num: int, slot: dict) -> None:
+        """Show, hide, or update an Active Project LLM row's clickable Chat UI hyperlink in-place (zero flicker)."""
+        snum = int(slot_num)
+        clw = getattr(self, "_console_llm_chat_links", {}).get(snum)
+        if clw is None:
+            return
+        new_cu = self._effective_console_chat_url(snum, slot)
+        if getattr(clw, "_chat_url", "") == new_cu and bool(clw.winfo_manager()) == bool(new_cu):
+            return
+        clw._chat_url = new_cu  # type: ignore[attr-defined]
+        row_lbl = self._led_rows.get(f"llm_{snum}", (None, None, None))[2]
+        try:
+            if new_cu:
+                if not clw.winfo_manager():
+                    pack_kw: dict = {"side": "right", "padx": (6, 4)}
+                    if row_lbl is not None and row_lbl.winfo_exists():
+                        pack_kw["before"] = row_lbl
+                    clw.pack(**pack_kw)
+                self._bind_hover(clw, f"Open Chat UI in browser: {new_cu}")
+            elif clw.winfo_manager():
+                clw.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _update_context_strip_in_place(self, listed_llms: list[dict]) -> None:
+        """Update Project root row, Active LLM rows & header summary in place with zero widget destruction (zero flicker)."""
+        if "local" in self._led_rows:
+            p_col, p_txt, p_tip = self._format_project_root_row()
+            self._led_states["local"] = p_col
+            cv, oval, lbl = self._led_rows["local"]
+            self._set_led_row_visual(cv, oval, lbl, BRAG_DOT_HEX.get(p_col, "#9aa5b1"), p_txt, active=False, muted=False)
+            self._hover_tips[lbl] = p_tip
+            self._hover_tips[cv] = p_tip
+        selected_nums = set(self.get_selected_llm_slots())
+        is_manual = not self._llm_auto_var.get()
+        in_use_slot = self._resolve_in_use_llm_slot()
+        for s in listed_llms:
+            snum = int(s["slot"])
+            rkey = f"llm_{snum}"
+            d = self._compute_llm_slot_display(s, selected_nums=selected_nums, is_manual=is_manual, in_use_slot=in_use_slot)
+            if rkey in self._led_rows:
+                cv, oval, lbl = self._led_rows[rkey]
+                self._set_led_row_visual(cv, oval, lbl, BRAG_DOT_HEX.get(d["col"], "#9aa5b1"), d["row_txt"], active=d["active"], muted=d["muted"])
+                self._hover_tips[lbl] = d["tip_txt"]
+                self._hover_tips[cv] = d["tip_txt"]
+            con_sw = getattr(self, "_console_llm_toggle_switches", {}).get(snum)
+            if con_sw is not None:
+                self._style_llm_toggle_widget(con_sw, snum, d["is_on"], offline=d["is_off"], health_mode=d["hmode"])
+            self._sync_llm_chat_link(snum, s)
+        self._refresh_ctx_header_summary()
+        self._update_send_state(set_activity=False)
+
+    def _refresh_context_strip(self) -> None:
+        if getattr(self, "_building_ui", False):
+            return
+        self._sync_active_skills_and_targets(sync_workspace=False)
+        listed_llms = [
+            s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
+            if int(s["slot"]) not in self._console_hidden_llm_slots
+        ]
+        show_llm_remove = len(listed_llms) > 1
+        sig = (tuple(int(s["slot"]) for s in listed_llms), show_llm_remove)
+        if sig == self._ctx_structure_sig and self._led_rows:
+            self._update_context_strip_in_place(listed_llms)
+            return
+        self._ctx_structure_sig = sig
+        self._ctx_row_rebuilds = getattr(self, "_ctx_row_rebuilds", 0) + 1
+        for old_w in self._folder_row_widgets + self._ctx_hover_widgets:
+            self._hover_tips.pop(old_w, None)
+        self._folder_row_widgets.clear()
+        self._ctx_hover_widgets.clear()
+        self._task_buttons.clear()
+        self._llm_in_use_badges.clear()
+        self._console_llm_toggle_btns.clear()
+        for w in self.ctx_list_frame.winfo_children():
+            w.destroy()
+        self._led_rows.clear()
+        self._led_states.clear()
+
+        # Reinstated Project title & root folder line (+ Browse button) directly above LLM 1, LLM 2, ...
+        p_col, p_txt, p_tip = self._format_project_root_row()
+        self._led_states["local"] = p_col
+        p_btns = self._add_led_row(
+            "local", p_col, p_txt,
+            actions=[("Browse", self._browse_project_folder, "Browse or change the active Project root folder.")],
+            tip=p_tip,
+        )
+        self._project_browse_btn = p_btns[0] if p_btns else None
+
+        # LLM RAG Indicators + Inline Change / Active Toggle Switch / Remove
+        selected_nums = set(self.get_selected_llm_slots())
+        is_manual = not self._llm_auto_var.get()
+        in_use_slot = self._resolve_in_use_llm_slot()
+        self._console_llm_change_btns: dict[int, tk.Button] = {}
+        self._console_llm_remove_btns: dict[int, tk.Button] = {}
+        self._console_llm_toggle_switches: dict[int, ToggleSwitch] = {}
+        self._console_llm_chat_links: dict[int, tk.Label] = {}
+        listed_llms = [
+            s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
+            if int(s["slot"]) not in self._console_hidden_llm_slots
+        ]
+        show_llm_remove = len(listed_llms) > 1
+        for s in listed_llms:
+            snum = int(s["slot"])
+            d = self._compute_llm_slot_display(s, selected_nums=selected_nums, is_manual=is_manual, in_use_slot=in_use_slot)
+            t_tip = (
+                f"LLM {snum} server is OFFLINE."
+                if d["hmode"] == "server_offline"
+                else (
+                    f"LLM {snum} server is online, but the configured model is unavailable."
+                    if d["hmode"] == "model_unavailable"
+                    else f"LLM {snum} is {'ACTIVE (Green). Toggle switch to turn off.' if d['is_on'] else 'OFF. Toggle switch to activate.'}"
+                )
+            )
+            llm_actions: list[tuple[str, Any, str]] = [
+                ("Change", lambda n=snum: self._change_console_llm_slot(n), f"Change LLM {snum} Server or Model directly from Console without switching to System Administration."),
+                ("__TOGGLE__", lambda n=snum: self._toggle_llm_slot(n, from_console=True), t_tip),
+            ]
+            if show_llm_remove:
+                llm_actions.append(
+                    ("Remove", lambda n=snum: self._remove_console_llm_slot(n), f"Remove LLM {snum} from Console Active Workspace (available whenever more than one LLM is listed)."),
+                )
+            chat_u = self._effective_console_chat_url(snum, s)
+            btns = self._add_led_row(f"llm_{snum}", d["col"], d["row_txt"], actions=llm_actions, tip=d["tip_txt"], chat_url=chat_u)
+            if btns:
+                self._console_llm_change_btns[snum] = btns[0]
+                if len(btns) >= 2:
+                    self._console_llm_toggle_btns[snum] = btns[1]
+                    if isinstance(btns[1], ToggleSwitch):
+                        self._console_llm_toggle_switches[snum] = btns[1]
+                    self._style_llm_toggle_widget(btns[1], snum, d["is_on"], offline=d["is_off"], health_mode=d["hmode"])
+                if len(btns) >= 3:
+                    self._console_llm_remove_btns[snum] = btns[2]
+            if f"llm_{snum}" in self._led_rows:
+                if not d["muted"]:
+                    self._style_llm_row_label(self._led_rows[f"llm_{snum}"][2], d["active"])
+                else:
+                    self._led_rows[f"llm_{snum}"][2].configure(font=("Consolas", 9), fg="#6c757d")
+
+        # Workspaces & active LLM live cleanly in the Active Workspace header; folders live in Project Setup
+        self._console_target_btns: dict[int, tuple[tk.Button, ...]] = {}
+        self._refresh_ctx_header_summary()
+        self._update_send_state()
+        self._sync_console_toolbar_visibility()
+        self.after_idle(self._update_ctx_more_indicator)
+
+    def _toggle_console_target_enabled(self, slot_num: int, entry: dict) -> None:
+        """Toggle a Target Disabled/Enabled in Active Workspace and sync project_targets.enabled in SQLite."""
+        snum = int(slot_num)
+        now_enabled = snum in self._disabled_target_slots
+        if now_enabled:
+            self._disabled_target_slots.discard(snum)
+        else:
+            self._disabled_target_slots.add(snum)
+        pid = self._active_project_db_id()
+        if pid is not None:
+            try:
+                trec = bk.sync_connected_computer_to_targets_db(entry, project_id=pid, db_path=self._db_path)
+                if trec and trec.get("id"):
+                    bk.set_project_target_enabled_db(pid, int(trec["id"]), now_enabled, db_path=self._db_path)
+            except Exception:
+                pass
+        self._refresh_context_strip()
+        self._refresh_projects_tree(sync_disk=False)
+
+    def _remove_console_target(self, slot_num: int, entry: dict) -> None:
+        """Remove a Target from Active Workspace, disconnect its slot, and detach from the active Project."""
+        snum = int(slot_num)
+        self._disabled_target_slots.discard(snum)
+        try:
+            bk.disconnect_slot(snum)
+        except Exception:
+            pass
+        if 1 <= snum <= len(self._slots):
+            sf = self._slots[snum - 1]
+            sf.host_var.set("")
+            sf.alias_var.set("")
+            sf.pass_var.set("")
+            sf.status_var.set("Not connected")
+        pid = self._active_project_db_id()
+        if pid is not None:
+            try:
+                trec = bk.sync_connected_computer_to_targets_db(entry, project_id=None, db_path=self._db_path)
+                if trec and trec.get("id"):
+                    bk.detach_target_from_project_db(pid, int(trec["id"]), db_path=self._db_path)
+            except Exception:
+                pass
+        self._refresh_slot_headers()
+        self._refresh_projects_tree(sync_disk=False)
+
+    def _probe_console_leds(self, include_llms: bool = False) -> None:
+        hex_map = {"green": "#1e9e46", "amber": "#e69500", "red": "#d32f2f", "gray": "#9aa5b1"}
+        local_dir = self.topic_dir_var.get().strip()
+        local_ok = bool(local_dir) and Path(local_dir).is_dir()
+        self._led_states["local"] = "green" if local_ok else "red"
+        if "local" in self._led_rows:
+            cv, oval, lbl = self._led_rows["local"]
+            p_brag = ""
+            if local_ok and (not self._start_hidden or self._db_path is not None):
+                try:
+                    p_brag = bk.get_project_brag(local_dir, db_path=self._db_path)
+                except Exception:
+                    p_brag = ""
+            cv.itemconfig(oval, fill=BRAG_DOT_HEX.get(self._brag_dot_color(p_brag) if local_ok else "red", "#d32f2f"))
+            lbl.configure(text=f"Project Folder [{bk.local_machine_name()}]  |  {local_dir}  ({'OK' if local_ok else 'Not Found'})")
+        for idx, fld in enumerate(self._extra_folders):
+            fkey = f"f{idx + 1}"
+            f_ok = bool(fld) and Path(fld).is_dir()
+            self._led_states[fkey] = "green" if f_ok else "red"
+            if fkey in self._led_rows:
+                cv, oval, lbl = self._led_rows[fkey]
+                cv.itemconfig(oval, fill=hex_map[self._led_states[fkey]])
+                lbl.configure(text=f"Project Folder {idx + 2}  |  {fld}  ({'OK' if f_ok else 'Not Found'})")
+        self._update_send_state()
+        if include_llms and not self._start_hidden:
+            self._probe_all_llm_slots()
+
+        items = [it for it in self._collect_console_targets() if int(it[1].get("slot") or 0) not in self._disabled_target_slots]
+        if not items:
+            return
+        if getattr(self, "led_chk_btn", None) is not None:
+            self._set_btn_state(self.led_chk_btn, "disabled", tip="Checking target reachability...")
+
+        def worker():
+            updates = []
+            for key, entry, is_conn in items:
+                col, status = bk.probe_target_led(entry, is_connected=is_conn)
+                alias = entry.get("alias", key)
+                hname = entry.get("hostname") or entry.get("host", "")
+                rpwd = entry.get("remote_pwd") or ""
+                extra = f" | {rpwd}" if rpwd else ""
+                text = f"Workspace {entry['slot']} [{alias}]  |  {hname}:{entry['port']} ({entry['os']}/{entry['protocol']}{extra})  -  {status}"
+                updates.append((key, col, text))
+            self._q.put(("leds", updates))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    def _append_chat(self, prefix: str, tag: str, body: str) -> None:
+        self.chat_out.configure(state="normal")
+        if prefix:
+            self.chat_out.insert("end", f"{prefix}\n", tag)
+        self.chat_out.insert("end", body.strip() + "\n\n")
+        self.chat_out.see("end")
+        self.chat_out.configure(state="disabled")
+        self._sync_cancel_clear_btn()
+
+    def _sync_llm_ready_from_slot_states(self) -> None:
+        """Keep Console Send gate (_llm_ready) synchronized with live LLM slot health probes."""
+        enabled = [s for s in self._llm_slots if s.get("enabled", 1)]
+        if not enabled:
+            return
+        if self._llm_auto_var.get():
+            candidates = enabled
+        else:
+            sel = set(self.get_selected_llm_slots())
+            candidates = [s for s in enabled if int(s["slot"]) in sel] or enabled
+        probed = [(s, self._llm_slot_states.get(int(s["slot"]))) for s in candidates]
+        probed_known = [(s, st) for s, st in probed if st and st[0] in ("green", "amber", "red")]
+        if not probed_known:
+            return
+        healthy = [(s, st) for s, st in probed_known if st[0] in ("green", "amber")]
+        if healthy:
+            s0, st0 = healthy[0]
+            self._llm_ready = (True, st0[1] or f"LLM ready ({s0.get('provider')}/{s0.get('model_id')})")
+        elif len(probed_known) == len(candidates):
+            s0, st0 = probed_known[0]
+            self._llm_ready = (False, st0[1] or f"LLM {s0.get('slot')} is offline.")
+        self._refresh_ctx_header_summary()
+
+    def _refresh_llm_bar(self) -> None:
+        llm = bk.get_active_llm()
+        if not self._start_hidden:
+            try:
+                bk.sync_gemini_relay(llm)
+            except Exception:
+                pass
+        self._llm_ready = (False, f"Checking LLM availability ({llm['provider']}/{llm['model']})...")
+        self._update_send_state()
+
+        def worker():
+            self._q.put(("llm_ready", bk.check_llm_reachable(llm)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_snap_btn_label(self) -> None:
+        if not hasattr(self, "show_agent_btn"):
+            return
+        ag = self.agent_var.get()
+        tip = f"Open {ag} in a floating window that you can move and resize freely (synced with the active task)."
+        self.show_agent_btn.configure(text="Show\nAgent")
+        self._hover_tips[self.show_agent_btn] = tip
+
+    def _refresh_installed_agents(self) -> None:
+        avail = bk.get_installed_agents() or ["(None Installed)"]
+        self.agent_cb["values"] = avail
+        if self.agent_var.get() not in avail:
+            self.agent_var.set(avail[0])
+        self._update_snap_btn_label()
+
+    def _effective_cli_agent(self, agent: str) -> str:
+        return agent
+
+    def _sync_cancel_clear_btn(self) -> None:
+        """Keep Console Activity Cancel/Clear button caption & enabled state synced with processing/content state."""
+        if not hasattr(self, "stop_btn"):
+            return
+        busy = bool(self._chat_busy or (self._chat_proc and self._chat_proc.poll() is None))
+        if busy:
+            self.stop_btn.configure(text="Cancel")
+            self._set_btn_state(self.stop_btn, "normal", tip="Cancel the currently running AI request immediately.")
+            return
+        has_resp = bool(self.chat_out.get("1.0", "end").strip()) if hasattr(self, "chat_out") else False
+        has_inp = bool(self.chat_in.get("1.0", "end").strip()) if hasattr(self, "chat_in") else False
+        self.stop_btn.configure(text="Clear")
+        if has_resp or has_inp:
+            self._set_btn_state(
+                self.stop_btn, "normal",
+                tip="Clear both the Response panel above and the Send input box below.",
+            )
+        else:
+            self._set_btn_state(
+                self.stop_btn, "disabled",
+                tip="Disabled: no AI request is running and both Response and Send panels are already empty.",
+            )
+
+    def _on_cancel_or_clear(self) -> None:
+        """Activity button handler: Cancel running request if busy, otherwise Clear Response and Send panels."""
+        busy = bool(self._chat_busy or (self._chat_proc and self._chat_proc.poll() is None))
+        if busy:
+            self._stop_chat()
+            return
+        self._reset_console_transcript("Idle - Cleared Response and Send panels")
+        self._set_chat_in_text("")
+        self._update_send_state(set_activity=False)
+
+    def _update_send_state(self, set_activity: bool = True) -> None:
+        self._update_console_rag_colors()
+        self._sync_task_buttons()
+        llm_rag = self._compute_llm_pool_rag()
+        has_any_llm = llm_rag in ("green", "amber")
+        busy = bool(self._chat_busy or (self._chat_proc and self._chat_proc.poll() is None))
+
+        agent = self.agent_var.get()
+        cli_agent = self._effective_cli_agent(agent)
+        if hasattr(self, "show_agent_btn"):
+            can_show = agent not in ("(None Installed)", "Direct Chat")
+            self._set_btn_state(
+                self.show_agent_btn, "normal" if can_show else "disabled",
+                tip=(
+                    f"Open {agent} in a floating window that you can move and resize freely (synced with the active task)."
+                    if can_show else "Disabled: Direct Chat runs natively inside the Console tab (switch Agent to Cline for an external window)."
+                ),
+            )
+        dir_ok = self._led_states.get("local") == "green"
+        has_project = bool(self.topic_dir_var.get().strip())
+        self._sync_console_toolbar_visibility()
+        if hasattr(self, "console_new_task_btn"):
+            self._set_btn_state(
+                self.console_new_task_btn, "normal" if dir_ok else "disabled",
+                tip=("Attach a new Task to the current Project." if dir_ok else "Disabled: select or open a valid Project folder first."),
+            )
+        if hasattr(self, "add_folder_btn"):
+            self._set_btn_state(
+                self.add_folder_btn, "normal" if dir_ok else "disabled",
+                tip=("Add an additional active folder to the current project (Project Folder always remains first)." if dir_ok else "Disabled: select or open a valid Project folder first."),
+            )
+
+        if busy:
+            self._set_btn_state(self.send_btn, "disabled", tip="Disabled while an AI request is running.")
+            self._sync_cancel_clear_btn()
+            return
+
+        # User text input box is enabled whenever at least one LLM is online & available, disabled when none are.
+        if has_any_llm:
+            if str(self.chat_in.cget("state")) != "normal":
+                self.chat_in.configure(state="normal", bg=UI_CARD_BG)
+        else:
+            if str(self.chat_in.cget("state")) != "disabled":
+                self.chat_in.configure(state="disabled", bg=BTN_DIS_BG)
+
+        if cli_agent != "Direct Chat" and cli_agent not in self._agent_cli_cache:
+            self._agent_cli_cache[cli_agent] = bk.find_agent_cli(cli_agent)
+        reason = ""
+        direct_no_proj = (cli_agent == "Direct Chat") and (not has_project)
+        folder_cols = [v for k, v in self._led_states.items() if k == "local" or k.startswith("f")]
+        if agent == "(None Installed)" or (cli_agent != "Direct Chat" and not self._agent_cli_cache.get(cli_agent)):
+            reason = f"Not Ready: {cli_agent} CLI is not installed - install it on the Software tab."
+        elif not has_any_llm:
+            reason = f"Not Ready: {self._llm_ready[1]}" if not self._llm_ready[0] else "Not Ready: No enabled LLMs are online — check the LLMs tab or internet connection."
+        elif (not direct_no_proj) and (not dir_ok):
+            reason = "Not Ready: Project folder does not exist - click 'Browse', 'Open Project', or 'New Project'."
+        elif (not direct_no_proj) and any(c != "green" for c in folder_cols):
+            reason = "Not Ready: One or more active folders do not exist - click 'Browse' or 'Remove' in Active Folders & Computers."
+        else:
+            target_cols = [v for k, v in self._led_states.items() if k.startswith("t")]
+            if target_cols and not all(c == "green" for c in target_cols):
+                reason = "Not Ready: All configured targets must be reachable and connected (Green) - connect on the Computers tab or click 'Check Targets'."
+
+        if reason:
+            self._set_btn_state(self.send_btn, "disabled", tip=reason)
+            if set_activity:
+                self.activity_var.set(reason)
+        elif not self.chat_in.get("1.0", "end").strip():
+            self._set_btn_state(self.send_btn, "disabled", tip="Disabled: type an instruction in the input box first.")
+            if set_activity:
+                if llm_rag == "amber":
+                    self.activity_var.set("Idle - Partial LLMs online (type an instruction below to enable Send).")
+                else:
+                    self.activity_var.set("Idle - Ready (type an instruction below to enable Send).")
+        elif llm_rag == "amber":
+            self._set_btn_state(
+                self.send_btn, "normal",
+                tip="Send using available online LLM(s) (some LLMs offline/warning — Enter; Shift+Enter for newline).",
+            )
+            if set_activity:
+                self.activity_var.set("Idle - Partial LLMs online (click Send or press Enter).")
+        else:
+            self._set_btn_state(self.send_btn, "normal", tip="Send your instruction to the active AI agent (Enter; Shift+Enter for newline).")
+            if set_activity:
+                self.activity_var.set("Idle - Ready (click Send or press Enter).")
+        self._sync_cancel_clear_btn()
+
+
+
+
+
+
+    def _llm_signature(self, llm: dict) -> str:
+        return f"{llm.get('provider', '')}|{llm.get('model', '')}|{llm.get('base_url', '')}"
+
+    def _on_agent_change(self) -> None:
+        agent = self.agent_var.get()
+        self._update_snap_btn_label()
+        if agent != "Cline":
+            self._conv_id = None
+            self._synced_stamp = ""
+        self._sync_console_view_mode(launch_cline=(agent == "Cline"))
+        if self._task_dir:
+            self.mark_task_dirty()
+        self._update_send_state()
+
+    def _toggle_web_search(self, *, data_dir: Path | None = None) -> bool:
+        try:
+            bk.register_portable_web_search_mcp(bk.IDE_ROOT, data_dir=data_dir)
+            bk.register_portable_docs_mcp(bk.IDE_ROOT, data_dir=data_dir)
+        except Exception:
+            pass
+        state = bk.set_web_search_enabled(bool(self.web_var.get()), data_dir=data_dir)
+        self.web_var.set(state)
+        self.activity_var.set(f"Web Search MCPs {'ENABLED' if state else 'DISABLED'} (syncing Cline & LLM indicators...)")
+        # Reload running embedded Cline so MCP toolset immediately reflects Web Search ON/OFF
+        if (
+            not self._start_hidden
+            and self.agent_var.get() == "Cline"
+            and hasattr(self, "cline_embed")
+            and self.cline_embed is not None
+            and bool(self.cline_embed.is_running)
+        ):
+            work_dir = self.topic_dir_var.get().strip() or str(IDE_ROOT)
+            self.cline_embed.start(work_dir, self._conv_id, force_restart=True)
+        if not self._start_hidden:
+            self._probe_all_llm_slots()
+        self.activity_var.set(f"Web Search {'ENABLED' if state else 'DISABLED (air-gapped for security)'}")
+        return bool(state)
+
+    def _poll_session_sync(self) -> None:
+        self._session_sync_job = None
+        if getattr(self, "_closing", False):
+            return
+        self._sync_cline_mode_from_disk()
+        self._sync_cline_session(auto=True)
+        try:
+            self._session_sync_job = self.after(1500, self._poll_session_sync)
+        except tk.TclError:
+            pass
+
+    def _sync_cline_session(self, auto: bool = True) -> None:
+        if self._chat_proc and self._chat_proc.poll() is None:
+            return
+        if self.agent_var.get() != "Cline":
+            return
+        work_dir = self.topic_dir_var.get().strip()
+        sess = bk.get_cline_session(session_id=self._conv_id, cwd=work_dir)
+        if self._native_opened:
+            latest_cwd = bk.get_cline_session(session_id=None, cwd=work_dir)
+            if latest_cwd and (not sess or latest_cwd["updated_at"] > sess["updated_at"]):
+                sess = latest_cwd
+        if not sess:
+            if not auto:
+                self.activity_var.set("No shared Cline session found yet for this folder.")
+            return
+        stamp = f"{sess['session_id']}|{sess['updated_at']}"
+        if auto and (not self._conv_id and not self._native_opened):
+            return
+        if stamp == self._synced_stamp and auto:
+            return
+        turns = bk.read_session_turns(sess["messages_path"])
+        if not turns:
+            return
+        self._conv_id = sess["session_id"]
+        self._synced_stamp = stamp
+        changed = list(turns) != self._chat_turns
+        self._chat_turns = list(turns)
+        self.chat_out.configure(state="normal")
+        self.chat_out.delete("1.0", "end")
+        for role, text in turns:
+            if role == "user":
+                self.chat_out.insert("end", "You:\n", "user")
+            else:
+                self.chat_out.insert("end", "Cline:\n", "cline")
+            self.chat_out.insert("end", text + "\n\n")
+        self.chat_out.see("end")
+        self.chat_out.configure(state="disabled")
+        if changed:
+            self.mark_task_dirty()
+            try:
+                self._sync_active_project_md(cline_session_id=self._conv_id)
+            except Exception:
+                pass
+        self.activity_var.set(f"Synced [{sess['source']}] session {sess['session_id']} ({len(turns)} message(s)).")
+
+    def _stop_chat(self) -> None:
+        stopped = False
+        if self._chat_cancel_ev is not None:
+            self._chat_cancel_ev.set()
+            stopped = True
+        proc = self._chat_proc
+        if proc and proc.poll() is None:
+            try:
+                if bk.sb.IS_WINDOWS:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=4, creationflags=bk._NO_WIN,
+                    )
+                else:
+                    proc.terminate()
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            stopped = True
+        if stopped:
+            self.activity_var.set("Cancelled by user.")
+
+    def _build_cline_cmd(
+        self,
+        agent_bin: str,
+        work_dir: str,
+        llm: dict,
+        prompt_text: str,
+        conv_id: str | None = None,
+        compact_system: str = "",
+    ) -> list[str]:
+        # Resolve cline.cmd directly to [node.exe, .../node_modules/cline/bin/cline] to bypass cmd.exe truncation/pipe bugs.
+        # NOTE: Never pass --id alongside --json: Cline CLI v3.0.76 rejects --json + --id as unsupported interactive mode.
+        # Multi-turn continuity in --json mode is carried via the compact conversation handoff preamble instead.
+        _ = conv_id
+        cmd = bk.resolve_cline_invocation(agent_bin) + bk.portable_cline_cli_args() + ["--json", "-c", work_dir]
+        cli_prov = bk.cline_cli_provider_id(llm)
+        model = (llm.get("model") or "").strip()
+        if cli_prov and cli_prov != "unknown":
+            cmd.extend(["-P", cli_prov])
+        if model and model != "unknown":
+            cmd.extend(["-m", model])
+        if compact_system:
+            cmd.extend(["-s", compact_system])
+        if self.mode_var.get() == "Plan":
+            cmd.append("--plan")
+        safe_prompt = (prompt_text or "").strip()
+        if len(safe_prompt) > 28000:
+            safe_prompt = safe_prompt[:27960] + "\n...[truncated]"
+        # Cline CLI v3.0.76 rejects bare single-word prompts (no whitespace) as "Unknown command or unquoted prompt"
+        if " " not in safe_prompt and "\n" not in safe_prompt:
+            safe_prompt = f"User request: {safe_prompt}"
+        if safe_prompt.startswith("-"):
+            safe_prompt = " " + safe_prompt
+        cmd.append(safe_prompt)
+        return cmd
+
+
+    def _send_direct_chat(
+        self,
+        prompt: str,
+        work_dir: str,
+        llm: dict,
+        slot_num: int | None,
+        eff_ctx: int,
+        eff_max_tok: int,
+        slot_obj: dict | None = None,
+        caption: str = "",
+    ) -> None:
+        """Send a compact Direct Chat HTTP request (OpenAI-compatible or Gemini) without Cline's ~15k agent overhead."""
+        prior_turns = list(self._chat_turns)
+        cur_sig = self._llm_signature(llm)
+        resp_caption = caption or bk.format_llm_response_caption(
+            "Direct Chat", slot=slot_obj, llm=llm, is_actionable=False,
+        )
+        llm_short = (
+            f"LLM {slot_obj['slot']}: {slot_obj.get('name', '')}"
+            if (slot_obj and slot_obj.get("slot"))
+            else f"{llm.get('provider')}/{llm.get('model')}"
+        )
+        self._set_chat_in_text("")
+        self._append_chat("You:", "user", prompt)
+        self._chat_turns.append(("user", prompt))
+        self.mark_task_dirty()
+        self._chat_busy = True
+        cancel_ev = threading.Event()
+        self._chat_cancel_ev = cancel_ev
+        self._set_btn_state(self.send_btn, "disabled", tip="Disabled while an AI request is running.")
+        self._sync_cancel_clear_btn()
+        self.activity_var.set(f"Sending to {llm_short}...")
+        sys_prompt = bk.build_direct_chat_system_prompt(
+            self.topic_var.get(), work_dir,
+            project_name=self._project_name, task_name=self._task_name,
+        )
+        web_on = bool(self.web_var.get())
+
+        def direct_worker():
+            try:
+                ok, reply, meta = bk.send_direct_chat_message(
+                    llm, prompt, history=prior_turns, system_prompt=sys_prompt,
+                    context_window=eff_ctx, max_tokens=eff_max_tok,
+                    on_status=lambda s: self._q.put(("act", s)),
+                    cancel_event=cancel_ev, slot_num=slot_num,
+                    vault_path=self._vault_path,
+                    web_search_enabled=web_on,
+                )
+                if cancel_ev.is_set():
+                    self._q.put(("act", "Cancelled by user."))
+                elif ok:
+                    ms = int(meta.get("duration_ms") or 0)
+                    ws_info = meta.get("web_search") if isinstance(meta, dict) else None
+                    ws_note = f" | Web Search: {ws_info['count']} via {ws_info['provider']}" if (ws_info and ws_info.get("count")) else ""
+                    self._q.put(("act", f"Done in {ms / 1000:.1f}s ({llm_short}{ws_note})"))
+                    self._q.put(("chat", (resp_caption, reply, cur_sig, False)))
+                    self._record_console_task_action(
+                        work_dir=work_dir, action_type="llm_prompt", agent="Direct Chat",
+                        llm_slot=slot_num, llm=llm, command_issued=prompt,
+                        payload_json={"mode": "Direct Chat", "context_window": eff_ctx, "prompt": prompt},
+                        response_text=reply, response_json=meta, exit_code=0, mode="Act",
+                    )
+                else:
+                    err_fmt = bk.format_cli_error(reply, llm)
+                    self._q.put(("chat_err", err_fmt))
+                    self._record_console_task_action(
+                        work_dir=work_dir, action_type="llm_prompt", agent="Direct Chat",
+                        llm_slot=slot_num, llm=llm, command_issued=prompt,
+                        payload_json={"mode": "Direct Chat", "context_window": eff_ctx, "prompt": prompt},
+                        response_text=err_fmt, response_json=meta, exit_code=1, mode="Act", error_msg=err_fmt,
+                    )
+            except Exception as ex:
+                self._q.put(("chat_err", bk.format_cli_error(str(ex), llm)))
+            finally:
+                self._chat_busy = False
+                self._chat_cancel_ev = None
+                self._q.put(("chat_done", ("Direct Chat", work_dir, False)))
+
+        threading.Thread(target=direct_worker, daemon=True).start()
+
+    def _send_chat(self) -> None:
+        if str(self.send_btn.cget("state")) == "disabled":
+            return
+        if self._chat_busy or (self._chat_proc and self._chat_proc.poll() is None):
+            return
+        prompt = self.chat_in.get("1.0", "end").strip()
+        if not prompt:
+            self.activity_var.set("Type a message in the input box below, then press Send (Enter).")
+            return
+        agent = self.agent_var.get()
+        cli_agent = self._effective_cli_agent(agent)
+        is_direct_chat = (cli_agent == "Direct Chat")
+        agent_bin = "" if is_direct_chat else (bk.find_agent_cli(cli_agent) or "")
+        if not is_direct_chat and not agent_bin:
+            messagebox.showerror(f"{cli_agent} CLI Not Found", f"Install {cli_agent} on the Software tab first.")
+            return
+
+        work_dir = self.topic_dir_var.get().strip()
+        if not work_dir or not Path(work_dir).is_dir():
+            self._led_states["local"] = "red"
+            self._append_chat("Error:", "err", f"Project folder '{work_dir}' does not exist. Click 'Browse', 'Open Project', or 'New Project'.")
+            self._update_send_state(set_activity=True)
+            return
+
+        missing_extra = [f for f in self._extra_folders if not Path(f).is_dir()]
+        if missing_extra:
+            self._append_chat("Error:", "err", f"Active folder '{missing_extra[0]}' does not exist. Click 'Browse' or 'Remove' in Active Folders & Computers.")
+            self._refresh_context_strip()
+            return
+
+        target_cols = [v for k, v in self._led_states.items() if k.startswith("t")]
+        if target_cols and not all(c == "green" for c in target_cols):
+            self._append_chat("Error:", "err", "All configured targets must be reachable and connected (Green) before sending. Check the Computers tab or click 'Check Targets'.")
+            self._update_send_state(set_activity=True)
+            return
+
+        # Classify intent: actionable tasks run via Cline (reporting Actions Planned / Taken);
+        # non-actionable/conversational prompts return the direct LLM response with an explicit source-LLM caption.
+        is_actionable, _intent_why = bk.classify_prompt_intent(prompt)
+        use_direct_conversational = is_direct_chat or (cli_agent == "Cline" and not is_actionable)
+
+        # Auto Select / multi-model routing across the selected LLM pool (LLM 1 Local -> LLM 2 LAN -> LLM 3 Cloud)
+        selected_nums = set(self.get_selected_llm_slots())
+        pool = [s for s in self._llm_slots if int(s["slot"]) in selected_nums]
+        active_slot_obj: dict | None = pool[0] if len(pool) == 1 else None
+        if (self._llm_auto_var.get() or len(pool) > 1) and self._llm_slot_states and not self._start_hidden:
+            min_ctx = bk.estimate_request_context_tokens(prompt, is_cline=(cli_agent == "Cline" and not use_direct_conversational))
+            chosen, route_msg = bk.select_auto_llm(
+                prompt, pool, self._llm_slot_states, min_context_tokens=min_ctx,
+            )
+            if not chosen:
+                self._append_chat("Error:", "err", route_msg)
+                self._update_send_state(set_activity=True)
+                return
+            try:
+                bk.activate_llm_slot(chosen)
+                active_slot_obj = chosen
+                self._llm_in_use_slot = int(chosen["slot"])
+                self._sync_llm_in_use_badges()
+                self._audit_event("llm", "auto_route", "ok", {"slot": chosen["slot"], "tier": chosen.get("tier", ""), "model": chosen.get("model", "")})
+                self.activity_var.set(route_msg)
+            except Exception as ex:
+                self._append_chat("Error:", "err", f"Auto Select failed activating {chosen['name']}: {ex}")
+                return
+        elif active_slot_obj is not None:
+            try:
+                if not self._start_hidden:
+                    bk.activate_llm_slot(active_slot_obj)
+            except Exception as ex:
+                self._append_chat("Error:", "err", f"Failed activating {active_slot_obj.get('name', 'LLM')}: {ex}")
+                return
+            self._llm_in_use_slot = int(active_slot_obj["slot"])
+            self._sync_llm_in_use_badges()
+
+        # Fast live pre-flight LLM reachability guard (<1.5s) so offline servers fail cleanly
+        llm = bk.get_active_llm()
+        llm_ok, llm_msg = bk.check_llm_reachable(llm)
+        if not llm_ok:
+            self._llm_ready = (False, llm_msg)
+            self._append_chat("Error:", "err", f"Cannot send to {llm['provider']}/{llm['model']}: {llm_msg}")
+            self._update_send_state(set_activity=True)
+            return
+
+        slot_num_now = int(active_slot_obj["slot"]) if active_slot_obj else self._llm_in_use_slot
+        if active_slot_obj is None and slot_num_now is not None:
+            active_slot_obj = next((s for s in self._llm_slots if int(s["slot"]) == int(slot_num_now)), None)
+        cfg_ctx = int((active_slot_obj or {}).get("context_window") or 32768)
+        live_ctx = bk.get_live_slot_context(slot_num_now) if slot_num_now else 0
+        eff_ctx = min(cfg_ctx, live_ctx) if (cfg_ctx > 0 and live_ctx > 0) else (live_ctx or cfg_ctx or 8192)
+        eff_max_tok = int((active_slot_obj or {}).get("max_tokens") or 2048)
+        if use_direct_conversational:
+            llm_caption = bk.format_llm_response_caption(
+                cli_agent, slot=active_slot_obj, llm=llm, is_actionable=False,
+            )
+            self._send_direct_chat(
+                prompt, work_dir, llm, slot_num_now, eff_ctx, eff_max_tok,
+                slot_obj=active_slot_obj, caption=llm_caption,
+            )
+            return
+
+        if cli_agent == "Cline":
+            try:
+                bk.sync_gemini_relay(llm)
+            except Exception as ex:
+                self._append_chat("Error:", "err", f"Failed to start local Gemini relay: {ex}")
+                self.activity_var.set("Error - Local Gemini relay failed to start")
+                return
+
+        if cli_agent == "Cline":
+            self._sync_cline_session(auto=True)
+
+        cur_sig = self._llm_signature(llm)
+        if self._last_llm_sig and cur_sig != self._last_llm_sig and (self._conv_id or self._chat_turns):
+            self._llm_switched = True
+        new_llm_desc = f"{llm.get('provider', '')}/{llm.get('model', '')}"
+        prior_turns = list(self._chat_turns)
+        if not prior_turns and self._conv_id:
+            sess = bk.get_cline_session(session_id=self._conv_id, cwd=work_dir)
+            if sess:
+                prior_turns = bk.read_session_turns(sess["messages_path"])
+        switched_now = self._llm_switched
+        prev_desc = self._prev_llm_desc or "previous LLM"
+
+        self._set_chat_in_text("")
+        self._append_chat("You:", "user", prompt)
+        self._chat_turns.append(("user", prompt))
+        self.mark_task_dirty()
+        self._chat_busy = True
+        self._chat_cancel_ev = None
+        self._set_btn_state(self.send_btn, "disabled", tip="Disabled while an AI request is running.")
+        self._sync_cancel_clear_btn()
+        self.activity_var.set("Processing request...")
+
+        # Pre-flight oversized-session guard: detach massive Cline sessions before sending to smaller-context models
+        use_conv_id = self._conv_id
+        pre_reset_conv = False
+        if cli_agent == "Cline" and use_conv_id:
+            sess_chk = bk.get_cline_session(session_id=use_conv_id, cwd=work_dir)
+            if sess_chk and sess_chk.get("messages_path"):
+                oversized, est_tok = bk.should_reset_oversized_session(sess_chk["messages_path"], eff_ctx)
+                if oversized:
+                    use_conv_id = None
+                    pre_reset_conv = True
+                    self.activity_var.set(
+                        f"Session (~{est_tok:,} tokens) exceeds {eff_ctx:,} ctx — starting clean handoff..."
+                    )
+                    self._audit_event(
+                        "llm", "oversized_session_reset", "warn",
+                        {"est_tokens": est_tok, "effective_ctx": eff_ctx, "slot": slot_num_now},
+                    )
+
+        active_targets = [t for t in bk.load_targets() if int(t.get("slot", 0)) not in self._disabled_target_slots]
+        pid_now = self._active_project_db_id()
+        try:
+            canon_targets = (
+                bk.list_project_targets(pid_now, db_path=self._db_path)
+                if pid_now is not None
+                else bk.list_targets(active_only=True, db_path=self._db_path)
+            )
+        except Exception:
+            canon_targets = []
+        active_skills = self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
+        ctx = bk.build_session_context(
+            self.topic_var.get(), work_dir,
+            targets=active_targets,
+            web_server=self.web_srv_var.get(), database=self.db_var.get(),
+            extra_folders=self._extra_folders, project_name=self._project_name,
+            task_name=self._task_name, task_dir=self._task_dir,
+            canonical_targets=canon_targets, active_skills=active_skills,
+            prompt_text=prompt,
+        )
+        mode_now = self.mode_var.get()
+        action_directive = (
+            "Respond concisely with 'Actions Planned:' listing the exact steps/commands you plan to run."
+            if mode_now == "Plan"
+            else "Respond concisely with 'Actions Taken:' (or 'Actions Planned:' if user approval or login is required) followed by the result."
+        )
+        handoff_chars = max(1500, min(8000, int(eff_ctx * 0.4)))
+        handoff = bk.build_llm_handoff_preamble(prior_turns, prev_desc, new_llm_desc, max_chars=handoff_chars) if prior_turns else ""
+        if cli_agent == "Cline":
+            seeded_prompt = (
+                f"{ctx}\n\n{handoff}\n\n{action_directive}\n\nUser request:\n{prompt}"
+                if handoff else f"{ctx}\n\n{action_directive}\n\nUser request:\n{prompt}"
+            )
+        else:
+            seeded_prompt = f"{ctx}\n\n{handoff}\n\nUser request:\n{prompt}" if handoff else f"{ctx}\n\nUser request:\n{prompt}"
+        # In Cline --json mode we always pass seeded_prompt (never --id, which Cline v3.0.76 rejects in --json mode)
+        full_prompt = seeded_prompt if cli_agent == "Cline" else (prompt if use_conv_id else seeded_prompt)
+        compact_sys_text = bk.build_cline_compact_system_prompt(
+            self.topic_var.get(), work_dir,
+            project_name=self._project_name, task_name=self._task_name, mode=mode_now,
+        )
+        use_compact_sys = compact_sys_text if (cli_agent == "Cline" and 0 < eff_ctx < bk.CLINE_MIN_CONTEXT_TOKENS) else ""
+
+        if cli_agent == "Cline":
+            cmd = self._build_cline_cmd(agent_bin, work_dir, llm, full_prompt, None, compact_system=use_compact_sys)
+        elif cli_agent == "OpenCode":
+            cmd = [agent_bin, "run", full_prompt]
+        else:
+            cmd = [agent_bin, "--message", full_prompt]
+
+        env = bk.build_portable_cline_env()
+        env["SYSADMIN_GUI_APPROVAL"] = "1"
+        env.pop("NODE_TLS_REJECT_UNAUTHORIZED", None)
+        allow_auto_failover = bool(self._llm_auto_var.get() or len(pool) > 1)
+        pool_snapshot = [dict(s) for s in pool]
+        states_snapshot = dict(self._llm_slot_states)
+        active_slot_snapshot = dict(active_slot_obj) if active_slot_obj else None
+
+        def run_once(run_cmd: list[str]) -> tuple[str, str, int, list[str]]:
+            final_text = ""
+            content_chunks: list[str] = []
+            actions_taken: list[str] = []
+            cli_error = ""
+            plain_lines: list[str] = []
+            got_run_result = False
+            proc = subprocess.Popen(
+                run_cmd, cwd=work_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", env=env, creationflags=bk._NO_WIN,
+            )
+            self._chat_proc = proc
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                if cli_agent != "Cline":
+                    plain_lines.append(raw.rstrip("\n"))
+                    self._q.put(("act", line[:90]))
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                t = obj.get("type", "")
+                if t == "agent_event":
+                    ev = obj.get("event") or {}
+                    et = ev.get("type", "")
+                    if et == "iteration_start":
+                        self._q.put(("act", f"Thinking (step {ev.get('iteration', 1)})..."))
+                    elif "tool" in et:
+                        tool = ev.get("toolName") or ev.get("name") or "tool"
+                        self._q.put(("act", f"Running {tool}..."))
+                        act_line = bk.extract_cline_tool_action(ev)
+                        if act_line and (not actions_taken or actions_taken[-1] != act_line):
+                            actions_taken.append(act_line)
+                    elif et == "content_end" and ev.get("contentType") == "text" and ev.get("text"):
+                        content_chunks.append(str(ev["text"]).strip())
+                    elif et == "error":
+                        err_obj = ev.get("error")
+                        cli_error = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "")) or ev.get("message") or cli_error
+                    elif et == "done" and ev.get("text"):
+                        final_text = str(ev["text"]).strip()
+                elif t == "error":
+                    cli_error = str(obj.get("message") or cli_error)
+                elif t == "run_result":
+                    got_run_result = True
+                    if obj.get("finishReason") == "error":
+                        cli_error = str(obj.get("text") or cli_error or f"{agent} run failed.")
+                    else:
+                        if obj.get("text"):
+                            final_text = str(obj["text"]).strip()
+                        ms = obj.get("durationMs") or 0
+                        self._q.put(("act", f"Done in {ms / 1000:.1f}s"))
+                    # Break immediately on run_result so inherited --cline-hub-daemon pipe handles never hang stdout/stderr
+                    break
+            # Prefer clean model reply text when Cline's submit_and_exit wrapper returned only a generic summary
+            if content_chunks and (not final_text or final_text.startswith("Submission recorded")):
+                final_text = "\n\n".join(c for c in content_chunks if c).strip()
+            stderr = ""
+            if got_run_result:
+                try:
+                    rc = proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    rc = 0 if (final_text and not cli_error) else 1
+                for stream in (proc.stdout, proc.stderr):
+                    try:
+                        if stream:
+                            stream.close()
+                    except Exception:
+                        pass
+            else:
+                stderr = proc.stderr.read().strip() if proc.stderr else ""
+                rc = proc.wait()
+            if cli_agent != "Cline" and plain_lines:
+                final_text = "\n".join(plain_lines)
+                self._q.put(("act", f"Completed (exit {rc})"))
+            if not cli_error and rc != 0 and not final_text:
+                cli_error = stderr or f"{agent} exited with code {rc}"
+            return final_text, cli_error, rc, actions_taken
+
+        def worker():
+            reset_conv = pre_reset_conv
+            eff_llm = dict(llm)
+            eff_slot = dict(active_slot_snapshot) if active_slot_snapshot else None
+            eff_sig = cur_sig
+            try:
+                final_text, cli_error, _rc, actions_taken = run_once(cmd)
+                ov = bk.parse_context_overflow_error(cli_error) if (cli_error and cli_agent == "Cline") else None
+                # If a server overflows without compact -s (e.g. live_ctx wasn't cached yet), retry once with compact -s
+                if cli_error and cli_agent == "Cline" and ov is not None and not use_compact_sys:
+                    self._q.put(("act", "Server context limit reached — retrying with compact system prompt (-s)..."))
+                    short_prompt = f"{ctx}\n\n{action_directive}\n\nUser request:\n{prompt}"
+                    compact_cmd = self._build_cline_cmd(agent_bin, work_dir, eff_llm, short_prompt, None, compact_system=compact_sys_text)
+                    final_text, cli_error, _rc, actions_taken = run_once(compact_cmd)
+                    reset_conv = True
+                    ov = bk.parse_context_overflow_error(cli_error) if cli_error else None
+                # If still overflowing, failover to a larger-context Green slot in Auto/pool mode
+                if cli_error and cli_agent == "Cline" and ov is not None and allow_auto_failover:
+                    req_tok, avail_tok = ov
+                    need_ctx = max(bk.CLINE_MIN_CONTEXT_TOKENS, req_tok + 4096)
+                    alt_pool = [s for s in pool_snapshot if int(s["slot"]) != (slot_num_now or -1)]
+                    alt_slot, _alt_msg = bk.select_auto_llm(
+                        prompt, alt_pool, states_snapshot, min_context_tokens=need_ctx,
+                    )
+                    if alt_slot and bk._effective_slot_context(alt_slot) >= need_ctx:
+                        try:
+                            self._q.put(("act", f"Server ctx ({avail_tok or eff_ctx:,}) too small — failing over to {alt_slot['name']}..."))
+                            eff_llm = bk.activate_llm_slot(alt_slot)
+                            eff_slot = dict(alt_slot)
+                            bk.sync_gemini_relay(eff_llm)
+                            eff_sig = self._llm_signature(eff_llm)
+                            self._llm_in_use_slot = int(alt_slot["slot"])
+                            fo_cmd = self._build_cline_cmd(agent_bin, work_dir, eff_llm, seeded_prompt, None)
+                            final_text, cli_error, _rc, actions_taken = run_once(fo_cmd)
+                            reset_conv = True
+                        except Exception:
+                            pass
+                if cli_error:
+                    err_fmt = bk.format_cli_error(cli_error, eff_llm)
+                    self._q.put(("chat_err", err_fmt))
+                    self._record_console_task_action(
+                        work_dir=work_dir, action_type="cline_tool" if cli_agent == "Cline" else "command",
+                        agent=cli_agent, llm_slot=(int(eff_slot["slot"]) if (eff_slot and eff_slot.get("slot")) else slot_num_now),
+                        llm=eff_llm, command_issued=prompt,
+                        payload_json={"agent": cli_agent, "mode": mode_now, "actions_taken": actions_taken},
+                        response_text=err_fmt, response_json={"exit_code": _rc, "ok": False, "error": err_fmt},
+                        exit_code=_rc or 1, mode=mode_now, error_msg=err_fmt,
+                    )
+                elif final_text:
+                    display_body = (
+                        bk.format_cline_action_response(final_text, actions_taken, mode=mode_now)
+                        if cli_agent == "Cline" else final_text
+                    )
+                    resp_hdr = bk.format_llm_response_caption(
+                        cli_agent, slot=eff_slot, llm=eff_llm, is_actionable=True, mode=mode_now,
+                    )
+                    self._q.put(("chat", (resp_hdr, display_body, eff_sig, reset_conv)))
+                    self._record_console_task_action(
+                        work_dir=work_dir, action_type="cline_tool" if cli_agent == "Cline" else "command",
+                        agent=cli_agent, llm_slot=(int(eff_slot["slot"]) if (eff_slot and eff_slot.get("slot")) else slot_num_now),
+                        llm=eff_llm, command_issued=prompt,
+                        payload_json={"agent": cli_agent, "mode": mode_now, "actions_taken": actions_taken},
+                        response_text=display_body, response_json={"exit_code": _rc, "ok": True, "actions_taken": actions_taken},
+                        exit_code=_rc, mode=mode_now,
+                    )
+            except Exception as ex:
+                self._q.put(("chat_err", bk.format_cli_error(str(ex), eff_llm)))
+            finally:
+                self._chat_proc = None
+                self._chat_busy = False
+                self._chat_cancel_ev = None
+                self._q.put(("chat_done", (cli_agent, work_dir, reset_conv)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_queue(self) -> None:
+        self._poll_queue_job = None
+        if getattr(self, "_closing", False):
+            return
+        try:
+            while True:
+                kind, payload = self._q.get_nowait()
+                if kind == "log":
+                    pass
+                elif kind == "connected":
+                    sf, entry = payload
+                    sf.pass_var.set("")
+                    sf.alias_var.set(entry["alias"])
+                    sf.conn_btn.configure(state="normal")
+                    self._disabled_target_slots.discard(int(entry.get("slot") or sf.slot))
+                    try:
+                        bk.sync_connected_computer_to_targets_db(
+                            entry, project_id=self._active_project_db_id(), db_path=self._db_path,
+                        )
+                    except Exception:
+                        pass
+                    self._refresh_slot_headers()
+                    self._refresh_projects_tree(sync_disk=False)
+                elif kind == "conn_err":
+                    sf, msg = payload
+                    sf.conn_btn.configure(state="normal")
+                    sf.status_var.set("Failed")
+                    self._log(f"[FAIL] Target {sf.slot}: {msg}")
+                elif kind == "act":
+                    self._trace.append(payload)
+                    self.activity_var.set(payload)
+                elif kind == "chat":
+                    ag_name, body, sig, _reset = payload
+                    self._chat_turns.append(("assistant", body))
+                    self._last_llm_sig = sig
+                    self._llm_switched = False
+                    hdr_txt = ag_name if str(ag_name).endswith(":") else f"{ag_name}:"
+                    self._append_chat(hdr_txt, "cline", body)
+                    self.mark_task_dirty()
+                elif kind == "chat_err":
+                    self._append_chat("Error:", "err", payload)
+                    if not self._start_hidden or self._log_dir is not None:
+                        bk.log_error(
+                            "console_chat_err", str(payload),
+                            context={"failed_slot": self._llm_in_use_slot, "agent": self.agent_var.get()},
+                            log_dir=self._log_dir,
+                        )
+                    self.activity_var.set("Error - Running LLM health check & auto-diagnosis...")
+                    self._trigger_post_error_health_and_diagnosis(str(payload), self._llm_in_use_slot)
+                elif kind == "diag_health":
+                    f_slot, probed_map, hc_line = payload
+                    if self._llm_auto_var.get() and f_slot is not None and (probed_map.get(f_slot) or ("red", ""))[0] == "red":
+                        self._llm_in_use_slot = None
+                        self._sync_llm_in_use_badges()
+                    self._append_chat("Health Check:", "diag", hc_line)
+                    self.activity_var.set("Health check complete — diagnosing error...")
+                elif kind == "auto_diag":
+                    if isinstance(payload, dict) and payload.get("ok"):
+                        hdr = f"Auto-Diagnosis ({payload.get('name', 'LLM')} / {payload.get('model', '')}):"
+                        self._append_chat(hdr, "diag", payload.get("diagnosis", ""))
+                        self.activity_var.set("Error logged & diagnosed - See Response pane / System Admin")
+                    elif isinstance(payload, dict) and payload.get("reason"):
+                        self._append_chat("Auto-Diagnosis:", "diag", payload["reason"])
+                        self.activity_var.set("Error logged - See System Admin logs")
+                    pass
+                elif kind == "chat_done":
+                    if isinstance(payload, tuple) and payload[0] == "Cline":
+                        reset_conv = len(payload) > 2 and bool(payload[2])
+                        lookup_id = None if reset_conv else self._conv_id
+                        sess = bk.get_cline_session(session_id=lookup_id, cwd=payload[1])
+                        if sess:
+                            self._conv_id = sess["session_id"]
+                            self._synced_stamp = f"{sess['session_id']}|{sess['updated_at']}"
+                    self._update_send_state(set_activity=False)
+                elif kind == "llm_ready":
+                    self._llm_ready = payload
+                    self._sync_llm_ready_from_slot_states()
+                    self._update_send_state()
+                elif kind == "llm_slots_probe":
+                    self._llm_probe_in_flight = False
+                    if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], int) and isinstance(payload[1], dict):
+                        probe_gen, raw_states = payload
+                    else:
+                        probe_gen, raw_states = self._llm_probe_gen, dict(payload)
+                    if probe_gen < self._llm_probe_gen:
+                        if not self._start_hidden:
+                            self._probe_all_llm_slots(force=True)
+                        continue
+                    prev_states = dict(self._llm_slot_states)
+                    by_slot_live = {int(s["slot"]): s for s in self._llm_slots}
+                    merged_states: dict[int, tuple[str, str]] = dict(prev_states)
+                    for snum, (sc, sm) in raw_states.items():
+                        if getattr(self, "_local_llm_toggle_busy", "") and self._is_local_llm_slot(int(snum)):
+                            merged_states[int(snum)] = prev_states.get(int(snum), (sc, sm))
+                            continue
+                        s_live = by_slot_live.get(int(snum))
+                        sm_low = (sm or "").lower()
+                        is_off_or_model_msg = (
+                            (sc == "red" and any(k in sm_low for k in ("offline", "off-line", "unreachable", "no internet", "blank")))
+                            or (sc == "amber" and any(k in sm_low for k in ("model", "not loaded", "not configured", "api key")))
+                        )
+                        if s_live and not s_live.get("enabled", 1):
+                            merged_states[int(snum)] = (sc, sm) if is_off_or_model_msg else ("gray", "Disabled")
+                        elif s_live and s_live.get("enabled", 1) and "disabled" in sm_low:
+                            merged_states[int(snum)] = ("gray", "Checking...")
+                            self._llm_probe_pending = True
+                        else:
+                            merged_states[int(snum)] = (sc, sm)
+                    if self._llm_probe_applied_once and merged_states == prev_states:
+                        for s in self._llm_slots:
+                            self._sync_llm_chat_link(int(s["slot"]), s)
+                        if self._llm_probe_pending and not self._start_hidden:
+                            self._llm_probe_pending = False
+                            self._probe_all_llm_slots()
+                        continue
+                    came_online = any(
+                        prev_states.get(sn, ("red", ""))[0] != "green" and st[0] == "green"
+                        for sn, st in merged_states.items()
+                    )
+                    self._llm_slot_states = merged_states
+                    for s in self._llm_slots:
+                        self._sync_llm_chat_link(int(s["slot"]), s)
+                    self._llm_probe_applied_once = True
+                    self._llm_ui_update_count = getattr(self, "_llm_ui_update_count", 0) + 1
+                    selected_nums = set(self.get_selected_llm_slots())
+                    is_manual = not self._llm_auto_var.get()
+                    # Update existing LLM indicator rows & Console ToggleSwitches in-place; snap Active Model to first online & reachable LLM
+                    if not getattr(self, "_chat_busy", False):
+                        self._llm_in_use_slot = None
+                    in_use_slot = self._resolve_in_use_llm_slot()
+                    for s in self._llm_slots:
+                        snum = int(s["slot"])
+                        rkey = f"llm_{snum}"
+                        d = self._compute_llm_slot_display(
+                            s, selected_nums=selected_nums, is_manual=is_manual,
+                            in_use_slot=in_use_slot, disabled_suffix="Off",
+                        )
+                        con_sw = getattr(self, "_console_llm_toggle_switches", {}).get(snum)
+                        if con_sw is not None:
+                            self._style_llm_toggle_widget(con_sw, snum, d["is_on"], offline=d["is_off"], health_mode=d["hmode"])
+                        if rkey in self._led_rows:
+                            cv, oval, lbl = self._led_rows[rkey]
+                            self._set_led_row_visual(
+                                cv, oval, lbl, BRAG_DOT_HEX.get(d["col"], "#9aa5b1"),
+                                d["row_txt"], active=d["active"], muted=d["muted"],
+                            )
+                            if not d["muted"]:
+                                self._hover_tips[lbl] = d["tip_txt"]
+                                self._hover_tips[cv] = d["tip_txt"]
+                    avail_sig = tuple(
+                        (int(s["slot"]), bool(s.get("enabled", 1)), self._is_llm_slot_offline(int(s["slot"])))
+                        for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
+                    )
+                    if avail_sig != self._llm_menu_avail_sig:
+                        self._llm_menu_avail_sig = avail_sig
+                        self._refresh_llm_dropdown()
+                    if came_online and getattr(self, "_auto_router", None) is not None:
+                        try:
+                            self._auto_router.reset_cooldowns()
+                        except Exception:
+                            pass
+                    self._sync_llm_ready_from_slot_states()
+                    self._refresh_ctx_header_summary()
+                    self._update_send_state(set_activity=False)
+                    self._sync_console_toolbar_visibility()
+                    if self._llm_probe_pending and not self._start_hidden:
+                        self._llm_probe_pending = False
+                        self._probe_all_llm_slots()
+                elif kind == "portable_llm_startup":
+                    snum_s, code, msg = payload if (isinstance(payload, tuple) and len(payload) == 3) else (None, payload[0], payload[1])
+                    self._local_llm_toggle_busy = ""
+                    self._audit_event("llm", "startup_local_llm", "ok" if code != "error" else "warn", {"state": code})
+                    if snum_s is not None and code in ("started", "already_running"):
+                        ready_st = ("green", f"Ready ({msg})")
+                        self._llm_slot_states[int(snum_s)] = ready_st
+                        if not self._slot_is_enabled(int(snum_s)):
+                            if int(snum_s) in self._llm_menu_en_vars:
+                                self._llm_menu_en_vars[int(snum_s)].set(True)
+                            self._persist_llm_slot_enabled(int(snum_s), True, preserve_state=ready_st, trigger_probe=False)
+                        if getattr(self, "_auto_router", None) is not None:
+                            try:
+                                self._auto_router.reset_cooldowns()
+                            except Exception:
+                                pass
+                        self._refresh_context_strip()
+                        self._style_llm_toggle(int(snum_s))
+                        self._sync_embedded_cline_llm(restart_if_running=False)
+                        if hasattr(self, "activity_var"):
+                            self.activity_var.set(f"LocalLLM ready: {msg}")
+                    elif snum_s is not None:
+                        self._style_llm_toggle(int(snum_s))
+                    if not self._start_hidden:
+                        self._probe_all_llm_slots(force=True)
+                elif kind == "local_llm_toggle_done":
+                    snum_t, action_t, ok_t, msg_t = payload
+                    self._local_llm_toggle_busy = ""
+                    final_msg = ""
+                    if ok_t and action_t == "started":
+                        self._started_portable_llm = True
+                        ready_state = ("green", f"Ready ({msg_t})")
+                        self._llm_slot_states[int(snum_t)] = ready_state
+                        if int(snum_t) in self._llm_menu_en_vars:
+                            self._llm_menu_en_vars[int(snum_t)].set(True)
+                        self._persist_llm_slot_enabled(
+                            int(snum_t), True, preserve_state=ready_state, trigger_probe=False,
+                        )
+                        final_msg = f"LocalLLM server started: {msg_t}"
+                    elif ok_t and action_t == "stopped":
+                        self._started_portable_llm = False
+                        self._llm_slot_states[int(snum_t)] = ("red", "Offline (stopped)")
+                        final_msg = "LocalLLM server stopped. Click Offline switch to start it again."
+                        self._refresh_context_strip()
+                        self._style_llm_toggle(int(snum_t))
+                    else:
+                        short_err = str(msg_t or "Unknown error").replace("\n", " ").strip()[:240]
+                        self._llm_slot_states[int(snum_t)] = ("red", f"Offline: {short_err}")
+                        final_msg = f"LocalLLM error: {short_err}"
+                        self._refresh_context_strip()
+                        self._style_llm_toggle(int(snum_t))
+                    self._sync_embedded_cline_llm(restart_if_running=False)
+                    if final_msg:
+                        self.activity_var.set(final_msg)
+                        self.help_var.set(final_msg)
+                    if (not ok_t) and (not self._start_hidden):
+                        messagebox.showerror("LocalLLM Server Error", str(msg_t), parent=self)
+                    if ok_t and (not self._start_hidden):
+                        self._probe_all_llm_slots(force=True)
+                elif kind == "thinking_progress":
+                    self._update_thinking_progress(payload if isinstance(payload, dict) else {"phase": "done"})
+                elif kind == "llm_slot_single_probe":
+                    snum, (st_col, st_msg), scfg = payload
+                    self._llm_slot_states[int(snum)] = (st_col, st_msg)
+                    self._style_llm_toggle(int(snum))
+                    rkey = f"llm_{int(snum)}"
+                    selected_nums = set(self.get_selected_llm_slots())
+                    is_manual = not self._llm_auto_var.get()
+                    in_use_slot = self._resolve_in_use_llm_slot()
+                    if st_col in ("green", "amber", "red") and int(snum) in selected_nums:
+                        self._led_states[rkey] = st_col
+                    if rkey in self._led_rows:
+                        cv, oval, lbl = self._led_rows[rkey]
+                        is_active = (int(snum) == in_use_slot)
+                        self._set_led_row_visual(
+                            cv, oval, lbl, BRAG_DOT_HEX.get(st_col, "#9aa5b1"),
+                            self._format_llm_row_text(scfg, st_col, st_msg, is_active, is_manual, selected_nums),
+                            active=is_active, muted=False,
+                        )
+                        self._hover_tips[lbl] = f"LLM {snum} ({st_col.upper()}{' | Active Model' if is_active else ''}): {st_msg}"
+                        self._hover_tips[cv] = f"LLM {snum} ({st_col.upper()}{' | Active Model' if is_active else ''}): {st_msg}"
+                    if not getattr(self, "_chat_busy", False):
+                        self._llm_in_use_slot = None
+                    self._sync_llm_in_use_badges()
+                    self._sync_llm_ready_from_slot_states()
+                    self._update_send_state(set_activity=False)
+                    self._sync_console_toolbar_visibility()
+                elif kind in ("llm_known_servers", "llm_known_servers_scan"):
+                    self._known_llm_servers = list(payload or [])
+                elif kind == "auto_route_exchange":
+                    rec = payload if isinstance(payload, dict) else {}
+                    if hasattr(self, "cline_embed") and self.cline_embed is not None:
+                        try:
+                            self.cline_embed.record_llm_exchange(rec)
+                            if not rec.get("ok"):
+                                self.cline_embed.flush_active_screen_log(delay_sec=0.8)
+                        except Exception:
+                            pass
+                elif kind == "auto_route_hit":
+                    info = payload if isinstance(payload, dict) else {}
+                    snum = int(info.get("slot") or 0)
+                    if snum:
+                        self._llm_in_use_slot = snum
+                        self._sync_llm_in_use_badges()
+                    msg = (
+                        f"Auto-Routed -> LLM {snum} ({info.get('name', '')} / {info.get('model', '')}): "
+                        f"{info.get('reason', '')}"
+                    )
+                    self.activity_var.set(msg)
+                    if hasattr(self, "help_var"):
+                        self.help_var.set(msg)
+                    if not self._start_hidden or self._log_dir is not None:
+                        self._audit_event("llm", "auto_route", "ok", {
+                            "slot": snum, "tier": info.get("tier"), "model": info.get("model"),
+                            "reason": info.get("reason"), "est_tokens": info.get("est_tokens"),
+                            "failed_over": bool(info.get("failed_over")),
+                        })
+        except queue.Empty:
+            pass
+        if not getattr(self, "_closing", False):
+            try:
+                self._poll_queue_job = self.after(100, self._poll_queue)
+            except tk.TclError:
+                pass
+
+
+def main() -> None:
+    _hp.mark_current_meipass()
+    atexit.register(_hp.cleanup_temp_artifacts)
+    is_setup_exe = _hp.is_frozen() and Path(sys.executable).stem.lower().endswith("_setup")
+    if is_setup_exe or ("--setup" in sys.argv[1:]):
+        import hub_setup_ui as setup_wiz
+        raise SystemExit(setup_wiz.run_setup_wizard(sys.argv[1:]))
+    parser = argparse.ArgumentParser(description="AI Primer Agent")
+    parser.add_argument("--topic", default="", help="Initial platform/topic")
+    parser.add_argument("--smoke-test", action="store_true", help="Initialize headless, verify tabs/templates, and exit cleanly")
+    parser.add_argument("--smoke-out", default="", help="Optional output file path for --smoke-test status")
+    args = parser.parse_args()
+    if args.smoke_test:
+        app = DevSysAdminHubApp(initial_topic=args.topic or "IT Services", explicit_topic=bool(args.topic), start_hidden=True)
+        try:
+            app.update_idletasks()
+            tpl_ok = (bk.proj.TEMPLATES_ROOT / "_Common").is_dir()
+            info = (
+                f"SMOKE_OK frozen={_hp.is_frozen()} app_root={IDE_ROOT} "
+                f"tab_bar=False templates_ok={tpl_ok} sw_items={len(inst.CATALOG)}"
+            )
+            if args.smoke_out:
+                Path(args.smoke_out).write_text(info + "\n", encoding="utf-8")
+            else:
+                print(info)
+        finally:
+            try:
+                app._on_close()
+            except Exception:
+                try:
+                    app.destroy()
+                except Exception:
+                    pass
+        return
+    explicit = bool(args.topic)
+    DevSysAdminHubApp(initial_topic=args.topic or "IT Services", explicit_topic=explicit).mainloop()
+
+
+if __name__ == "__main__":
+    main()
+

@@ -1,0 +1,12 @@
+{
+  "title": "LLM 1 -> LLM 2 -> LLM 3 Routing Ladder Fix & 3-Server Chat Tests (SPEC-28)",
+  "status": "Completed",
+  "brag": "Green",
+  "platform": "Python",
+  "agent": "Cline",
+  "created": "2026-12-01",
+  "updated": "2026-12-01",
+  "description": "Fixed premature LLM 1 -> LLM 2 switch on 'Hi' by replacing static 24k floor with realistic request-token estimation for compact Cline, aligned LLM 1 -> LLM 2 -> LLM 3 escalation, and added explicit 3-server routing & chat tests across unit, regression, integration, and live system tiers.",
+  "comments": "Verified 30/30 PASS on both --tier all and --tier all --offline-only.",
+  "turns": []
+}

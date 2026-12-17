@@ -1,0 +1,18 @@
+# Project Rules: {{PROJECT_NAME}} (Python)
+
+## Project Scope & Fast Context Startup
+- **Project Folder:** `{{PROJECT_DIR}}` (keep code, virtualenvs `.venv\`, logs, and releases inside this folder)
+- **Platform:** Python
+- **Fast Startup (Do NOT bulk-read docs):** Read `Project.md` (`## Quick State`) first. Open `Specifications.md`, `Testing.md`, or `task_packs.json` **only** when modifying requirements, tests, or Task Packs.
+- **No Redundant Scans:** Do not re-read unchanged files already in context; cap directory/log commands (`-Depth 2`, `Select-Object -First 30`); keep one focused phase per Cline session (<40 messages).
+
+## Python Engineering Rules
+- **Clean, Compact & Succinct Code (Mandatory):** All code must be clean, compact, and succinct; keep modules focused, readable, PEP 8 aligned, and compatible with the target Python 3 runtime. Use **PowerShell** on Windows and **Bash** on Linux/macOS.
+- **Virtual Environments:** Prefer `.venv/` inside the project root (automatically skipped by search tools); document third-party packages in `requirements.txt` or `pyproject.toml`.
+- **Verification Gate:** Run `python -m py_compile` on touched files and the automated test suite (`unit`, `integration`, `system`) to 100% PASS before finishing.
+- **Secret Hygiene:** Keep API keys and credentials in OS vaults or ignored `.env` files — never hardcoded in source, Markdown, configs, or logs.
+
+## Living Project Files (Mandatory)
+- Keep **`Project.md`** (`## Quick State`, `REQ-xxx`, `ADR-xxx`), **`Specifications.md`** (`SPEC-01`+), **`Testing.md`** (`TEST-01`+), **`.clinerules`**, **`.clineignore`**, **`.gitignore`**, and **`.ignore`** up to date whenever architecture, requirements, or ignored artifacts evolve.
+- Store task plans, notes, and logs under **`Tasks\<Task Name>\`** (`task.md` + `task.json`; do not scan unrelated historical Tasks). Edit application source code in its normal folders (`bin/`, `src/`, `tests/`, etc.).
+- Preserve all `<!-- HUB:...:START -->` / `<!-- HUB:...:END -->` marker blocks inside `Project.md` and `.clinerules`.

@@ -1,0 +1,11 @@
+{
+  "name": "Post-Error LLM Health Check and Auto-Diagnosis",
+  "status": "Completed",
+  "brag": "Green",
+  "agent": "Cline",
+  "created_date": "2026-11-29",
+  "updated_date": "2026-11-29",
+  "description": "Added deep 1-token inference probing, automatic post-error LLM health checks, sanitized error/health logging, and automatic LLM error diagnosis with privacy guardrail.",
+  "turns": [],
+  "topic": "Python"
+}

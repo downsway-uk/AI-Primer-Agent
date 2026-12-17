@@ -1,0 +1,16 @@
+# SysAdmin Hub Ignore Rules (Keep large logs and confidential credentials out of Cline context)
+**/*.log
+**/*.evtx
+**/*.dmp
+**/*.zip
+**/*.tar.gz
+**/*.xml
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.env
+**/*secret*
+**/*credential*
+**/*password*

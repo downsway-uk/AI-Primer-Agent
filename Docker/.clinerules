@@ -1,0 +1,32 @@
+# Project Rules: AI Primer Agent — Docker Web Edition (`Docker/`)
+
+## Scope & Status
+- This folder holds the **Option 1 (Docker Web Edition)** architectural proposal and future containerization workspace for **AI Primer Agent**.
+- Read `Docker/Project.md`, `Docker/Specifications.md`, and `Docker/Testing.md` (along with parent `../Project.md`) before implementing any code or container build files.
+
+## Core Engineering Rules (When Implementation Begins)
+1. **Reuse Parent Core Modules:** Import shared business logic from `../bin/` (`hub_auto_router.py`, `hub_db.py`, `hub_db_v3.py`, `hub_github.py`, `hub_playbooks.py`, `hub_projects.py`, `hub_skills.py`, `hub_web_search.py`) rather than duplicating modules inside `Docker/`.
+2. **Zero Regression on Windows Desktop Edition:** Every shared-module edit MUST preserve 100% compatibility with Windows `AI_Primer_Agent.exe` and pass `..\Software\Thonny\python.exe -u ..\bin\test_dev_hub.py --offline-only`.
+3. **Strict Container Security:**
+   - Never bake secrets, API keys, `vault.dpapi`, `hub.db`, `secrets.json`, or host SSH keys into a Docker image.
+   - Always run the container as a non-root user and maintain a strict `.dockerignore`.
+   - Bind published ports to `127.0.0.1` by default; require explicit authentication when exposing on a LAN interface.
+4. **Keep Living Contracts Updated:** Update `Docker/Project.md`, `Docker/Specifications.md`, `Docker/Testing.md`, and `Docker/README.md` alongside any implementation changes.
+
+<!-- HUB:CROSS_OS_OPS:START -->
+## Default Cross-OS Target Administration Rules (Windows, macOS, Linux & Localhost)
+- **Clean, Compact & Succinct Coding (Mandatory):** All coding must be **clean, compact, and succinct** — write clear, idiomatic, minimal code without dead code, redundant wrappers, or unnecessary boilerplate.
+- **Default OS Scripting Skill/Tool:**
+  - **Windows hosts/targets:** Use **PowerShell** (`powershell-scripting` skill; `pwsh` / `powershell.exe`) as the default scripting skill/tool.
+  - **Non-Windows hosts/targets (Linux, macOS, Unix, containers):** Use **Bash scripting** (`bash-scripting` skill; `bash` / POSIX `sh`) as the default scripting skill/tool.
+- **Target Connectivity & Shells:** Provided the user supplies appropriate login/admin credentials for the target, you may connect to **localhost** or any **Windows**, **macOS**, or **Linux** target and run **PowerShell** (Windows) or **Bash** (macOS/Linux):
+  - **Localhost:** Run local PowerShell (`powershell.exe` / `pwsh`) on Windows or Bash directly on non-Windows hosts.
+  - **Remote Windows (WinRM / PowerShell):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<ps>"` or `SysAdmin\Windows\connect_winrm.ps1` / `win-rm.ps1` (Kerberos SSO or temporary DPAPI credentials).
+  - **Remote macOS / Linux (OpenSSH / Bash):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<bash>"` or `SysAdmin\MacOS\connect_macos_ssh.ps1` / `SysAdmin\Linux\connect_linux_ssh.ps1` (`SysAdmin\bin\ssh-dpapi.ps1` + `SSH_ASKPASS`; leave zero SSH keys on temporary client hosts).
+- **Default Operational Capabilities (Read-Only First & Output Truncated at Source):**
+  1. **System & Application Logs:** Interrogate Windows Event Logs (`Get-WinEvent`), IIS/Apache/PHP/app logs, Linux `journalctl` / `/var/log/*`, and macOS `log show` / `/var/log`.
+  2. **Target Configuration & Networking:** Inspect NICs, IPs, routes, DNS, listening ports, firewalls, services/daemons, and scheduled tasks/cron.
+  3. **Debugging Scripts & Program Code:** Validate syntax (`Parser::ParseFile`, `bash -n`, `py_compile`, `php -l`, `dotnet build`), trace execution, and use portable MCP debuggers (`mcp-debugger`, `xdebug` :9003, `chrome-devtools`).
+  4. **Deploying Config Changes & Installing Software:** Always present root cause, backup step, exact change/install command (`winget`/MSI/PowerShell, `brew`/`softwareupdate`, `apt`/`dnf`/`systemctl`), and rollback step before mutating a target, then verify post-change health.
+- **Strict Security:** Never print, log, or commit passwords, API keys, private keys, or DPAPI blobs; never send credentials to Cloud LLMs.
+<!-- HUB:CROSS_OS_OPS:END -->

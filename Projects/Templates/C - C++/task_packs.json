@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "C / C++",
+  "packs": [
+    {
+      "pack_id": "TP-CPP-01",
+      "title": "C / C++ Clean Build & Unit Test Verification",
+      "category": "quality",
+      "platform": "C / C++",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Configure, build with warnings enabled, and run ctest for {{PROJECT_NAME}}.",
+      "steps": [
+        {"seq_no": 1, "title": "Build targets with warnings enabled", "action_type": "command", "command_hint": "cmake --build build", "expected": "Exit 0 with zero compiler errors."},
+        {"seq_no": 2, "title": "Run CTest unit suite", "action_type": "command", "command_hint": "ctest --test-dir build --output-on-failure", "expected": "100% PASS, exit 0."}
+      ]
+    },
+    {
+      "pack_id": "TP-CPP-02",
+      "title": "C / C++ Memory Safety & Live Debugger Check",
+      "category": "testing",
+      "platform": "C / C++",
+      "safety_mode": "sandbox",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-05",
+      "description": "Verify sanitizers and live mcp-debugger C++ session setup for {{PROJECT_NAME}}.",
+      "steps": [
+        {"seq_no": 1, "title": "Run AddressSanitizer / UBSan test target", "action_type": "command", "command_hint": "ctest --test-dir build -R sanitizer", "expected": "Zero memory leaks or UB reports."},
+        {"seq_no": 2, "title": "Verify debug symbols & non-destructive run", "action_type": "verification", "command_hint": "Confirm binary executes cleanly in temp working directory.", "expected": "Exit 0 with zero workspace mutations."}
+      ]
+    }
+  ]
+}

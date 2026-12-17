@@ -1,0 +1,12 @@
+{
+  "title": "Actionable Cline Actions vs Non-Actionable LLM Source Caption & Embedded Test Pack (SPEC-29)",
+  "status": "Completed",
+  "brag": "Green",
+  "platform": "Python",
+  "agent": "Cline",
+  "created": "2026-12-01",
+  "updated": "2026-12-01",
+  "description": "Implemented deterministic Console intent routing: actionable tasks dispatch to Cline reporting Actions Planned / Taken, while non-actionable conversational prompts show the LLM response with an explicit source-LLM caption; embedded both non-destructive scenarios across regression, integration, live system, ISO 29119 SQLite test pack, and living docs.",
+  "comments": "Verified 31/31 PASS on both --tier all and --tier all --offline-only.",
+  "turns": []
+}

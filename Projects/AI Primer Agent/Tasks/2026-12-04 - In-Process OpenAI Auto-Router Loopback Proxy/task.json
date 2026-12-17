@@ -1,0 +1,9 @@
+{
+  "title": "In-Process OpenAI Auto-Router Loopback Proxy",
+  "date": "2026-12-04",
+  "platform": "Python",
+  "status": "Completed",
+  "brag": "Blue",
+  "summary": "Implemented in-process loopback OpenAI-compatible Auto-Router proxy (bin/hub_auto_router.py) for true per-turn LLM 1 -> LLM 2 -> LLM 3 routing inside Embedded Cline with context escalation, privacy Cloud-block, streaming SSE, mid-request failover, REG-LLM-07, and SPEC-38/TEST-38.",
+  "agent": "Cline"
+}

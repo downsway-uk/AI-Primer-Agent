@@ -1,0 +1,47 @@
+# AI Primer Agent — Runtime, Secrets & Large Binaries (NEVER commit to GitHub)
+Data/
+Software/
+Cline/
+LocalLLM/
+Logs/
+History/
+Backups/
+Archive/
+Releases/
+.cline/
+.suite_root.txt
+.portable_install
+
+# Compiled executables & installers (publish as GitHub Release assets instead)
+*.exe
+*.msi
+*.7z
+*.zip
+*.gguf
+*.gguf.part
+
+# Secrets, credentials & local databases
+*.dpapi
+*.db
+*.db-wal
+*.db-shm
+*.bak
+*.pem
+*.key
+*.pfx
+*.p12
+.env
+.env.*
+secrets.json
+sessions.db
+SysOps/inventory.md
+Scripts/Gemini_IDE_Tools.txt
+Enhancements *.txt
+
+# Python / Node / OS artifacts
+__pycache__/
+*.py[cod]
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini

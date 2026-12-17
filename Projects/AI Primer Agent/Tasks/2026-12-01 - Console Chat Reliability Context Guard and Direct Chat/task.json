@@ -1,0 +1,12 @@
+{
+  "title": "Console Chat Reliability, Context Guard & Direct Chat Mode (SPEC-26)",
+  "status": "Completed",
+  "brag": "Green",
+  "platform": "Python",
+  "agent": "Cline",
+  "created": "2026-12-01",
+  "updated": "2026-12-01",
+  "description": "Fixed cline.cmd Windows truncation/pipe errors via direct Node invocation, added oversized-session pre-flight guard, live server context probing & context-aware Auto Select, and added lightweight Direct Chat HTTP mode for 8k-context local/LAN servers.",
+  "comments": "Verified 27/27 PASS (--tier all and --offline-only) plus live Direct Chat against local Jan (129 prompt tokens, 2.7s).",
+  "turns": []
+}

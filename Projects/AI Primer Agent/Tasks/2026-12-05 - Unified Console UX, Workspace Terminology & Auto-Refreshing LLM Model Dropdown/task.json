@@ -1,0 +1,7 @@
+{
+  "title": "Unified Console UX, Workspace Terminology & Auto-Refreshing LLM Model Dropdown",
+  "status": "Completed",
+  "brag": "Blue",
+  "created_at": "2026-12-05",
+  "summary": "Renamed Target -> Workspace across Lite & Pro, matched Lite Console layout identically to Pro, and replaced Lite Model ID with an auto-refreshing LLM Model combobox + Refresh button."
+}

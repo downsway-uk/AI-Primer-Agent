@@ -1,0 +1,21 @@
+{
+  "name": "Portable Single EXE & Offline Suite Releases",
+  "platform": "Python",
+  "session_id": "",
+  "agent": "Cline",
+  "llm_provider": "",
+  "llm_model": "",
+  "llm_base_url": "",
+  "draft_prompt": "",
+  "updated_at": "2026-12-02T00:00:00",
+  "turns": [
+    {
+      "role": "user",
+      "text": "Option C please. Create a 'Releases' folder"
+    },
+    {
+      "role": "assistant",
+      "text": "Created bin\\hub_paths.py for frozen-safe path resolution, updated all Hub/SysOps modules and relocatable Cline shim, created build_exe.ps1 and build_full_bundle.ps1, and built Releases\\AI_DevOps_Agent.exe (14.81 MB) and Releases\\AI_DevOps_Agent_Suite.exe (368.00 MB) plus Releases\\README.txt. Verified clean-folder EXE smoke test and 100% PASS across all 3 test tiers."
+    }
+  ]
+}

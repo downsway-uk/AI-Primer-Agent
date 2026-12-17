@@ -1,0 +1,12 @@
+{
+  "title": "Console Cancel/Clear Button, Monochrome Greyscale & Button Availability (SPEC-27)",
+  "status": "Completed",
+  "brag": "Green",
+  "platform": "Python",
+  "agent": "Cline",
+  "created": "2026-12-01",
+  "updated": "2026-12-01",
+  "description": "Replaced Console Activity Stop button with dual Cancel/Clear button, refined monochrome greyscale palette with zero BRAG panel/button backgrounds and strict BRAG status-only text, and enforced cross-tab button enable/disable states.",
+  "comments": "Verified 29/29 PASS on both --tier all and --tier all --offline-only.",
+  "turns": []
+}

@@ -1,0 +1,2596 @@
+"""Two-Pane Master-Detail Console Setup Panel for AI Primer Agent.
+
+Left Pane : Project Hierarchy Tree (Workspace -> Services/Folders -> Project -> Folders -> Task -> Folders)
+            with context-aware attachment buttons (+ Workspace, + Service, + Folder, + Task, Remove).
+Right Pane: Focused single-object editor for the active node on the left, with sequential pane locking
+            (LLM -> Workspace -> Project -> Task), enabled (#ffffff) vs. disabled (#dcdcdc) shading,
+            per-object Verify / Save, OS-aware & AI-generated templates, and Pro tab shortcuts.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, font as tkfont, messagebox, ttk
+from typing import Any, Callable
+
+import hub_backend as bk
+import hub_playbooks as hpb
+import hub_projects as proj
+
+UI_BG = "#f2f2f2"
+UI_CARD_BG = "#ffffff"
+UI_HDR_BG = "#e6e6e6"
+PANE_EN_BG = "#ffffff"
+PANE_DIS_BG = "#dcdcdc"
+PANE_EN_FG = "#000000"
+PANE_DIS_FG = "#666666"
+BRAG_HEX = {"green": "#1e7a46", "amber": "#b45309", "red": "#c62828"}
+PLATFORMS = tuple(sorted(proj.PLATFORM_TEMPLATE_DIRS.keys(), key=lambda s: s.lower()))
+WORK_ITEM_TYPES = ("Task", "Error Report", "Enhancement Request")
+WORK_ITEM_PRIORITIES = ("High", "Medium", "Low")
+WORK_ITEM_STATUSES = ("Open", "In Progress", "Blocked", "Completed", "Closed")
+STANDARD_ITEM_TEMPLATE = "(Standard Form — No Playbook)"
+
+
+class SharedConsoleSetupForm(tk.Frame):
+    """Two-pane master-detail Project Explorer for AI Primer Agent."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        app: Any,
+        *,
+        edition: str = "pro",
+        initial_state: dict[str, Any] | None = None,
+        fetch_models_fn: Callable[..., tuple[bool, list[str], str]],
+        pick_best_model_fn: Callable[[Path], dict[str, Any] | None],
+        detect_os_fn: Callable[[], str],
+        on_verify_llm: Callable[[dict[str, Any], str], tuple[bool, str]] | None = None,
+        on_verify_workspace: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
+        on_verify_project: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
+        on_verify_task: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
+        on_open_cline: Callable[[], None] | None = None,
+        on_saved: Callable[[], None] | None = None,
+        on_back: Callable[[], None] | None = None,
+        on_gate_change: Callable[[bool, list[str]], None] | None = None,
+        external_launch_btn: tk.Widget | None = None,
+        is_llm_online_fn: Callable[[], bool] | None = None,
+        on_open_admin_llm: Callable[[], None] | None = None,
+        on_open_admin_workspaces: Callable[[], None] | None = None,
+        on_open_projects_tab: Callable[[], None] | None = None,
+        on_soft_delete: Callable[[str, dict[str, Any]], None] | None = None,
+        on_restore_deleted: Callable[[str, dict[str, Any]], None] | None = None,
+        on_permanent_delete: Callable[[str, dict[str, Any]], None] | None = None,
+        on_send_to_cline: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        hidden_items_init: list[dict[str, Any]] | None = None,
+        app_root: Path | None = None,
+    ) -> None:
+        super().__init__(parent, bg=UI_BG, bd=1, relief="groove")
+        self._app = app
+        self._edition = (edition or "pro").strip().lower()
+        self._app_root = Path(app_root) if app_root else Path(getattr(app, "_app_root", Path.cwd()))
+        self._fetch_models = fetch_models_fn
+        self._pick_best = pick_best_model_fn
+        self._detect_os = detect_os_fn
+        self._on_verify_llm = on_verify_llm
+        self._on_verify_workspace = on_verify_workspace
+        self._on_verify_project = on_verify_project
+        self._on_verify_task = on_verify_task
+        self._on_open_cline = on_open_cline or on_saved or (lambda: None)
+        self._on_back = on_back
+        self._on_gate_change = on_gate_change
+        self.launch_cline_btn = external_launch_btn
+        self._is_llm_online_fn = is_llm_online_fn
+        self._on_open_admin_llm = on_open_admin_llm
+        self._on_open_admin_workspaces = on_open_admin_workspaces
+        self._on_open_projects_tab = on_open_projects_tab
+        self._on_soft_delete = on_soft_delete
+        self._on_restore_deleted = on_restore_deleted
+        self._on_permanent_delete = on_permanent_delete
+        self._on_send_to_cline = on_send_to_cline
+        self._last_sent_export: dict[str, Any] | None = None
+        self.enhancements_panel = None
+
+        self._fetch_gen = 0
+        self._debounce_id: str | None = None
+        self._loading = True
+        self._selected_node_id: str = "project"
+        self._node_meta: dict[str, dict[str, Any]] = {}
+        self._show_hidden: bool = False
+        self._hidden_branches: set[str] = set()
+        self._hidden_items: list[dict[str, Any]] = list(hidden_items_init or [])
+        self._panel_errors: dict[str, str] = {}
+        self._panel_success: dict[str, str] = {}
+        for hi in self._hidden_items:
+            if hi.get("kind") in ("project", "workspace", "task") and not hi.get("task_uid"):
+                self._hidden_branches.add(str(hi["kind"]))
+
+        st = dict(initial_state) if isinstance(initial_state, dict) else {}
+        self._init_state = st
+        v_init = dict(st.get("verified") or {})
+        self.verified: dict[str, bool] = {
+            "llm": bool(v_init.get("llm", False)),
+            "workspace": bool(v_init.get("workspace", False)),
+            "project": bool(v_init.get("project", False)),
+            "task": bool(v_init.get("task", False)),
+        }
+        self._services: list[dict[str, Any]] = hpb.normalize_service_entries((st.get("workspace") or {}).get("services") or [])
+        self._tasks: list[dict[str, Any]] = list(st.get("tasks") or [])
+        if not self._tasks and (st.get("task") or {}).get("title"):
+            t0 = dict(st["task"])
+            self._tasks.append({
+                "uid": "task_0",
+                "db_id": t0.get("id"),
+                "title": str(t0.get("title") or ""),
+                "parent_kind": "project",
+                "parent_iid": "project",
+                "parent_task_id": t0.get("parent_task_id"),
+                "workspace_id": t0.get("workspace_id"),
+                "task_dir": str(t0.get("task_dir") or ""),
+                "folders": list(t0.get("folders") or []),
+                "fields": dict(t0.get("fields") or {}),
+                "hidden": False,
+            })
+        self._active_task_uid: str | None = self._tasks[0]["uid"] if self._tasks else None
+        self._creating_new_task: bool = False
+        self._task_parent_ctx: dict[str, Any] = {"kind": "project", "iid": "project", "label": "Project"}
+        self._svc_map: dict[str, dict[str, Any]] = {}
+        self._proj_tpl_map: dict[str, dict[str, Any]] = {}
+        self._task_tpl_map: dict[str, dict[str, Any]] = {}
+        self._active_proj_tpl: dict[str, Any] | None = None
+        self._active_task_tpl: dict[str, Any] | None = None
+        self._proj_field_widgets: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._task_field_widgets: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._proj_saved_values: dict[str, str] = dict((st.get("project") or {}).get("fields") or {})
+        self._task_saved_values: dict[str, str] = dict((st.get("task") or {}).get("fields") or {})
+
+        self._init_pane_styles()
+        self._tree_icons: dict[str, tk.PhotoImage] = self._build_tree_icons()
+        self._build_ui()
+        self._loading = False
+        self._update_gate_state()
+        self.refresh_hierarchy_tree(select_id=self._default_initial_node())
+        if not getattr(self._app, "_start_hidden", False):
+            self._refresh_models_now()
+
+    def _default_initial_node(self) -> str:
+        for k in ("llm", "workspace", "project", "task"):
+            if not self.verified.get(k):
+                return k
+        return "project"
+
+    def _init_pane_styles(self) -> None:
+        st = ttk.Style(self)
+        for prefix, bg, fg in (("EnabledPane", PANE_EN_BG, PANE_EN_FG), ("DisabledPane", PANE_DIS_BG, PANE_DIS_FG)):
+            try:
+                st.configure(f"{prefix}.TLabelframe", background=bg, foreground=fg)
+                st.configure(f"{prefix}.TLabelframe.Label", background=bg, foreground=fg, font=("Segoe UI", 9, "bold"))
+                st.configure(f"{prefix}.TFrame", background=bg)
+                st.configure(f"{prefix}.TLabel", background=bg, foreground=fg)
+                st.configure(f"{prefix}.TCheckbutton", background=bg, foreground=fg)
+            except tk.TclError:
+                pass
+        try:
+            st.configure(
+                "ProjectSetup.Treeview",
+                background="#ffffff",
+                fieldbackground="#ffffff",
+                foreground="#1f2937",
+                rowheight=26,
+                font=("Segoe UI", 9),
+                borderwidth=0,
+                indent=20,
+            )
+            st.map(
+                "ProjectSetup.Treeview",
+                background=[("selected", "#dbeafe")],
+                foreground=[("selected", "#000000")],
+            )
+            st.configure(
+                "ProjectSetup.Treeview.Heading",
+                background="#e8e8e8",
+                foreground="#111827",
+                font=("Segoe UI", 9, "bold"),
+                relief="flat",
+                padding=(6, 4),
+            )
+        except tk.TclError:
+            pass
+
+    def _build_tree_icons(self) -> dict[str, tk.PhotoImage]:
+        """Build crisp 16x16 flat native Tk PhotoImage icons for the Project Hierarchy tree."""
+        def _render(grid: list[str], palette: dict[str, str]) -> tk.PhotoImage:
+            img = tk.PhotoImage(width=16, height=16, master=self)
+            for y, row in enumerate(grid):
+                for x, ch in enumerate(row):
+                    col = palette.get(ch)
+                    if col:
+                        img.put(col, (x, y))
+            return img
+
+        # Crisp flat Project (blue folder with tab)
+        proj_grid = [
+            "................",
+            "................",
+            "..OOOOO.........",
+            ".ObbbbBO........",
+            ".ObbbbBBOOOOOO..",
+            ".ObbbbbbbbbbbBO.",
+            ".ObbbbbbbbbbbBO.",
+            ".ObbWWbbbbbbbBO.",
+            ".ObbWWbbbbbbbBO.",
+            ".ObbbbbbbbbbbBO.",
+            ".ObbbbbbbbbbbBO.",
+            ".ObbbbbbbbbbbBO.",
+            "..OOOOOOOOOOOO..",
+            "................",
+            "................",
+            "................",
+        ]
+        # Crisp flat Workspace (monitor + stand)
+        ws_grid = [
+            "................",
+            "................",
+            ".OOOOOOOOOOOOOO.",
+            ".OssssssssssssO.",
+            ".OsccccccccccsO.",
+            ".OscWccccccccsO.",
+            ".OscWWcccccccsO.",
+            ".OsccccccccccsO.",
+            ".OsccccccccccsO.",
+            ".OssssssssssssO.",
+            ".OOOOOOOOOOOOOO.",
+            "......OOOO......",
+            "......OOOO......",
+            "....OOOOOOOO....",
+            "................",
+            "................",
+        ]
+        # Crisp flat Service (stacked server/service box with green active LED)
+        svc_grid = [
+            "................",
+            "................",
+            "..OOOOOOOOOOOO..",
+            "..OllllllllllO..",
+            "..OlGGllsssssO..",
+            "..OllllllllllO..",
+            "..OOOOOOOOOOOO..",
+            "................",
+            "..OOOOOOOOOOOO..",
+            "..OllllllllllO..",
+            "..OlGGllsssssO..",
+            "..OllllllllllO..",
+            "..OOOOOOOOOOOO..",
+            "................",
+            "................",
+            "................",
+        ]
+        # Crisp flat Folder (warm gold folder silhouette)
+        fld_grid = [
+            "................",
+            "................",
+            "..OOOOO.........",
+            ".OyyyyyO........",
+            ".OyyyyyyOOOOOO..",
+            ".OyyyyyyyyyyyYO.",
+            ".OyyyyyyyyyyyYO.",
+            ".OyyyyyyyyyyyYO.",
+            ".OyyyyyyyyyyyYO.",
+            ".OyyyyyyyyyyyYO.",
+            ".OyyyyyyyyyyyYO.",
+            ".OyyyyyyyyyyyYO.",
+            "..OOOOOOOOOOOO..",
+            "................",
+            "................",
+            "................",
+        ]
+        # Crisp flat Task (checklist card with green checkmark)
+        tsk_grid = [
+            "................",
+            "...OOOOOOOOOO...",
+            "..OwwwwwwwwwwO..",
+            "..OwwwwwwwwwwO..",
+            "..OwGGwssssswO..",
+            "..OwwwwwwwwwwO..",
+            "..OwGGwssssswO..",
+            "..OwwwwwwwwwwO..",
+            "..OwwwwwGwwwwO..",
+            "..OwwwwGGwwwwO..",
+            "..OwwGwGwwwwwO..",
+            "..OwwwGGwwwwwO..",
+            "..OwwwwwwwwwwO..",
+            "...OOOOOOOOOO...",
+            "................",
+            "................",
+        ]
+        # Crisp Error Report icon (crimson badge with white '!')
+        err_grid = [
+            "................",
+            "....OOOOOOOO....",
+            "..OOrrrrrrrrOO..",
+            ".OrrrrrrrrrrrrO.",
+            ".OrrrrrWWrrrrrO.",
+            ".OrrrrrWWrrrrrO.",
+            ".OrrrrrWWrrrrrO.",
+            ".OrrrrrWWrrrrrO.",
+            ".OrrrrrWWrrrrrO.",
+            ".OrrrrrrrrrrrrO.",
+            ".OrrrrrWWrrrrrO.",
+            ".OrrrrrWWrrrrrO.",
+            "..OOrrrrrrrrOO..",
+            "....OOOOOOOO....",
+            "................",
+            "................",
+        ]
+        # Crisp Enhancement Request icon (indigo/blue badge with white '+')
+        enh_grid = [
+            "................",
+            "....OOOOOOOO....",
+            "..OObbbbbbbbOO..",
+            ".ObbbbbbbbbbbbO.",
+            ".ObbbbbWWbbbbbO.",
+            ".ObbbbbWWbbbbbO.",
+            ".ObbWWWWWWWWbbO.",
+            ".ObbWWWWWWWWbbO.",
+            ".ObbbbbWWbbbbbO.",
+            ".ObbbbbWWbbbbbO.",
+            ".ObbbbbbbbbbbbO.",
+            ".ObbbbbbbbbbbbO.",
+            "..OObbbbbbbbOO..",
+            "....OOOOOOOO....",
+            "................",
+            "................",
+        ]
+        # Crisp muted Hidden item (soft grey slashed circle)
+        hid_grid = [
+            "................",
+            "................",
+            ".....OOOOOO.....",
+            "...OOllllllOO...",
+            "..OllOlllllllO..",
+            "..OlllOllllllO..",
+            ".OlllllOllllllO.",
+            ".OllllllOlllllO.",
+            ".OlllllllOllllO.",
+            ".OllllllllOlllO.",
+            "..OllllllllOllO.",
+            "..OlllllllllOlO.",
+            "...OOllllllOO...",
+            ".....OOOOOO.....",
+            "................",
+            "................",
+        ]
+        try:
+            return {
+                "project": _render(proj_grid, {"O": "#1d4ed8", "b": "#93c5fd", "B": "#60a5fa", "W": "#eff6ff"}),
+                "workspace": _render(ws_grid, {"O": "#334155", "s": "#e2e8f0", "c": "#cbd5e1", "W": "#ffffff"}),
+                "service": _render(svc_grid, {"O": "#475569", "l": "#f1f5f9", "s": "#94a3b8", "G": "#1e7a46"}),
+                "folder": _render(fld_grid, {"O": "#b45309", "y": "#fde68a", "Y": "#f59e0b"}),
+                "task": _render(tsk_grid, {"O": "#334155", "w": "#ffffff", "s": "#94a3b8", "G": "#1e7a46"}),
+                "error": _render(err_grid, {"O": "#991b1b", "r": "#dc2626", "W": "#ffffff"}),
+                "enhancement": _render(enh_grid, {"O": "#1e40af", "b": "#2563eb", "W": "#ffffff"}),
+                "hidden": _render(hid_grid, {"O": "#9ca3af", "l": "#f3f4f6"}),
+            }
+        except tk.TclError:
+            return {}
+
+    def _init_vars(self) -> None:
+        st = self._init_state
+        llm, ws, prj, tsk = st["llm"], st["workspace"], st["project"], st["task"]
+
+        self.pv = tk.StringVar(value=llm.get("provider", "openai"))
+        self.uv = tk.StringVar(value=llm.get("base_url", "http://127.0.0.1:11438/v1"))
+        self.mv = tk.StringVar(value=llm.get("model", ""))
+        self.kv = tk.StringVar(value=llm.get("api_key", ""))
+        self.mst_v = tk.StringVar(value="Models auto-refresh when Provider, Base URL, or API Key changes.")
+
+        self.wn_v = tk.StringVar(value=ws.get("name", "localhost"))
+        self.wh_v = tk.StringVar(value=ws.get("host", "127.0.0.1"))
+        self.wo_v = tk.StringVar(value=ws.get("os_type") or self._detect_os())
+        self.wp_v = tk.StringVar(value=ws.get("protocol", "local"))
+        self.wpt_v = tk.StringVar(value=str(ws.get("port") or 0))
+        self.wu_v = tk.StringVar(value=ws.get("url", ""))
+        self.svc_choice_v = tk.StringVar(value="")
+        self.other_svc_name_v = tk.StringVar(value="")
+        self.other_svc_port_v = tk.StringVar(value="0")
+        wf_list = [str(f).strip() for f in (ws.get("folders") or []) if str(f).strip()]
+        self.wf_v = tk.StringVar(value="; ".join(wf_list))
+
+        pdir_init = str(prj.get("folder") or "").strip()
+        pname_init = str(prj.get("name") or "").strip() or (Path(pdir_init).name if pdir_init else "")
+        self.pn_v = tk.StringVar(value=pname_init)
+        ptype_init = str(prj.get("project_type") or "IT Services")
+        self.pt_v = tk.StringVar(value=ptype_init if ptype_init in PLATFORMS else "IT Services")
+        self.pd_v = tk.StringVar(value=pdir_init or str(self._app_root / "Projects" / (pname_init or "My Project")))
+        self.pf_extra_v = tk.StringVar(value="; ".join(str(x).strip() for x in (prj.get("extra_folders") or []) if str(x).strip()))
+        self.ptpl_v = tk.StringVar(value=str(prj.get("template_title") or ""))
+        self.pg_url_v = tk.StringVar(value=str(prj.get("github_repo_url") or ""))
+        self.pg_dir_v = tk.StringVar(value=str(prj.get("github_local_dir") or ""))
+        self.pg_status_v = tk.StringVar(value="Configure GitHub Repo URL & Folder to sync and audit.")
+        self.proj_ai_desc_v = tk.StringVar(value="")
+        self.proj_ai_save_v = tk.BooleanVar(value=True)
+        self.proj_ai_status_v = tk.StringVar(value="")
+
+        self.tt_v = tk.StringVar(value=str(tsk.get("title") or ""))
+        self.t_type_v = tk.StringVar(value=str(tsk.get("item_type") or "Task"))
+        self.t_prio_v = tk.StringVar(value=str(tsk.get("priority") or "Medium"))
+        self.t_status_v = tk.StringVar(value=str(tsk.get("status") or "Open"))
+        areas_all = ("",) + tuple(bk.ENHANCEMENT_AREA_ELEMENTS.keys())
+        init_area = str(tsk.get("app_area") or "")
+        self.t_area_v = tk.StringVar(value=init_area if init_area in areas_all else "")
+        self.t_elem_v = tk.StringVar(value=str(tsk.get("ui_element") or ""))
+        self.t_dates_v = tk.StringVar(value="Created: (auto) | Closed: —")
+        self.tpl_v = tk.StringVar(value=str(tsk.get("template_title") or ""))
+        self.tf_v = tk.StringVar(value="; ".join(str(x).strip() for x in (tsk.get("folders") or []) if str(x).strip()))
+        self.task_ai_desc_v = tk.StringVar(value="")
+        self.task_ai_save_v = tk.BooleanVar(value=True)
+        self.task_ai_status_v = tk.StringVar(value="")
+        self.tg_v = tk.StringVar(value=str(self._task_saved_values.get("objective") or ""))
+        self.ta_v = tk.StringVar(value=str(self._task_saved_values.get("acceptance") or ""))
+
+    def _build_ui(self) -> None:
+        self._init_vars()
+        hdr = tk.Frame(self, bg=UI_HDR_BG, bd=1, relief="groove")
+        hdr.pack(fill="x")
+        self.explorer_hdr_lbl = tk.Label(
+            hdr,
+            text="Project Explorer",
+            bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 9, "bold"), anchor="w", padx=10, pady=4,
+        )
+        self.explorer_hdr_lbl.pack(side="left", fill="x", expand=True)
+
+        # Two-pane horizontal master-detail layout
+        self._paned = tk.PanedWindow(self, orient="horizontal", sashwidth=6, sashrelief="raised", bg="#cccccc")
+        self._paned.pack(fill="both", expand=True, padx=6, pady=6)
+
+        # LEFT PANE: Direct hierarchy pane (no redundant 'Project Structure' caption frame) + uniform toolbar
+        left = ttk.Frame(self._paned, padding=4)
+        self._left_pane = left
+        tb = ttk.Frame(left)
+        tb.pack(fill="x", pady=(0, 6))
+        tree_btn_font = tkfont.Font(root=self._app, family="Segoe UI", size=8, weight="bold")
+        tree_caps = ("+ Workspace", "+ Service", "+ Folder", "+ Task", "+ Error / Enh", "Remove", "Restore", "Delete Forever", "Show Hidden", "Hide Hidden")
+        tree_col_min = max(self._spx(84), max(tree_btn_font.measure(c) for c in tree_caps) + self._spx(16))
+        self._left_pane_min_w = max(self._spx(345), 4 * tree_col_min + self._spx(28))
+        for col_i in range(4):
+            tb.columnconfigure(col_i, weight=1, uniform="treebtn", minsize=tree_col_min)
+
+        def _mk_tree_btn(text: str, cmd, row: int, col: int, state: str = "normal") -> tk.Button:
+            b = tk.Button(
+                tb, text=text, command=cmd, state=state,
+                font=tree_btn_font, relief=("flat" if state == "disabled" else "raised"),
+                bd=1, cursor=("arrow" if state == "disabled" else "hand2"),
+                bg=("#f4f4f4" if state == "disabled" else "#e6e6e6"),
+                fg=("#888888" if state == "disabled" else "#000000"),
+                disabledforeground="#888888",
+                activebackground="#d6d6d6", activeforeground="#000000",
+                width=13, pady=3,
+            )
+            b.grid(row=row, column=col, sticky="ew", padx=2, pady=2)
+            return b
+
+        self.tree_add_ws_btn = _mk_tree_btn("+ Workspace", lambda: self.select_node("workspace"), 0, 0)
+        self.tree_add_svc_btn = _mk_tree_btn("+ Service", self._attach_service_to_active, 0, 1)
+        self.tree_add_fld_btn = _mk_tree_btn("+ Folder", self._attach_folder_to_active, 0, 2)
+        self.tree_add_task_btn = _mk_tree_btn("+ Task", lambda: self._add_task_to_selected("Task"), 0, 3)
+        self.tree_add_enh_btn = _mk_tree_btn("+ Error / Enh", lambda: self._add_task_to_selected("Error Report"), 1, 0)
+        self.tree_remove_btn = _mk_tree_btn("Remove", self._remove_selected_child, 1, 1, state="disabled")
+        self.tree_perm_del_btn = _mk_tree_btn("Delete Forever", self._permanently_delete_selected_hidden, 1, 2, state="disabled")
+        self.tree_hidden_btn = _mk_tree_btn("Show Hidden", self._toggle_show_hidden, 1, 3, state="disabled")
+        self.tree_toolbar_btns: list[tk.Button] = [
+            self.tree_add_ws_btn, self.tree_add_svc_btn, self.tree_add_fld_btn, self.tree_add_task_btn,
+            self.tree_add_enh_btn, self.tree_remove_btn, self.tree_perm_del_btn, self.tree_hidden_btn,
+        ]
+
+        tree_wrap = tk.Frame(left, bg="#ffffff", bd=1, relief="sunken")
+        tree_wrap.pack(fill="both", expand=True)
+        self.hierarchy_tree = ttk.Treeview(
+            tree_wrap, columns=("status",), show="tree headings",
+            selectmode="browse", style="ProjectSetup.Treeview",
+        )
+        self.hierarchy_tree.heading("#0", text="Project Hierarchy", anchor="w")
+        self.hierarchy_tree.heading("status", text="Status", anchor="center")
+        self.hierarchy_tree.column("#0", width=265, minwidth=180, stretch=True)
+        self.hierarchy_tree.column("status", width=112, minwidth=80, anchor="center", stretch=False)
+        self.hierarchy_tree.tag_configure("branch_proj", font=("Segoe UI", 9, "bold"), foreground="#111827", background="#f3f4f6")
+        self.hierarchy_tree.tag_configure("branch_ws", font=("Segoe UI", 9, "bold"), foreground="#1f2937", background="#ffffff")
+        self.hierarchy_tree.tag_configure("branch_task", font=("Segoe UI", 9, "bold"), foreground="#1f2937", background="#ffffff")
+        self.hierarchy_tree.tag_configure("verified", foreground=BRAG_HEX["green"])
+        self.hierarchy_tree.tag_configure("pending", foreground=BRAG_HEX["amber"])
+        self.hierarchy_tree.tag_configure("item_error", foreground="#b91c1c")
+        self.hierarchy_tree.tag_configure("item_enh", foreground="#1d4ed8")
+        self.hierarchy_tree.tag_configure("item_closed", foreground="#1e7a46")
+        self.hierarchy_tree.tag_configure("locked", foreground=PANE_DIS_FG, background="#eeeeee")
+        self.hierarchy_tree.tag_configure("child", font=("Segoe UI", 9), foreground="#374151", background="#ffffff")
+        self.hierarchy_tree.tag_configure("hidden_item", font=("Segoe UI", 9, "italic"), foreground="#7a828c", background="#f4f4f4")
+        t_sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.hierarchy_tree.yview)
+        t_sb_x = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.hierarchy_tree.xview)
+        self.hierarchy_tree.configure(yscrollcommand=t_sb.set, xscrollcommand=t_sb_x.set)
+        self.hierarchy_tree.grid(row=0, column=0, sticky="nsew")
+        t_sb.grid(row=0, column=1, sticky="ns")
+        t_sb_x.grid(row=1, column=0, sticky="ew")
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+        self.hierarchy_tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        # RIGHT PANE: Full-height single Details workspace (Errors & Enhancements merged cleanly into Tasks form)
+        detail_wrap = ttk.Frame(self._paned)
+        self._right_paned = detail_wrap
+        cv = tk.Canvas(detail_wrap, bg=UI_BG, highlightthickness=0)
+        sby = ttk.Scrollbar(detail_wrap, orient="vertical", command=cv.yview)
+        self._detail_host = tk.Frame(cv, bg=UI_BG)
+        wid = cv.create_window((0, 0), window=self._detail_host, anchor="nw")
+        cv.configure(yscrollcommand=sby.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sby.pack(side="right", fill="y")
+
+        last_dims: list[tuple[int, int]] = [(0, 0)]
+
+        def _sync_detail_canvas(_e=None) -> None:
+            try:
+                cw = max(100, int(cv.winfo_width()))
+                ch = max(100, int(cv.winfo_height()))
+                req_h = int(self._detail_host.winfo_reqheight())
+                target = (cw, max(ch, req_h))
+                if target == last_dims[0]:
+                    return
+                last_dims[0] = target
+                cv.itemconfigure(wid, width=target[0], height=target[1])
+                cv.configure(scrollregion=(0, 0, target[0], target[1]))
+            except tk.TclError:
+                pass
+
+        self._detail_host.bind("<Configure>", _sync_detail_canvas)
+        cv.bind("<Configure>", _sync_detail_canvas)
+        self._detail_canvas = cv
+
+        def _on_detail_wheel(ev) -> None:
+            try:
+                if cv.winfo_exists() and int(self._detail_host.winfo_reqheight()) > int(cv.winfo_height()):
+                    cv.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+            except tk.TclError:
+                pass
+
+        cv.bind("<Enter>", lambda _e: cv.bind_all("<MouseWheel>", _on_detail_wheel))
+        cv.bind("<Leave>", lambda _e: cv.unbind_all("<MouseWheel>"))
+
+        self._paned.add(left, minsize=self._left_pane_min_w, stretch="never")
+        self._paned.add(detail_wrap, minsize=self._spx(480), stretch="always")
+
+        self._badge_lbls: dict[str, tk.Label] = {}
+        self._build_llm_card(self._detail_host)
+        self._build_workspace_card(self._detail_host)
+        self._build_project_card(self._detail_host)
+        self._build_task_card(self._detail_host)
+        self._detail_cards: dict[str, tk.Widget] = {
+            "llm": self._llm_card, "workspace": self._ws_card,
+            "project": self._proj_card, "task": self._task_card,
+        }
+        for card in self._detail_cards.values():
+            card.pack_forget()
+
+        for v in (self.pv, self.uv, self.mv, self.kv):
+            v.trace_add("write", lambda *_a: self._mark_dirty("llm"))
+        for v in (self.wn_v, self.wh_v, self.wo_v, self.wp_v, self.wpt_v, self.wu_v, self.wf_v):
+            v.trace_add("write", lambda *_a: self._mark_dirty("workspace"))
+        for v in (self.pn_v, self.pt_v, self.pd_v, self.pf_extra_v, self.pg_url_v, self.pg_dir_v):
+            v.trace_add("write", lambda *_a: self._mark_dirty("project"))
+        for v in (self.tt_v, self.tf_v, self.t_type_v, self.t_prio_v, self.t_status_v, self.t_area_v, self.t_elem_v):
+            v.trace_add("write", lambda *_a: self._mark_dirty("task"))
+
+    # --- Left-Pane Hierarchy Tree & Context-Aware Child Attachment ---
+    def _node_status_tag(self, key: str) -> tuple[str, str]:
+        llm_ok = bool(self.verified.get("llm"))
+        ws_ok = llm_ok and bool(self.verified.get("workspace"))
+        proj_ok = ws_ok and bool(self.verified.get("project"))
+        if key == "llm":
+            return ("Verified", "verified") if llm_ok else ("Pending", "pending")
+        if key == "workspace":
+            if not llm_ok:
+                return ("Locked", "locked")
+            return ("Verified", "verified") if ws_ok else ("Pending", "pending")
+        if key == "project":
+            if not ws_ok:
+                return ("Locked", "locked")
+            return ("Verified", "verified") if proj_ok else ("Pending", "pending")
+        if key == "task":
+            if not proj_ok:
+                return ("Locked", "locked")
+            return ("Verified", "verified") if self.verified.get("task") else ("Pending", "pending")
+        return ("", "child")
+
+    def _set_tree_btn(self, btn: tk.Button, *, text: str | None = None, state: str = "normal") -> None:
+        if text is not None:
+            btn.configure(text=text)
+        if state == "disabled":
+            btn.configure(state="disabled", bg="#f4f4f4", fg="#888888", relief="flat", cursor="arrow")
+        else:
+            btn.configure(state="normal", bg="#e6e6e6", fg="#000000", relief="raised", cursor="hand2")
+
+    def _find_hidden_record(self, kind: str, **match: Any) -> tuple[int | None, dict[str, Any] | None]:
+        for idx, rec in enumerate(self._hidden_items):
+            if rec.get("kind") != kind:
+                continue
+            if all(rec.get(k) == v for k, v in match.items()):
+                return idx, rec
+        return None, None
+
+    def _insert_hidden_leaves(self, parent_iid: str, kind_filter: str | None = None) -> None:
+        if not self._show_hidden or not self.hierarchy_tree.exists(parent_iid):
+            return
+        ic = self._tree_icons.get("hidden")
+        ico = {"image": ic} if ic is not None else {}
+        for hidx, hrec in enumerate(self._hidden_items):
+            hk = str(hrec.get("kind") or "")
+            if hk not in ("service", "folder"):
+                continue
+            if kind_filter and hk != kind_filter:
+                continue
+            if str(hrec.get("parent") or "project") != parent_iid:
+                continue
+            hid = f"hidden_{hidx}"
+            hlbl = str(hrec.get("label") or hrec.get("path") or hk.title())
+            self.hierarchy_tree.insert(
+                parent_iid, "end", iid=hid,
+                text=f" {hk.title()}: {hlbl}  [Hidden]",
+                values=("Hidden",), tags=("hidden_item",), **ico,
+            )
+            self._node_meta[hid] = {
+                "kind": hk, "parent": parent_iid, "hidden": True, "hidden_index": hidx,
+                "record": hrec, "card": str(hrec.get("card") or parent_iid), "label": hlbl,
+            }
+
+    @staticmethod
+    def _work_item_prefix(item_type: str) -> tuple[str, str]:
+        it = str(item_type or "Task").strip()
+        if it == "Error Report":
+            return "Error", "error"
+        if it == "Enhancement Request":
+            return "Enhancement", "enhancement"
+        return "Task", "task"
+
+    def _insert_tasks_under(self, parent_iid: str, _ico) -> None:
+        """Render active (and in-place hidden when Show Hidden is ON) Tasks, Errors & Enhancements under parent_iid."""
+        for t_rec in list(self._tasks):
+            p_iid = str(t_rec.get("parent_iid") or "project")
+            if p_iid != parent_iid:
+                continue
+            is_hid = bool(t_rec.get("hidden"))
+            if is_hid and not self._show_hidden:
+                continue
+            tid = str(t_rec["uid"])
+            item_type = str(t_rec.get("item_type") or "Task").strip() or "Task"
+            prefix, ico_key = self._work_item_prefix(item_type)
+            t_title = str(t_rec.get("title") or f"(New {prefix})")
+            prio = str(t_rec.get("priority") or "Medium").strip()
+            status = str(t_rec.get("status") or "").strip()
+            if is_hid:
+                hidx, hrec = self._find_hidden_record("task", task_uid=tid)
+                self.hierarchy_tree.insert(
+                    parent_iid, "end", iid=tid,
+                    text=f" {prefix}: {t_title}  [Hidden]",
+                    values=("Hidden",), tags=("branch_task", "hidden_item"), open=True, **_ico("hidden"),
+                )
+                self._node_meta[tid] = {
+                    "kind": "task", "item_type": item_type, "parent": parent_iid, "task_uid": tid,
+                    "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"),
+                    "hidden": True, "hidden_index": hidx,
+                    "record": hrec or {"kind": "task", "task_uid": tid, "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"), "label": t_title},
+                    "label": t_title, "card": "task",
+                }
+            else:
+                st_t, tg_t = self._node_status_tag("task")
+                if item_type == "Error Report":
+                    col_st = f"{prio} · {status or 'Open'}"
+                    tag_st = "item_closed" if status in ("Closed", "Completed") else "item_error"
+                elif item_type == "Enhancement Request":
+                    col_st = f"{prio} · {status or 'Open'}"
+                    tag_st = "item_closed" if status in ("Closed", "Completed") else "item_enh"
+                else:
+                    col_st = status if status and status != "Not Started" else st_t
+                    tag_st = "item_closed" if status in ("Closed", "Completed") else tg_t
+                self.hierarchy_tree.insert(
+                    parent_iid, "end", iid=tid,
+                    text=f" {prefix}: {t_title}",
+                    values=(col_st,), tags=("branch_task", tag_st), open=True, **_ico(ico_key),
+                )
+                self._node_meta[tid] = {
+                    "kind": "task", "item_type": item_type, "parent": parent_iid, "task_uid": tid,
+                    "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"),
+                    "label": t_title, "card": "task",
+                }
+            for fidx, fld in enumerate(t_rec.get("folders") or []):
+                fid = f"{tid}_fld_{fidx}"
+                fname = Path(fld).name or fld
+                self.hierarchy_tree.insert(tid, "end", iid=fid, text=f" Folder: {fname}", values=("Folder",), tags=("child",), **_ico("folder"))
+                self._node_meta[fid] = {"kind": "folder", "parent": tid, "index": fidx, "path": fld, "label": fname, "card": "task"}
+            self._insert_hidden_leaves(tid)
+            self._insert_tasks_under(tid, _ico)
+
+    def refresh_hierarchy_tree(self, *, select_id: str | None = None) -> None:
+        if not hasattr(self, "hierarchy_tree") or not self.hierarchy_tree.winfo_exists():
+            return
+        cur_sel = select_id or self._selected_node_id or self._default_initial_node()
+        self.hierarchy_tree.delete(*self.hierarchy_tree.get_children())
+        self._node_meta.clear()
+
+        def _fmt_status(s_txt: str) -> str:
+            return {"Verified": "Verified", "Pending": "Pending", "Locked": "Locked"}.get(s_txt, s_txt)
+
+        def _ico(name: str) -> dict[str, Any]:
+            ic = self._tree_icons.get(name)
+            return {"image": ic} if ic is not None else {}
+
+        proj_hidden = "project" in self._hidden_branches
+        if (not proj_hidden) or self._show_hidden:
+            pr_name = self.pn_v.get().strip() or "(New Project)"
+            pr_lbl = f" Project: {pr_name}  [{self.pt_v.get().strip() or 'IT Services'}]"
+            if proj_hidden:
+                hidx, hrec = self._find_hidden_record("project")
+                self.hierarchy_tree.insert("", "end", iid="project", text=f"{pr_lbl}  [Hidden]", values=("Hidden",), tags=("branch_proj", "hidden_item"), open=True, **_ico("hidden"))
+                self._node_meta["project"] = {"kind": "project", "card": "project", "label": pr_name, "hidden": True, "hidden_index": hidx, "record": hrec or {"kind": "project", "label": pr_name}}
+            else:
+                st_p, tg_p = self._node_status_tag("project")
+                self.hierarchy_tree.insert("", "end", iid="project", text=pr_lbl, values=(_fmt_status(st_p),), tags=("branch_proj", tg_p), open=True, **_ico("project"))
+                self._node_meta["project"] = {"kind": "project", "card": "project", "label": pr_name}
+
+            for idx, fld in enumerate(self._split_folders(self.pf_extra_v.get())):
+                fid = f"pfld_{idx}"
+                fname = Path(fld).name or fld
+                self.hierarchy_tree.insert("project", "end", iid=fid, text=f" Folder: {fname}", values=("Folder",), tags=("child",), **_ico("folder"))
+                self._node_meta[fid] = {"kind": "folder", "parent": "project", "index": idx, "path": fld, "label": fname, "card": "project"}
+            self._insert_hidden_leaves("project", "folder")
+
+            ws_hidden = "workspace" in self._hidden_branches
+            if (not ws_hidden) or self._show_hidden:
+                ws_name = self.wn_v.get().strip() or "localhost"
+                ws_lbl = f" Workspace: {ws_name} ({self.wo_v.get().strip() or 'OS'})"
+                if ws_hidden:
+                    hidx, hrec = self._find_hidden_record("workspace")
+                    self.hierarchy_tree.insert("project", "end", iid="workspace", text=f"{ws_lbl}  [Hidden]", values=("Hidden",), tags=("branch_ws", "hidden_item"), open=True, **_ico("hidden"))
+                    self._node_meta["workspace"] = {"kind": "workspace", "parent": "project", "label": ws_name, "card": "workspace", "hidden": True, "hidden_index": hidx, "record": hrec or {"kind": "workspace", "label": ws_name}}
+                else:
+                    st_w, tg_w = self._node_status_tag("workspace")
+                    self.hierarchy_tree.insert("project", "end", iid="workspace", text=ws_lbl, values=(_fmt_status(st_w),), tags=("branch_ws", tg_w), open=True, **_ico("workspace"))
+                    self._node_meta["workspace"] = {"kind": "workspace", "parent": "project", "label": ws_name, "card": "workspace"}
+
+                for idx, svc in enumerate(self._services):
+                    sid = f"svc_{idx}"
+                    sname = hpb.format_service_entry(svc)
+                    self.hierarchy_tree.insert("workspace", "end", iid=sid, text=f" Service: {sname}", values=("Service",), tags=("child",), **_ico("service"))
+                    self._node_meta[sid] = {"kind": "service", "parent": "workspace", "index": idx, "service": dict(svc), "label": sname, "card": "workspace"}
+                self._insert_hidden_leaves("workspace", "service")
+
+                for idx, fld in enumerate(self._split_folders(self.wf_v.get())):
+                    fid = f"wsfld_{idx}"
+                    fname = Path(fld).name or fld
+                    self.hierarchy_tree.insert("workspace", "end", iid=fid, text=f" Folder: {fname}", values=("Folder",), tags=("child",), **_ico("folder"))
+                    self._node_meta[fid] = {"kind": "folder", "parent": "workspace", "index": idx, "path": fld, "label": fname, "card": "workspace"}
+                self._insert_hidden_leaves("workspace", "folder")
+                self._insert_tasks_under("workspace", _ico)
+
+            if not self._tasks:
+                tk_hidden = "task" in self._hidden_branches
+                if (not tk_hidden) or self._show_hidden:
+                    tk_name = self.tt_v.get().strip() or "(New Task)"
+                    if tk_hidden:
+                        hidx, hrec = self._find_hidden_record("task")
+                        self.hierarchy_tree.insert("project", "end", iid="task", text=f" Task: {tk_name}  [Hidden]", values=("Hidden",), tags=("branch_task", "hidden_item"), open=True, **_ico("hidden"))
+                        self._node_meta["task"] = {"kind": "task", "parent": "project", "label": tk_name, "card": "task", "hidden": True, "hidden_index": hidx, "record": hrec or {"kind": "task", "label": tk_name}}
+                    else:
+                        st_t, tg_t = self._node_status_tag("task")
+                        self.hierarchy_tree.insert("project", "end", iid="task", text=f" Task: {tk_name}", values=(_fmt_status(st_t),), tags=("branch_task", tg_t), open=True, **_ico("task"))
+                        self._node_meta["task"] = {"kind": "task", "parent": "project", "label": tk_name, "card": "task"}
+                    for idx, fld in enumerate(self._split_folders(self.tf_v.get())):
+                        fid = f"tfld_{idx}"
+                        fname = Path(fld).name or fld
+                        self.hierarchy_tree.insert("task", "end", iid=fid, text=f" Folder: {fname}", values=("Folder",), tags=("child",), **_ico("folder"))
+                        self._node_meta[fid] = {"kind": "folder", "parent": "task", "index": idx, "path": fld, "label": fname, "card": "task"}
+                    self._insert_hidden_leaves("task", "folder")
+            else:
+                self._insert_tasks_under("project", _ico)
+
+        self._update_hidden_btn_caption()
+        fallback = "project" if self.hierarchy_tree.exists("project") else (
+            next(iter(self.hierarchy_tree.get_children()), "llm")
+        )
+        self.select_node(
+            cur_sel if (cur_sel == "llm" or self.hierarchy_tree.exists(cur_sel)) else fallback,
+            load_form=False,
+        )
+
+    def _sync_task_ui_elements_for_area(self) -> None:
+        if not hasattr(self, "task_elem_cb"):
+            return
+        area = self.t_area_v.get().strip()
+        elems = tuple(sorted(bk.ENHANCEMENT_AREA_ELEMENTS.get(area, ("General",)), key=lambda s: s.lower())) if area else ("",)
+        self.task_elem_cb.configure(values=elems)
+        if area and (not self.t_elem_v.get().strip() or self.t_elem_v.get().strip() not in elems):
+            self.t_elem_v.set(elems[0])
+
+    def _sync_task_card_header(self) -> None:
+        if not hasattr(self, "_task_card") or not self._task_card.winfo_exists():
+            return
+        it = self.t_type_v.get().strip() or "Task"
+        cap_map = {
+            "Task": "Task Details",
+            "Error Report": "Error Details",
+            "Enhancement Request": "Enhancement Details",
+        }
+        try:
+            self._task_card.configure(text=cap_map.get(it, "Task Details"))
+        except tk.TclError:
+            pass
+        if hasattr(self, "task_close_reopen_btn") and self.task_close_reopen_btn.winfo_exists():
+            is_closed = self.t_status_v.get().strip() in ("Closed", "Completed")
+            self.task_close_reopen_btn.configure(text=("Reopen" if is_closed else "Mark Closed"))
+
+    def _load_task_record_into_form(self, t_rec: dict[str, Any]) -> None:
+        prev_l = self._loading
+        self._loading = True
+        try:
+            self._active_task_uid = str(t_rec.get("uid") or "")
+            self.tt_v.set(str(t_rec.get("title") or ""))
+            it = str(t_rec.get("item_type") or "Task").strip()
+            self.t_type_v.set(it if it in WORK_ITEM_TYPES else "Task")
+            pr = str(t_rec.get("priority") or "Medium").strip()
+            self.t_prio_v.set(pr if pr in WORK_ITEM_PRIORITIES else "Medium")
+            st = str(t_rec.get("status") or "Open").strip()
+            if st == "Not Started":
+                st = "Open"
+            self.t_status_v.set(st if st in WORK_ITEM_STATUSES else "Open")
+            area = str(t_rec.get("app_area") or "").strip()
+            self.t_area_v.set(area)
+            self._sync_task_ui_elements_for_area()
+            self.t_elem_v.set(str(t_rec.get("ui_element") or "").strip())
+            c_dt = str(t_rec.get("created_date") or t_rec.get("created_at") or "").strip()[:16] or "(auto)"
+            cl_dt = str(t_rec.get("actual_date") or t_rec.get("closed_at") or "").strip()[:16] or "—"
+            self.t_dates_v.set(f"Created: {c_dt}  |  Closed: {cl_dt}")
+            self.tf_v.set("; ".join(str(x).strip() for x in (t_rec.get("folders") or []) if str(x).strip()))
+            if hasattr(self, "task_desc_txt"):
+                self.task_desc_txt.delete("1.0", "end")
+                desc_val = str(t_rec.get("description") or "").strip()
+                if desc_val:
+                    self.task_desc_txt.insert("1.0", desc_val)
+            if hasattr(self, "task_notes_txt"):
+                self.task_notes_txt.delete("1.0", "end")
+                notes_val = str(t_rec.get("comments") or t_rec.get("notes") or "").strip()
+                if notes_val:
+                    self.task_notes_txt.insert("1.0", notes_val)
+            p_iid = str(t_rec.get("parent_iid") or "project")
+            p_kind = str(t_rec.get("parent_kind") or "project")
+            p_lbl = str((self._node_meta.get(p_iid) or {}).get("label") or p_kind.title())
+            self._task_parent_ctx = {"kind": p_kind, "iid": p_iid, "label": p_lbl, "db_id": t_rec.get("parent_task_id")}
+            if hasattr(self, "task_parent_var"):
+                self.task_parent_var.set(f"Attached Parent: {p_kind.title()} '{p_lbl}'")
+            self._task_saved_values = dict(t_rec.get("fields") or {})
+            tpl_t = str(t_rec.get("template_title") or "").strip()
+            if tpl_t and tpl_t in self._task_tpl_map:
+                self.tpl_v.set(tpl_t)
+                self._active_task_tpl = self._task_tpl_map[tpl_t]
+            else:
+                self.tpl_v.set(STANDARD_ITEM_TEMPLATE)
+                self._active_task_tpl = None
+            self._render_template_fields("task", self._active_task_tpl)
+            self._sync_task_card_header()
+        finally:
+            self._loading = prev_l
+
+    def select_node(self, node_id: str, *, load_form: bool = True) -> None:
+        if not hasattr(self, "hierarchy_tree"):
+            return
+        if load_form:
+            self._creating_new_task = False
+        self._selected_node_id = node_id
+        if node_id == "llm":
+            if self.hierarchy_tree.selection():
+                self.hierarchy_tree.selection_remove(*self.hierarchy_tree.selection())
+            card_key = "llm"
+        else:
+            if not self.hierarchy_tree.exists(node_id):
+                return
+            if self.hierarchy_tree.selection() != (node_id,):
+                self.hierarchy_tree.selection_set(node_id)
+                self.hierarchy_tree.focus(node_id)
+            meta = self._node_meta.get(node_id) or {"kind": "project", "card": "project"}
+            card_key = "task" if self._creating_new_task else str(meta.get("card") or "project")
+            if load_form and (not self._creating_new_task) and meta.get("kind") == "task" and meta.get("task_uid"):
+                t_rec = next((t for t in self._tasks if t.get("uid") == meta["task_uid"]), None)
+                if t_rec is not None:
+                    self._load_task_record_into_form(t_rec)
+        for k, card in self._detail_cards.items():
+            card.pack_forget()
+            if k == card_key:
+                card.pack(fill="both", expand=True, padx=4, pady=2)
+        self._sync_tree_toolbar()
+
+    def _on_tree_select(self, _e=None) -> None:
+        sel = self.hierarchy_tree.selection()
+        if sel:
+            self.select_node(sel[0])
+
+    def _update_hidden_btn_caption(self) -> None:
+        if not hasattr(self, "tree_hidden_btn"):
+            return
+        cnt = len(self._hidden_items)
+        lbl = "Hide Hidden" if self._show_hidden else "Show Hidden"
+        self._set_tree_btn(self.tree_hidden_btn, text=lbl, state=("normal" if (cnt > 0 or self._show_hidden) else "disabled"))
+
+    def _toggle_show_hidden(self) -> None:
+        self._show_hidden = not self._show_hidden
+        self.refresh_hierarchy_tree(select_id=self._selected_node_id)
+
+    def _add_task_to_selected(self, default_item_type: str = "Task") -> None:
+        """Create a new Task, Error Report, or Enhancement Request attached to the currently selected parent."""
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        if meta.get("hidden"):
+            return
+        kind = str(meta.get("kind") or "project")
+        if kind in ("project", "workspace", "task"):
+            parent_iid = self._selected_node_id
+            parent_kind = kind
+            parent_lbl = str(meta.get("label") or kind.title())
+            parent_db_id = meta.get("db_id")
+        else:
+            parent_iid = str(meta.get("parent") or "project")
+            pmeta = self._node_meta.get(parent_iid) or {"kind": "project", "label": self.pn_v.get().strip() or "Project"}
+            parent_kind = str(pmeta.get("kind") or "project")
+            parent_lbl = str(pmeta.get("label") or parent_kind.title())
+            parent_db_id = pmeta.get("db_id")
+
+        norm_type = default_item_type if default_item_type in WORK_ITEM_TYPES else "Task"
+        self._active_task_uid = None
+        self._creating_new_task = True
+        self._task_parent_ctx = {
+            "kind": parent_kind, "iid": parent_iid, "label": parent_lbl,
+            "db_id": parent_db_id if parent_kind == "task" else None,
+        }
+        prev_l = self._loading
+        self._loading = True
+        try:
+            self.tt_v.set("")
+            self.t_type_v.set(norm_type)
+            self.t_prio_v.set("High" if norm_type == "Error Report" else "Medium")
+            self.t_status_v.set("Open")
+            areas = tuple(bk.ENHANCEMENT_AREA_ELEMENTS.keys())
+            self.t_area_v.set(areas[0] if norm_type != "Task" and areas else "")
+            self._sync_task_ui_elements_for_area()
+            self.t_dates_v.set("Created: (auto)  |  Closed: —")
+            self.tf_v.set("")
+            if hasattr(self, "task_desc_txt"):
+                self.task_desc_txt.delete("1.0", "end")
+            if hasattr(self, "task_notes_txt"):
+                self.task_notes_txt.delete("1.0", "end")
+            self._task_saved_values = {}
+            self.tpl_v.set(STANDARD_ITEM_TEMPLATE)
+            self._active_task_tpl = None
+            self._render_template_fields("task", None)
+            self._panel_errors.pop("task", None)
+            self._panel_success.pop("task", None)
+            if hasattr(self, "task_parent_var"):
+                self.task_parent_var.set(f"Attached Parent: {parent_kind.title()} '{parent_lbl}'")
+            self._sync_task_card_header()
+        finally:
+            self._loading = prev_l
+        for k, card in self._detail_cards.items():
+            card.pack_forget()
+            if k == "task":
+                card.pack(fill="both", expand=True, padx=4, pady=2)
+        self._set_subtree_enabled(getattr(self, "_task_card", None), True)
+        self._set_panel_badge("task", f"New {norm_type} under {parent_kind.title()} '{parent_lbl}' — enter Title & click Verify / Save", "amber")
+        try:
+            if hasattr(self, "task_title_ent"):
+                self.task_title_ent.focus_set()
+        except tk.TclError:
+            pass
+
+    def _sync_tree_toolbar(self) -> None:
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        is_hidden = bool(meta.get("hidden"))
+        kind = meta.get("kind", "")
+        parent_scope = meta.get("parent") or kind
+        has_sel = self._selected_node_id in self._node_meta
+
+        can_svc = (not is_hidden) and (kind in ("workspace", "service") or parent_scope == "workspace")
+        can_fld = (not is_hidden) and (kind in ("project", "workspace", "task", "service", "folder"))
+        can_task = (not is_hidden) and (
+            kind in ("project", "workspace", "task", "service", "folder") or self.hierarchy_tree.exists("project")
+        )
+        self._set_tree_btn(self.tree_add_ws_btn, state=("normal" if not is_hidden else "disabled"))
+        self._set_tree_btn(self.tree_add_svc_btn, state=("normal" if can_svc else "disabled"))
+        self._set_tree_btn(self.tree_add_fld_btn, state=("normal" if can_fld else "disabled"))
+        self._set_tree_btn(self.tree_add_task_btn, state=("normal" if can_task else "disabled"))
+        if hasattr(self, "tree_add_enh_btn"):
+            self._set_tree_btn(self.tree_add_enh_btn, state=("normal" if can_task else "disabled"))
+
+        if is_hidden and has_sel:
+            self._set_tree_btn(self.tree_remove_btn, text="Restore", state="normal")
+            self._set_tree_btn(self.tree_perm_del_btn, text="Delete Forever", state="normal")
+        elif has_sel and kind in ("project", "workspace", "task", "service", "folder"):
+            self._set_tree_btn(self.tree_remove_btn, text="Remove", state="normal")
+            self._set_tree_btn(self.tree_perm_del_btn, text="Delete Forever", state="disabled")
+        else:
+            self._set_tree_btn(self.tree_remove_btn, text="Remove", state="disabled")
+            self._set_tree_btn(self.tree_perm_del_btn, text="Delete Forever", state="disabled")
+        self._update_hidden_btn_caption()
+
+    def _attach_service_to_active(self) -> None:
+        if not self.verified.get("llm"):
+            return
+        self.select_node("workspace")
+        self.svc_cb.focus_set()
+
+    def _attach_folder_to_active(self) -> None:
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        kind = meta.get("kind") or "project"
+        scope = kind if kind in ("workspace", "project", "task") else (meta.get("parent") or "project")
+        if scope == "project":
+            self._append_folder_to(self.pf_extra_v, "Attach Folder to Active Project", "project")
+        elif scope == "task":
+            self._append_folder_to(self.tf_v, "Attach Folder to Active Task", "task")
+        else:
+            self._append_folder_to(self.wf_v, "Attach Folder to Active Workspace", "workspace")
+        self.refresh_hierarchy_tree(select_id=self._selected_node_id)
+
+    def _remove_selected_child(self, *, confirm: bool = True) -> bool:
+        """Soft-delete (hide) ANY selected branch or leaf with a confirmation warning, or restore a selected hidden item."""
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        if not meta:
+            return False
+        if meta.get("hidden"):
+            return self._restore_selected_hidden()
+        kind = str(meta.get("kind") or "")
+        if kind not in ("project", "workspace", "task", "service", "folder"):
+            return False
+        label = str(meta.get("label") or kind)
+        is_branch = kind in ("project", "workspace", "task")
+        if confirm and not getattr(self._app, "_start_hidden", False):
+            branch_note = "\nAll child items under this branch will also be hidden." if is_branch else ""
+            ans = messagebox.askyesno(
+                "Confirm Remove",
+                f"Do you really want to remove {kind.title()} '{label}'?{branch_note}\n\n"
+                "Removed items are hidden (not permanently deleted) and can be recovered later via 'Show Hidden'.",
+                parent=self._app,
+            )
+            if not ans:
+                return False
+
+        now_iso = _dt.datetime.now().isoformat(timespec="seconds")
+        parent = str(meta.get("parent") or "project")
+        if kind in ("project", "workspace", "task"):
+            task_uid = str(meta.get("task_uid") or "")
+            if kind == "task" and task_uid:
+                for t_item in self._tasks:
+                    if t_item.get("uid") == task_uid:
+                        t_item["hidden"] = True
+                        break
+                rec = {
+                    "kind": "task", "parent": parent, "task_uid": task_uid,
+                    "db_id": meta.get("db_id"), "enh_id": meta.get("enh_id"),
+                    "item_type": meta.get("item_type", "Task"),
+                    "label": label, "card": "task",
+                    "hidden_at": now_iso, "title": label,
+                }
+                self._hidden_items = [x for x in self._hidden_items if x.get("task_uid") != task_uid]
+                self._hidden_items.append(rec)
+            else:
+                self._hidden_branches.add(kind)
+                rec = {
+                    "kind": kind, "parent": ("" if kind == "project" else "project"),
+                    "label": label, "card": kind, "hidden_at": now_iso,
+                    "folder": self.pd_v.get().strip() if kind == "project" else "",
+                    "host": self.wh_v.get().strip() if kind == "workspace" else "",
+                    "title": self.tt_v.get().strip() if kind == "task" else "",
+                }
+                self._hidden_items = [x for x in self._hidden_items if not (x.get("kind") == kind and not x.get("task_uid"))]
+                self._hidden_items.append(rec)
+            if callable(self._on_soft_delete):
+                try:
+                    self._on_soft_delete(kind, rec)
+                except Exception:
+                    pass
+            next_sel = "project" if kind != "project" and "project" not in self._hidden_branches else "llm"
+            self.refresh_hierarchy_tree(select_id=next_sel)
+            return True
+
+        idx = int(meta.get("index", -1))
+        if kind == "service" and 0 <= idx < len(self._services):
+            svc_copy = dict(self._services[idx])
+            self._remove_service(idx)
+            rec = {"kind": "service", "parent": "workspace", "label": label, "service": svc_copy, "card": "workspace", "hidden_at": now_iso}
+            self._hidden_items.append(rec)
+            if callable(self._on_soft_delete):
+                try:
+                    self._on_soft_delete("service", rec)
+                except Exception:
+                    pass
+            self.refresh_hierarchy_tree(select_id="workspace")
+            return True
+
+        if kind == "folder":
+            var_map = {"workspace": self.wf_v, "project": self.pf_extra_v, "task": self.tf_v}
+            v = var_map.get(parent)
+            if v is not None:
+                cur = self._split_folders(v.get())
+                if 0 <= idx < len(cur):
+                    removed_path = cur.pop(idx)
+                    v.set("; ".join(cur))
+                    self._mark_dirty(parent)
+                    rec = {"kind": "folder", "parent": parent, "label": label, "path": removed_path, "card": parent, "hidden_at": now_iso}
+                    self._hidden_items.append(rec)
+                    if callable(self._on_soft_delete):
+                        try:
+                            self._on_soft_delete("folder", rec)
+                        except Exception:
+                            pass
+                    self.refresh_hierarchy_tree(select_id=parent)
+                    return True
+        return False
+
+    def _restore_selected_hidden(self) -> bool:
+        """Recover the currently selected hidden branch or leaf back into the Project Hierarchy tree."""
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        if not meta.get("hidden"):
+            return False
+        hidx = meta.get("hidden_index")
+        if hidx is None or not (0 <= int(hidx) < len(self._hidden_items)):
+            rec = dict(meta.get("record") or {"kind": meta.get("kind"), "label": meta.get("label")})
+        else:
+            rec = self._hidden_items.pop(int(hidx))
+        kind = str(rec.get("kind") or meta.get("kind") or "")
+        parent = str(rec.get("parent") or meta.get("parent") or "project")
+        task_uid = str(rec.get("task_uid") or meta.get("task_uid") or "")
+        if kind == "task" and task_uid:
+            for t_item in self._tasks:
+                if t_item.get("uid") == task_uid:
+                    t_item["hidden"] = False
+                    break
+            target_sel = task_uid
+        elif kind in ("project", "workspace", "task"):
+            self._hidden_branches.discard(kind)
+            if kind != "project":
+                self._hidden_branches.discard("project")
+                self._hidden_items = [x for x in self._hidden_items if not (x.get("kind") == "project" and not x.get("task_uid"))]
+            target_sel = kind
+        elif kind == "service":
+            self._hidden_branches.discard("project")
+            self._hidden_branches.discard("workspace")
+            svc = rec.get("service")
+            if isinstance(svc, dict):
+                self._services.append(dict(svc))
+                self._render_services_list()
+                self._mark_dirty("workspace")
+            target_sel = "workspace"
+        elif kind == "folder":
+            self._hidden_branches.discard("project")
+            if parent in ("workspace", "task"):
+                self._hidden_branches.discard(parent)
+            var_map = {"workspace": self.wf_v, "project": self.pf_extra_v, "task": self.tf_v}
+            v = var_map.get(parent)
+            rpath = str(rec.get("path") or "").strip()
+            if v is not None and rpath:
+                cur = self._split_folders(v.get())
+                if rpath not in cur:
+                    cur.append(rpath)
+                    v.set("; ".join(cur))
+                    self._mark_dirty(parent)
+            target_sel = parent
+        else:
+            target_sel = "project"
+        if callable(self._on_restore_deleted):
+            try:
+                self._on_restore_deleted(kind, rec)
+            except Exception:
+                pass
+        if not self._hidden_items:
+            self._show_hidden = False
+        self.refresh_hierarchy_tree(select_id=target_sel)
+        return True
+
+    def _permanently_delete_selected_hidden(self, *, confirm: bool = True) -> bool:
+        """Permanently delete a previously removed/hidden item after explicit user confirmation."""
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        if not meta.get("hidden"):
+            return False
+        kind = str(meta.get("kind") or "item")
+        label = str(meta.get("label") or kind)
+        if confirm and not getattr(self._app, "_start_hidden", False):
+            ans = messagebox.askyesno(
+                "Permanent Delete",
+                f"Permanently delete hidden {kind.title()} '{label}'?\n\n"
+                "WARNING: This action is irreversible and cannot be undone.",
+                icon="warning",
+                parent=self._app,
+            )
+            if not ans:
+                return False
+        hidx = meta.get("hidden_index")
+        if hidx is not None and 0 <= int(hidx) < len(self._hidden_items):
+            rec = self._hidden_items.pop(int(hidx))
+        else:
+            rec = dict(meta.get("record") or {"kind": kind, "label": label, "db_id": meta.get("db_id")})
+        task_uid = str(rec.get("task_uid") or meta.get("task_uid") or "")
+        if kind == "task" and task_uid:
+            self._tasks = [t for t in self._tasks if t.get("uid") != task_uid and t.get("parent_iid") != task_uid]
+        elif kind in ("project", "workspace", "task"):
+            self._hidden_branches.discard(kind)
+            if kind == "task":
+                prev_l = self._loading
+                self._loading = True
+                try:
+                    self.tt_v.set("")
+                    self.tf_v.set("")
+                finally:
+                    self._loading = prev_l
+        if callable(self._on_permanent_delete):
+            try:
+                self._on_permanent_delete(kind, rec)
+            except Exception:
+                pass
+        if not self._hidden_items:
+            self._show_hidden = False
+        next_sel = "project" if self.hierarchy_tree.exists("project") and kind != "project" else "llm"
+        self.refresh_hierarchy_tree(select_id=next_sel)
+        return True
+
+    def _add_panel_footer(
+        self,
+        card: tk.Misc,
+        key: str,
+        row: int,
+        verify_cmd: Callable[[], None],
+        *,
+        pro_label: str = "",
+        pro_cmd: Callable[[], None] | None = None,
+    ) -> ttk.Button:
+        foot = ttk.Frame(card)
+        foot.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        badge = tk.Label(foot, text="Not Verified", bg=UI_BG, fg=BRAG_HEX["amber"], font=("Segoe UI", 8, "bold"), anchor="w")
+        badge.pack(side="left", fill="x", expand=True)
+        self._badge_lbls[key] = badge
+        vbtn = ttk.Button(foot, text="Verify / Save", command=verify_cmd, width=14)
+        vbtn.pack(side="right")
+        if pro_label and pro_cmd is not None:
+            ttk.Button(foot, text=pro_label, command=pro_cmd).pack(side="right", padx=(0, 8))
+        self._refresh_panel_badge(key)
+        return vbtn
+
+    def _build_llm_card(self, parent: tk.Misc) -> None:
+        c1 = ttk.LabelFrame(parent, text="AI Model", padding=8)
+        self._llm_card = c1
+        c1.columnconfigure(1, weight=1)
+        c1.columnconfigure(3, weight=1)
+        ttk.Label(c1, text="Provider *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=3)
+        pcb = ttk.Combobox(c1, textvariable=self.pv, values=("openai", "gemini"), state="readonly", width=16)
+        pcb.grid(row=0, column=1, sticky="w", padx=(6, 12), pady=3)
+        ttk.Label(c1, text="LLM Model *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=2, sticky="w", pady=3)
+        mrow = ttk.Frame(c1)
+        mrow.grid(row=0, column=3, sticky="ew", padx=(6, 0), pady=3)
+        self.llm_model_cb = ttk.Combobox(mrow, textvariable=self.mv, values=([self.mv.get()] if self.mv.get() else []), state="normal", width=24)
+        self.llm_model_cb.pack(side="left", fill="x", expand=True)
+        ttk.Button(mrow, text="Refresh", command=self._refresh_models_now, width=8).pack(side="left", padx=(4, 0))
+        ttk.Button(mrow, text="Best Local", command=self._pick_best_local, width=10).pack(side="left", padx=(4, 0))
+        ttk.Label(c1, text="Base URL:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=3)
+        u_ent = ttk.Entry(c1, textvariable=self.uv, width=34)
+        u_ent.grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=3)
+        ttk.Label(c1, text="API Key:", font=("Segoe UI", 9, "bold")).grid(row=1, column=2, sticky="w", pady=3)
+        k_ent = ttk.Entry(c1, textvariable=self.kv, show="*", width=28)
+        k_ent.grid(row=1, column=3, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Label(c1, textvariable=self.mst_v, font=("Segoe UI", 8)).grid(row=2, column=0, columnspan=4, sticky="w", pady=(3, 0))
+        self.verify_llm_btn = self._add_panel_footer(
+            c1, "llm", 3, self._verify_save_llm,
+            pro_label="Manage AI Models", pro_cmd=self._on_open_admin_llm,
+        )
+        pcb.bind("<<ComboboxSelected>>", self._schedule_refresh)
+        self.uv.trace_add("write", self._schedule_refresh)
+        self.kv.trace_add("write", self._schedule_refresh)
+        u_ent.bind("<FocusOut>", self._schedule_refresh)
+        k_ent.bind("<FocusOut>", self._schedule_refresh)
+
+    def _build_workspace_card(self, parent: tk.Misc) -> None:
+        col0_w = self._spx(136)
+        col2_w = self._spx(116)
+        ws_caps = ["This PC", "Add Service", "Add Folder", "Verify / Save"]
+        if self._on_open_admin_workspaces is not None:
+            ws_caps.append("Manage Workspaces")
+        w_bw, w_bh = self._measure_uniform_btn_size(ws_caps, min_w=116, min_h=30)
+        c2 = ttk.LabelFrame(parent, text="Workspace Details", padding=(16, 14))
+        self._ws_card = c2
+        c2.columnconfigure(0, minsize=col0_w)
+        c2.columnconfigure(1, weight=2)
+        c2.columnconfigure(2, minsize=col2_w)
+        c2.columnconfigure(3, weight=3)
+        c2.rowconfigure(3, weight=1)
+
+        self._mk_wrapped_caption(c2, "Workspace Name *:").grid(row=0, column=0, sticky="w", pady=9)
+        self.ws_name_ent = ttk.Entry(c2, textvariable=self.wn_v, width=22)
+        self.ws_name_ent.grid(row=0, column=1, sticky="ew", padx=(8, 18), pady=9)
+        self._mk_wrapped_caption(c2, "Host / IP *:", wrap=self._spx(110)).grid(row=0, column=2, sticky="w", pady=9)
+        ttk.Entry(c2, textvariable=self.wh_v, width=22).grid(row=0, column=3, sticky="ew", padx=(8, 0), pady=9)
+
+        self._mk_wrapped_caption(c2, "Workspace OS *:").grid(row=1, column=0, sticky="w", pady=9)
+        self.ws_os_cb = ttk.Combobox(c2, textvariable=self.wo_v, values=("Linux", "macOS", "Windows 10", "Windows 11", "Windows Server"), state="readonly", width=19)
+        self.ws_os_cb.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=9)
+        self.ws_os_cb.bind("<<ComboboxSelected>>", self._on_workspace_os_change)
+        self._mk_wrapped_caption(c2, "Protocol / Port:", wrap=self._spx(110)).grid(row=1, column=2, sticky="w", pady=9)
+        pr_f = ttk.Frame(c2)
+        pr_f.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=9)
+        w_this_pc, self.ws_this_pc_btn = self._make_fixed_action_btn(pr_f, "This PC", self._set_this_pc, px_w=w_bw, px_h=w_bh)
+        w_this_pc.pack(side="right", padx=(8, 0))
+        ttk.Combobox(pr_f, textvariable=self.wp_v, values=("http", "https", "local", "rdp", "ssh-dpapi", "winrm"), state="readonly", width=10).pack(side="left", fill="x", expand=True)
+        ttk.Entry(pr_f, textvariable=self.wpt_v, width=6).pack(side="left", padx=(6, 0))
+
+        self._mk_wrapped_caption(c2, "Site / App URL:").grid(row=2, column=0, sticky="w", pady=9)
+        self.ws_url_ent = ttk.Entry(c2, textvariable=self.wu_v, width=48)
+        self.ws_url_ent.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
+
+        self._mk_wrapped_caption(c2, "Services:").grid(row=3, column=0, sticky="nw", pady=(12, 9))
+        svc_col = ttk.Frame(c2)
+        svc_col.grid(row=3, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=9)
+        s_top = ttk.Frame(svc_col)
+        s_top.pack(fill="x")
+        w_add_svc, self.add_svc_btn = self._make_fixed_action_btn(s_top, "Add Service", self._add_selected_service, px_w=w_bw, px_h=w_bh)
+        w_add_svc.pack(side="right", padx=(8, 0))
+        self.svc_cb = ttk.Combobox(s_top, textvariable=self.svc_choice_v, state="readonly", width=32)
+        self.svc_cb.pack(side="left", fill="x", expand=True)
+        self.svc_cb.bind("<<ComboboxSelected>>", self._on_service_combo_change)
+
+        self._other_svc_row = ttk.Frame(svc_col)
+        ttk.Label(self._other_svc_row, text="Name / Brief Description:", font=("Segoe UI", 8, "bold")).pack(side="left")
+        self.other_svc_name_ent = ttk.Entry(self._other_svc_row, textvariable=self.other_svc_name_v, width=26)
+        self.other_svc_name_ent.pack(side="left", fill="x", expand=True, padx=(6, 10))
+        ttk.Label(self._other_svc_row, text="Port:", font=("Segoe UI", 8, "bold")).pack(side="left")
+        self.other_svc_port_ent = ttk.Entry(self._other_svc_row, textvariable=self.other_svc_port_v, width=7)
+        self.other_svc_port_ent.pack(side="left", padx=(6, 0))
+        self._svc_list_frame = tk.Frame(svc_col, bg=UI_CARD_BG, bd=1, relief="sunken", padx=8, pady=6)
+        self._svc_list_frame._keep_bg = True
+        self._svc_list_frame.pack(fill="both", expand=True, pady=(8, 0))
+
+        self._mk_wrapped_caption(c2, "Workspace Folders:").grid(row=4, column=0, sticky="w", pady=9)
+        fr_f = ttk.Frame(c2)
+        fr_f.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
+        w_ws_addf, self.ws_add_folder_btn = self._make_fixed_action_btn(
+            fr_f, "Add Folder", lambda: self._append_folder_to(self.wf_v, "Add Workspace Folder", "workspace"), px_w=w_bw, px_h=w_bh,
+        )
+        w_ws_addf.pack(side="right", padx=(8, 0))
+        self.ws_folders_ent = ttk.Entry(fr_f, textvariable=self.wf_v, width=40)
+        self.ws_folders_ent.pack(side="left", fill="x", expand=True)
+
+        ws_foot = ttk.Frame(c2)
+        ws_foot.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(16, 2))
+        w_ws_save, self.verify_ws_btn = self._make_fixed_action_btn(ws_foot, "Verify / Save", self._verify_save_workspace, px_w=w_bw, px_h=w_bh, accent=True)
+        w_ws_save.pack(side="right")
+        ws_wraps: list[tk.Frame] = [w_this_pc, w_add_svc, w_ws_addf]
+        if self._on_open_admin_workspaces is not None:
+            w_ws_mgr, self.ws_manage_btn = self._make_fixed_action_btn(ws_foot, "Manage Workspaces", self._on_open_admin_workspaces, px_w=w_bw, px_h=w_bh)
+            w_ws_mgr.pack(side="right", padx=(0, 8))
+            ws_wraps.append(w_ws_mgr)
+        ws_wraps.append(w_ws_save)
+        ws_badge = tk.Label(ws_foot, text="Not Verified", bg=PANE_EN_BG, fg=BRAG_HEX["amber"], font=("Segoe UI", 8, "bold"), anchor="w")
+        ws_badge.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self._badge_lbls["workspace"] = ws_badge
+
+        self.ws_action_btn_wraps: list[tk.Frame] = ws_wraps
+        self._refresh_panel_badge("workspace")
+        self._refresh_service_dropdown()
+        self._render_services_list()
+
+    def _spx(self, logical_px: int) -> int:
+        fn = getattr(self._app, "_px", None)
+        if callable(fn):
+            try:
+                return max(1, int(fn(logical_px)))
+            except Exception:
+                pass
+        return int(logical_px)
+
+    def _btn_font(self) -> tkfont.Font:
+        if not hasattr(self, "_action_btn_font"):
+            self._action_btn_font = tkfont.Font(root=self._app, family="Segoe UI", size=9, weight="bold")
+        return self._action_btn_font
+
+    def _measure_uniform_btn_size(
+        self,
+        captions: list[str] | tuple[str, ...],
+        *,
+        min_w: int = 116,
+        min_h: int = 30,
+    ) -> tuple[int, int]:
+        """Compute DPI-aware uniform (width, height) guaranteed to fit every caption without clipping."""
+        fnt = self._btn_font()
+        pad_x = self._spx(22)
+        pad_y = self._spx(10)
+        widest = max((fnt.measure(str(c)) for c in captions if c), default=0)
+        w = max(self._spx(min_w), widest + pad_x)
+        h = max(self._spx(min_h), int(fnt.metrics("linespace")) + pad_y)
+        return int(w), int(h)
+
+    def _mk_wrapped_caption(self, parent: tk.Misc, text: str, *, wrap: int | None = None) -> ttk.Label:
+        eff_wrap = self._spx(130) if wrap is None else int(wrap)
+        return ttk.Label(
+            parent,
+            text=text,
+            font=("Segoe UI", 9, "bold"),
+            wraplength=eff_wrap,
+            justify="left",
+            anchor="w",
+        )
+
+    def _build_project_card(self, parent: tk.Misc) -> None:
+        col0_w = self._spx(136)
+        col2_w = self._spx(136)
+        p_bw, p_bh = self._measure_uniform_btn_size(
+            ("Browse...", "Add Folder", "Sync to GitHub", "Secret Audit", "GitHub Desktop", "Verify / Save"),
+            min_w=116,
+            min_h=30,
+        )
+        c3 = ttk.LabelFrame(parent, text="Project Details", padding=(16, 12))
+        self._proj_card = c3
+        c3.columnconfigure(0, minsize=col0_w)
+        c3.columnconfigure(1, weight=1, uniform="pcol")
+        c3.columnconfigure(2, minsize=col2_w)
+        c3.columnconfigure(3, weight=1, uniform="pcol")
+        c3.rowconfigure(5, weight=1)
+
+        self._mk_wrapped_caption(c3, "Project Name *:").grid(row=0, column=0, sticky="w", pady=8)
+        self.proj_name_ent = ttk.Entry(c3, textvariable=self.pn_v, width=26)
+        self.proj_name_ent.grid(row=0, column=1, sticky="ew", padx=(8, 18), pady=8)
+        self._mk_wrapped_caption(c3, "Project Type *:").grid(row=0, column=2, sticky="w", pady=8)
+        pt_cb = ttk.Combobox(c3, textvariable=self.pt_v, values=list(PLATFORMS), state="readonly", width=22)
+        pt_cb.grid(row=0, column=3, sticky="ew", padx=(8, 0), pady=8)
+        self.proj_type_cb = pt_cb
+
+        self._mk_wrapped_caption(c3, "Project Folder *:").grid(row=1, column=0, sticky="w", pady=8)
+        pd_row = ttk.Frame(c3)
+        pd_row.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
+        w_p_browse, self.proj_browse_btn = self._make_fixed_action_btn(
+            pd_row, "Browse...", self._pick_project_dir, px_w=p_bw, px_h=p_bh,
+        )
+        w_p_browse.pack(side="right", padx=(8, 0))
+        self.proj_dir_ent = ttk.Entry(pd_row, textvariable=self.pd_v, width=42)
+        self.proj_dir_ent.pack(side="left", fill="x", expand=True)
+
+        self._mk_wrapped_caption(c3, "Project Template:").grid(row=2, column=0, sticky="w", pady=8)
+        self.ptpl_cb = ttk.Combobox(c3, textvariable=self.ptpl_v, state="readonly", width=44)
+        self.ptpl_cb.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
+        self.ptpl_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_template_selected("project"))
+
+        self._proj_ai_row = ttk.Frame(c3)
+        self._mk_wrapped_caption(self._proj_ai_row, "Describe Project:").pack(side="left")
+        w_p_gen, self.proj_ai_gen_btn = self._make_fixed_action_btn(
+            self._proj_ai_row, "Generate Template", lambda: self._run_ai_template("project"), px_w=p_bw, px_h=p_bh,
+        )
+        w_p_gen.pack(side="right", padx=(6, 0))
+        ttk.Checkbutton(self._proj_ai_row, text="Save", variable=self.proj_ai_save_v).pack(side="right", padx=(6, 0))
+        ttk.Entry(self._proj_ai_row, textvariable=self.proj_ai_desc_v, width=32).pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        self._proj_ai_status_lbl = ttk.Label(c3, textvariable=self.proj_ai_status_v, font=("Segoe UI", 8))
+        self._proj_fields_frame = ttk.Frame(c3)
+        self._proj_fields_frame.grid(row=5, column=0, columnspan=4, sticky="nsew", pady=(4, 6))
+        self._proj_fields_frame.columnconfigure(0, minsize=col0_w)
+        self._proj_fields_frame.columnconfigure(1, weight=1, uniform="pcol")
+        self._proj_fields_frame.columnconfigure(2, minsize=col2_w)
+        self._proj_fields_frame.columnconfigure(3, weight=1, uniform="pcol")
+        self._build_project_github_and_footer(c3, pt_cb, [w_p_browse], btn_w=p_bw, btn_h=p_bh)
+
+    def _build_project_github_and_footer(
+        self,
+        c3: ttk.LabelFrame,
+        pt_cb: ttk.Combobox,
+        leading_wraps: list[tk.Frame],
+        *,
+        btn_w: int = 160,
+        btn_h: int = 34,
+    ) -> None:
+        # GitHub Repository rows placed directly on the same 4-column grid (no nested frame offset, no hide/unhide)
+        gh_hdr = ttk.Frame(c3)
+        gh_hdr.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 4))
+        ttk.Label(gh_hdr, text="GitHub Repository", font=("Segoe UI", 9, "bold"), foreground="#0c2d57").pack(side="left")
+        ttk.Separator(gh_hdr, orient="horizontal").pack(side="left", fill="x", expand=True, padx=(10, 0))
+        self._gh_box = gh_hdr
+
+        self._mk_wrapped_caption(c3, "GitHub Repo URL:").grid(row=7, column=0, sticky="w", pady=7)
+        self.proj_gh_url_ent = ttk.Entry(c3, textvariable=self.pg_url_v, width=48)
+        self.proj_gh_url_ent.grid(row=7, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
+
+        self._mk_wrapped_caption(c3, "GitHub Folder:").grid(row=8, column=0, sticky="w", pady=7)
+        gh_dir_row = ttk.Frame(c3)
+        gh_dir_row.grid(row=8, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
+        w_gh_browse, self.proj_gh_browse_btn = self._make_fixed_action_btn(
+            gh_dir_row, "Browse...", self._pick_github_dir, px_w=btn_w, px_h=btn_h,
+        )
+        w_gh_browse.pack(side="right", padx=(8, 0))
+        self.proj_gh_dir_ent = ttk.Entry(gh_dir_row, textvariable=self.pg_dir_v, width=40)
+        self.proj_gh_dir_ent.pack(side="left", fill="x", expand=True)
+
+        # Row 9: Full-width GitHub status text (never collides with or crushes action buttons)
+        self._mk_wrapped_caption(c3, "GitHub Status:").grid(row=9, column=0, sticky="w", pady=(7, 3))
+        self.proj_gh_status_lbl = tk.Label(
+            c3, textvariable=self.pg_status_v, bg=PANE_EN_BG, fg="#334155",
+            font=("Segoe UI", 8), anchor="w", justify="left",
+        )
+        self.proj_gh_status_lbl.grid(row=9, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(7, 3))
+
+        # Row 10: Right-aligned GitHub action buttons (guaranteed full uniform width, zero clipping)
+        gh_act = ttk.Frame(c3)
+        gh_act.grid(row=10, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(2, 6))
+        w_gh_desk, self.proj_gh_desktop_btn = self._make_fixed_action_btn(
+            gh_act, "GitHub Desktop", self._open_project_github_desktop, px_w=btn_w, px_h=btn_h,
+        )
+        w_gh_desk.pack(side="right")
+        w_gh_aud, self.proj_gh_audit_btn = self._make_fixed_action_btn(
+            gh_act, "Secret Audit", self._audit_project_github_folder, px_w=btn_w, px_h=btn_h,
+        )
+        w_gh_aud.pack(side="right", padx=(0, 8))
+        w_gh_sync, self.proj_gh_sync_btn = self._make_fixed_action_btn(
+            gh_act, "Sync to GitHub", self._sync_project_to_github, px_w=btn_w, px_h=btn_h,
+        )
+        w_gh_sync.pack(side="right", padx=(0, 8))
+
+        # Row 11: Clean Footer Action Bar (pack right-side buttons BEFORE expanding status badge so buttons never shrink)
+        p_foot = ttk.Frame(c3)
+        p_foot.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+        w_p_save, self.verify_proj_btn = self._make_fixed_action_btn(
+            p_foot, "Verify / Save", self._verify_save_project, px_w=btn_w, px_h=btn_h, accent=True,
+        )
+        w_p_save.pack(side="right")
+        w_p_addf, self.proj_add_folder_btn = self._make_fixed_action_btn(
+            p_foot, "Add Folder", lambda: self._append_folder_to(self.pf_extra_v, "Add Project Folder", "project"), px_w=btn_w, px_h=btn_h,
+        )
+        w_p_addf.pack(side="right", padx=(0, 8))
+        p_badge = tk.Label(p_foot, text="Not Verified", bg=PANE_EN_BG, fg=BRAG_HEX["amber"], font=("Segoe UI", 8, "bold"), anchor="w")
+        p_badge.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self._badge_lbls["project"] = p_badge
+
+        self.proj_action_btn_wraps: list[tk.Frame] = list(leading_wraps) + [
+            w_p_addf, w_gh_browse, w_gh_sync, w_gh_aud, w_gh_desk, w_p_save,
+        ]
+        self._refresh_panel_badge("project")
+        pt_cb.bind("<<ComboboxSelected>>", self._on_project_type_change)
+        self._refresh_github_status_label()
+
+    def _pick_github_dir(self) -> None:
+        init_d = self.pg_dir_v.get().strip() or r"C:\Development\GitHub"
+        d = filedialog.askdirectory(parent=self._app, title="Select Local GitHub Repository Folder", initialdir=init_d if Path(init_d).is_dir() else str(self._app_root))
+        if d:
+            self.pg_dir_v.set(d)
+            self._refresh_github_status_label()
+            self._mark_dirty("project")
+
+    def _refresh_github_status_label(self) -> None:
+        gdir = self.pg_dir_v.get().strip()
+        if not gdir:
+            self.pg_status_v.set("Optional: set GitHub Repo URL & local GitHub Desktop folder.")
+            return
+        try:
+            st = bk.get_github_repo_status(gdir, app_root=self._app_root)
+            self.pg_status_v.set(st.get("summary") or "Ready")
+        except Exception as ex:
+            self.pg_status_v.set(f"Git check: {ex}")
+
+    def _sync_project_to_github(self) -> dict[str, Any] | None:
+        pdir = self.pd_v.get().strip()
+        gdir = self.pg_dir_v.get().strip()
+        gurl = self.pg_url_v.get().strip()
+        if not pdir or not gdir:
+            self._report_panel_validation("project", False, "Set both Project Folder and GitHub Folder before syncing.")
+            return None
+        res = bk.sync_workspace_to_github_folder(pdir, gdir, remote_url=gurl, app_root=self._app_root)
+        self.pg_status_v.set(str(res.get("summary") or ""))
+        self._report_panel_validation("project", bool(res.get("ok")), str(res.get("summary") or ""))
+        return res
+
+    def _audit_project_github_folder(self) -> dict[str, Any] | None:
+        target = self.pg_dir_v.get().strip() or self.pd_v.get().strip()
+        if not target:
+            self._report_panel_validation("project", False, "Select a GitHub Folder or Project Folder to audit.")
+            return None
+        res = bk.scan_github_folder(target)
+        self.pg_status_v.set(str(res.get("summary") or ""))
+        self._report_panel_validation("project", bool(res.get("ok")), str(res.get("summary") or ""))
+        return res
+
+    def _open_project_github_desktop(self) -> None:
+        target = self.pg_dir_v.get().strip() or self.pd_v.get().strip()
+        ok, msg = bk.open_in_github_desktop(target)
+        self.pg_status_v.set(msg)
+        if not ok:
+            self._report_panel_validation("project", False, msg)
+
+    def _make_fixed_action_btn(
+        self,
+        parent: tk.Misc,
+        text: str,
+        cmd: Callable[[], Any],
+        *,
+        px_w: int = 120,
+        px_h: int = 34,
+        accent: bool = False,
+    ) -> tuple[tk.Frame, tk.Button]:
+        fnt = self._btn_font()
+        eff_w = max(int(px_w), fnt.measure(text) + self._spx(22))
+        eff_h = max(int(px_h), int(fnt.metrics("linespace")) + self._spx(10))
+        wrap = tk.Frame(parent, width=eff_w, height=eff_h, bg=PANE_EN_BG)
+        wrap.pack_propagate(False)
+        bg = "#dbeafe" if accent else "#e6e6e6"
+        fg = "#0c2d57" if accent else "#000000"
+        act = "#bfdbfe" if accent else "#d6d6d6"
+        btn = tk.Button(
+            wrap, text=text, command=cmd,
+            font=fnt, relief="raised", bd=1, cursor="hand2",
+            bg=bg, fg=fg, activebackground=act, activeforeground=fg,
+        )
+        btn.pack(fill="both", expand=True)
+        return wrap, btn
+
+    def _build_task_card(self, parent: tk.Misc) -> None:
+        col0_w = self._spx(136)
+        c4 = ttk.LabelFrame(parent, text="Task Details", padding=(14, 10))
+        self._task_card = c4
+        c4.columnconfigure(0, minsize=col0_w)
+        c4.columnconfigure(1, weight=1)
+        c4.columnconfigure(3, weight=1)
+        c4.rowconfigure(7, weight=2)
+        c4.rowconfigure(9, weight=1)
+
+        top_bar = ttk.Frame(c4)
+        top_bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        self.task_parent_var = tk.StringVar(value="Attached Parent: Project")
+        self.task_parent_lbl = tk.Label(
+            top_bar, textvariable=self.task_parent_var, bg="#e8eef6", fg="#0c2d57",
+            font=("Segoe UI", 10, "bold"), anchor="w", padx=8, pady=4,
+        )
+        self.task_parent_lbl._keep_bg = True
+        self.task_parent_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Label(
+            top_bar, textvariable=self.t_dates_v, bg=PANE_EN_BG, fg="#495057",
+            font=("Segoe UI", 9), anchor="e",
+        ).pack(side="right")
+
+        meta_row = ttk.Frame(c4)
+        meta_row.grid(row=1, column=0, columnspan=4, sticky="ew", pady=4)
+        meta_row.columnconfigure(0, minsize=col0_w)
+        for ci in (1, 3, 5):
+            meta_row.columnconfigure(ci, weight=1)
+        self._mk_wrapped_caption(meta_row, "Item Type *:").grid(row=0, column=0, sticky="w")
+        self.task_type_cb = ttk.Combobox(
+            meta_row, textvariable=self.t_type_v, values=WORK_ITEM_TYPES, state="readonly", width=20,
+        )
+        self.task_type_cb.grid(row=0, column=1, sticky="ew", padx=(8, 12))
+        self.task_type_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_task_card_header())
+
+        ttk.Label(meta_row, text="Priority:", font=("Segoe UI", 9, "bold")).grid(row=0, column=2, sticky="w")
+        self.task_prio_cb = ttk.Combobox(
+            meta_row, textvariable=self.t_prio_v, values=WORK_ITEM_PRIORITIES, state="readonly", width=11,
+        )
+        self.task_prio_cb.grid(row=0, column=3, sticky="ew", padx=(6, 12))
+
+        ttk.Label(meta_row, text="Status:", font=("Segoe UI", 9, "bold")).grid(row=0, column=4, sticky="w")
+        self.task_status_cb = ttk.Combobox(
+            meta_row, textvariable=self.t_status_v, values=WORK_ITEM_STATUSES, state="readonly", width=13,
+        )
+        self.task_status_cb.grid(row=0, column=5, sticky="ew", padx=(6, 0))
+        self.task_status_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_task_card_header())
+
+        self._mk_wrapped_caption(c4, "Title / Summary *:").grid(row=2, column=0, sticky="w", pady=5)
+        self.task_title_ent = ttk.Entry(c4, textvariable=self.tt_v, width=48)
+        self.task_title_ent.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=5)
+
+        self._mk_wrapped_caption(c4, "Application Area:").grid(row=3, column=0, sticky="w", pady=4)
+        areas = ("",) + tuple(sorted(bk.ENHANCEMENT_AREA_ELEMENTS.keys(), key=lambda s: s.lower()))
+        self.task_area_cb = ttk.Combobox(
+            c4, textvariable=self.t_area_v, values=areas, state="readonly", width=22,
+        )
+        self.task_area_cb.grid(row=3, column=1, sticky="ew", padx=(8, 12), pady=4)
+        self.task_area_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_task_ui_elements_for_area())
+
+        ttk.Label(c4, text="UI Element:", font=("Segoe UI", 9, "bold")).grid(row=3, column=2, sticky="w", pady=4)
+        self.task_elem_cb = ttk.Combobox(
+            c4, textvariable=self.t_elem_v, values=("",), state="readonly", width=22,
+        )
+        self.task_elem_cb.grid(row=3, column=3, sticky="ew", padx=(6, 0), pady=4)
+
+        self._mk_wrapped_caption(c4, "Template:").grid(row=4, column=0, sticky="w", pady=4)
+        self.tpl_cb = ttk.Combobox(c4, textvariable=self.tpl_v, state="readonly", width=44)
+        self.tpl_cb.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=4)
+        self.tpl_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_template_selected("task"))
+
+        t_bw, t_bh = self._measure_uniform_btn_size(
+            ("Add Folder", "Verify / Save", "Mark Closed", "Reopen", "Send to Cline"),
+            min_w=116,
+            min_h=30,
+        )
+        self._task_ai_row = ttk.Frame(c4)
+        ttk.Label(self._task_ai_row, text="Describe Item:", font=("Segoe UI", 8, "bold")).pack(side="left")
+        w_t_gen, self.task_ai_gen_btn = self._make_fixed_action_btn(
+            self._task_ai_row, "Generate Template", lambda: self._run_ai_template("task"), px_w=t_bw, px_h=t_bh,
+        )
+        w_t_gen.pack(side="right", padx=(6, 0))
+        ttk.Checkbutton(self._task_ai_row, text="Save", variable=self.task_ai_save_v).pack(side="right", padx=(6, 0))
+        ttk.Entry(self._task_ai_row, textvariable=self.task_ai_desc_v, width=36).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self._task_ai_status_lbl = ttk.Label(c4, textvariable=self.task_ai_status_v, font=("Segoe UI", 8))
+
+        self._build_task_card_body(c4, col0_w=col0_w, btn_w=t_bw, btn_h=t_bh)
+
+    def _build_task_card_body(self, c4: ttk.LabelFrame, *, col0_w: int = 180, btn_w: int = 140, btn_h: int = 34) -> None:
+        self._mk_wrapped_caption(c4, "Details / Description:").grid(row=7, column=0, sticky="nw", pady=5)
+        desc_wrap = ttk.Frame(c4)
+        desc_wrap.grid(row=7, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=5)
+        desc_wrap.columnconfigure(0, weight=1)
+        desc_wrap.rowconfigure(0, weight=1)
+        self.task_desc_txt = tk.Text(
+            desc_wrap, height=3, wrap="word", font=("Segoe UI", 9),
+            bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken",
+        )
+        desc_sb = ttk.Scrollbar(desc_wrap, orient="vertical", command=self.task_desc_txt.yview)
+        self.task_desc_txt.configure(yscrollcommand=desc_sb.set)
+        self.task_desc_txt.grid(row=0, column=0, sticky="nsew")
+        desc_sb.grid(row=0, column=1, sticky="ns")
+        self.task_desc_txt.bind("<KeyRelease>", lambda _e: self._mark_dirty("task"))
+
+        self._task_fields_frame = ttk.Frame(c4)
+        self._task_fields_frame.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(2, 2))
+        self._task_fields_frame.columnconfigure(0, minsize=col0_w)
+        self._task_fields_frame.columnconfigure(1, weight=1)
+
+        self._mk_wrapped_caption(c4, "Notes / Comments:").grid(row=9, column=0, sticky="nw", pady=5)
+        notes_wrap = ttk.Frame(c4)
+        notes_wrap.grid(row=9, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=5)
+        notes_wrap.columnconfigure(0, weight=1)
+        notes_wrap.rowconfigure(0, weight=1)
+        self.task_notes_txt = tk.Text(
+            notes_wrap, height=2, wrap="word", font=("Segoe UI", 9),
+            bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken",
+        )
+        notes_sb = ttk.Scrollbar(notes_wrap, orient="vertical", command=self.task_notes_txt.yview)
+        self.task_notes_txt.configure(yscrollcommand=notes_sb.set)
+        self.task_notes_txt.grid(row=0, column=0, sticky="nsew")
+        notes_sb.grid(row=0, column=1, sticky="ns")
+        self.task_notes_txt.bind("<KeyRelease>", lambda _e: self._mark_dirty("task"))
+
+        self._mk_wrapped_caption(c4, "Attached Folders:").grid(row=10, column=0, sticky="w", pady=5)
+        tf_row = ttk.Frame(c4)
+        tf_row.grid(row=10, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=5)
+        w_add_fld, self.task_add_folder_btn = self._make_fixed_action_btn(
+            tf_row, "Add Folder", lambda: self._append_folder_to(self.tf_v, "Add Folder", "task"), px_w=btn_w, px_h=btn_h,
+        )
+        w_add_fld.pack(side="right", padx=(8, 0))
+        self.task_folders_ent = ttk.Entry(tf_row, textvariable=self.tf_v, width=42)
+        self.task_folders_ent.pack(side="left", fill="x", expand=True)
+
+        foot = ttk.Frame(c4)
+        foot.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        w_send, self.send_to_cline_btn = self._make_fixed_action_btn(foot, "Send to Cline", self._send_active_task_to_cline, px_w=btn_w, px_h=btn_h, accent=True)
+        w_send.pack(side="right")
+        w_close, self.task_close_reopen_btn = self._make_fixed_action_btn(foot, "Mark Closed", self._toggle_task_closed, px_w=btn_w, px_h=btn_h)
+        w_close.pack(side="right", padx=(0, 6))
+        w_save, self.verify_task_btn = self._make_fixed_action_btn(foot, "Verify / Save", self._verify_save_task, px_w=btn_w, px_h=btn_h)
+        w_save.pack(side="right", padx=(0, 6))
+        badge = tk.Label(foot, text="Not Verified", bg=PANE_EN_BG, fg=BRAG_HEX["amber"], font=("Segoe UI", 8, "bold"), anchor="w")
+        badge.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._badge_lbls["task"] = badge
+        self.task_action_btn_wraps: list[tk.Frame] = [w_add_fld, w_save, w_close, w_send]
+        self.t_type_v.trace_add("write", lambda *_a: self._sync_task_card_header())
+        self._refresh_panel_badge("task")
+        self._sync_templates_for_context()
+        self._sync_task_card_header()
+
+    # --- Sequential Pane Lock & Shading Helpers (i: LLM -> ii: Workspace -> iii: Project -> Task) ---
+    @staticmethod
+    def _set_subtree_enabled(widget: tk.Misc | None, enabled: bool) -> None:
+        if widget is None or not widget.winfo_exists():
+            return
+        prefix = "EnabledPane" if enabled else "DisabledPane"
+        bg_hex = PANE_EN_BG if enabled else PANE_DIS_BG
+        if isinstance(widget, ttk.LabelFrame):
+            try:
+                widget.configure(style=f"{prefix}.TLabelframe")
+            except tk.TclError:
+                pass
+        for ch in widget.winfo_children():
+            if isinstance(ch, ttk.Frame):
+                try:
+                    ch.configure(style=f"{prefix}.TFrame")
+                except tk.TclError:
+                    pass
+            elif isinstance(ch, ttk.Label):
+                try:
+                    ch.configure(style=f"{prefix}.TLabel")
+                except tk.TclError:
+                    pass
+            elif isinstance(ch, ttk.Checkbutton):
+                try:
+                    ch.configure(style=f"{prefix}.TCheckbutton")
+                except tk.TclError:
+                    pass
+            elif isinstance(ch, tk.Label) and not getattr(ch, "_keep_bg", False):
+                try:
+                    ch.configure(bg=bg_hex)
+                except tk.TclError:
+                    pass
+            if isinstance(ch, (ttk.Entry, ttk.Combobox, ttk.Button, ttk.Checkbutton, tk.Entry, tk.Text, tk.Button)):
+                if not hasattr(ch, "_enabled_state"):
+                    cur_st = str(ch.cget("state"))
+                    ch._enabled_state = "readonly" if cur_st == "readonly" else "normal"
+                try:
+                    ch.configure(state=(ch._enabled_state if enabled else "disabled"))
+                    if isinstance(ch, tk.Text):
+                        ch.configure(bg=("#ffffff" if enabled else "#e8e8e8"), fg=(PANE_EN_FG if enabled else PANE_DIS_FG))
+                except tk.TclError:
+                    pass
+            SharedConsoleSetupForm._set_subtree_enabled(ch, enabled)
+
+    def _sync_panel_locks(self) -> None:
+        # Keep all four panels usable and NEVER overwrite an explicit red validation error or green save confirmation!
+        self._set_subtree_enabled(getattr(self, "_llm_card", None), True)
+        self._set_subtree_enabled(getattr(self, "_ws_card", None), True)
+        self._set_subtree_enabled(getattr(self, "_proj_card", None), True)
+        self._set_subtree_enabled(getattr(self, "_task_card", None), True)
+
+        for key in ("llm", "workspace", "project", "task"):
+            if self._panel_errors.get(key):
+                self._set_panel_badge(key, self._panel_errors[key], "red")
+            elif self.verified.get(key):
+                self._set_panel_badge(key, self._panel_success.get(key) or "Verified & Saved", "green")
+            else:
+                self._set_panel_badge(key, "Not Verified — click Verify / Save", "amber")
+
+    # --- Workspace Services Dropdown + Other (Name/Description + Port) & Folders ---
+    def _set_this_pc(self) -> None:
+        self.wn_v.set("localhost")
+        self.wh_v.set("127.0.0.1")
+        self.wo_v.set(self._detect_os())
+        self.wp_v.set("local")
+        self.wpt_v.set("0")
+        self._on_workspace_os_change()
+
+    def _on_workspace_os_change(self, *_a) -> None:
+        self._refresh_service_dropdown()
+        self._sync_templates_for_context()
+        self._mark_dirty("workspace")
+
+    def _on_project_type_change(self, *_a) -> None:
+        self._refresh_service_dropdown()
+        self._sync_templates_for_context()
+        self._mark_dirty("project")
+        self._mark_dirty("task")
+
+    def _refresh_service_dropdown(self) -> None:
+        labels, mapping = hpb.service_display_options(self.pt_v.get(), self.wo_v.get())
+        self._svc_map = mapping
+        self.svc_cb.configure(values=labels)
+        if self.svc_choice_v.get() not in labels and labels:
+            self.svc_choice_v.set(labels[0])
+        self._on_service_combo_change()
+
+    def _on_service_combo_change(self, *_a) -> None:
+        if self.svc_choice_v.get() == hpb.OTHER_SERVICE_OPTION:
+            if not self._other_svc_row.winfo_manager():
+                self._other_svc_row.pack(fill="x", pady=(3, 0), before=self._svc_list_frame)
+        else:
+            if self._other_svc_row.winfo_manager():
+                self._other_svc_row.pack_forget()
+
+    def _add_selected_service(self) -> None:
+        choice = self.svc_choice_v.get().strip()
+        if choice == hpb.OTHER_SERVICE_OPTION:
+            raw_nm = self.other_svc_name_v.get().strip()
+            if not raw_nm:
+                self._set_panel_badge("workspace", "Enter a Service Name / Brief Description for Other.", "red")
+                return
+            try:
+                p_int = max(0, min(65535, int((self.other_svc_port_v.get() or "0").strip())))
+            except ValueError:
+                self._set_panel_badge("workspace", "Service Port must be a number (0-65535).", "red")
+                return
+            if " - " in raw_nm:
+                nm, desc = [x.strip() for x in raw_nm.split(" - ", 1)]
+            elif ":" in raw_nm and not raw_nm.lower().startswith("http"):
+                nm, desc = [x.strip() for x in raw_nm.split(":", 1)]
+            else:
+                nm, desc = raw_nm, ""
+            entry = {"name": nm, "description": desc, "port": p_int}
+            self.other_svc_name_v.set("")
+            self.other_svc_port_v.set("0")
+        else:
+            cat = self._svc_map.get(choice)
+            if not cat:
+                return
+            entry = {"name": cat["name"], "description": cat.get("description", ""), "port": int(cat.get("port") or 0)}
+        key = (entry["name"].lower(), int(entry["port"]))
+        if not any((s["name"].lower(), int(s.get("port") or 0)) == key for s in self._services):
+            self._services.append(entry)
+        self._render_services_list()
+        self._mark_dirty("workspace")
+        self.refresh_hierarchy_tree(select_id="workspace")
+
+    def _remove_service(self, idx: int) -> None:
+        if 0 <= idx < len(self._services):
+            self._services.pop(idx)
+            self._render_services_list()
+            self._mark_dirty("workspace")
+            self.refresh_hierarchy_tree(select_id="workspace")
+
+    def _render_services_list(self) -> None:
+        for ch in self._svc_list_frame.winfo_children():
+            ch.destroy()
+        if not self._services:
+            ttk.Label(self._svc_list_frame, text="No services attached yet — pick a Service above and click Add Service.", font=("Segoe UI", 8)).pack(anchor="w")
+            return
+        for idx, svc in enumerate(self._services):
+            row = ttk.Frame(self._svc_list_frame)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=f"• {hpb.format_service_entry(svc)}", font=("Segoe UI", 8)).pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="Remove", command=lambda i=idx: self._remove_service(i), width=8).pack(side="right")
+        if not self._loading:
+            self._sync_panel_locks()
+
+    def _append_folder_to(self, var: tk.StringVar, title: str, panel_key: str) -> None:
+        d = filedialog.askdirectory(parent=self._app, title=title)
+        if d:
+            cur = [x.strip() for x in var.get().split(";") if x.strip()]
+            if d not in cur:
+                cur.append(d)
+            var.set("; ".join(cur))
+            self._mark_dirty(panel_key)
+            self.refresh_hierarchy_tree(select_id=panel_key)
+
+    def _pick_project_dir(self) -> None:
+        d = filedialog.askdirectory(parent=self._app, title="Select Project Folder", initialdir=self.pd_v.get() or str(self._app_root))
+        if d:
+            self.pd_v.set(d)
+            if not self.pn_v.get().strip():
+                self.pn_v.set(Path(d).name)
+            self._mark_dirty("project")
+
+    # --- OS-Aware Project & Task Templates + Dynamic Fields ---
+    def _sync_templates_for_context(self) -> None:
+        pt = self.pt_v.get().strip() or "IT Services"
+        wos = self.wo_v.get().strip()
+        for kind in ("project", "task"):
+            plist = hpb.list_playbooks(platform=pt, entity_type=kind, workspace_os=wos, app_root=self._app_root)
+            tmap = {p["title"]: p for p in plist}
+            if kind == "project":
+                default_tpl = plist[0]["title"] if plist else hpb.AI_GENERATE_OPTION
+                names = sorted(tmap.keys(), key=lambda s: s.lower()) + [hpb.AI_GENERATE_OPTION]
+                self._proj_tpl_map = tmap
+                self.ptpl_cb.configure(values=names)
+                if self.ptpl_v.get() not in names:
+                    self.ptpl_v.set(default_tpl if default_tpl in names else names[0])
+                self._on_template_selected("project")
+            else:
+                names = [STANDARD_ITEM_TEMPLATE] + sorted(tmap.keys(), key=lambda s: s.lower()) + [hpb.AI_GENERATE_OPTION]
+                self._task_tpl_map = tmap
+                self.tpl_cb.configure(values=names)
+                if self.tpl_v.get() not in names:
+                    self.tpl_v.set(STANDARD_ITEM_TEMPLATE)
+                self._on_template_selected("task")
+
+    def _on_template_selected(self, kind: str) -> None:
+        is_proj = kind == "project"
+        choice = self.ptpl_v.get() if is_proj else self.tpl_v.get()
+        ai_row = self._proj_ai_row if is_proj else self._task_ai_row
+        st_lbl = self._proj_ai_status_lbl if is_proj else self._task_ai_status_lbl
+        if choice == hpb.AI_GENERATE_OPTION:
+            ai_row.grid(row=(3 if is_proj else 5), column=0, columnspan=4, sticky="ew", pady=(4, 0))
+            st_lbl.grid(row=(4 if is_proj else 6), column=0, columnspan=4, sticky="w", pady=(1, 0))
+            tpl = self._active_proj_tpl if is_proj else self._active_task_tpl
+            self._render_template_fields(kind, tpl if (tpl and tpl.get("is_ai_generated")) else None)
+        elif (not is_proj) and choice == STANDARD_ITEM_TEMPLATE:
+            ai_row.grid_forget()
+            st_lbl.grid_forget()
+            self._active_task_tpl = None
+            self._render_template_fields("task", None)
+        else:
+            ai_row.grid_forget()
+            st_lbl.grid_forget()
+            tpl = (self._proj_tpl_map if is_proj else self._task_tpl_map).get(choice)
+            if is_proj:
+                self._active_proj_tpl = tpl
+            else:
+                self._active_task_tpl = tpl
+            self._render_template_fields(kind, tpl)
+        if not self._loading:
+            self._mark_dirty(kind)
+
+    def _render_template_fields(self, kind: str, tpl: dict[str, Any] | None) -> None:
+        is_proj = kind == "project"
+        frame = self._proj_fields_frame if is_proj else self._task_fields_frame
+        saved = self._proj_saved_values if is_proj else self._task_saved_values
+        store = self._proj_field_widgets if is_proj else self._task_field_widgets
+        for ch in frame.winfo_children():
+            ch.destroy()
+        store.clear()
+        if not tpl:
+            if is_proj or self.tpl_v.get() == hpb.AI_GENERATE_OPTION:
+                ttk.Label(
+                    frame,
+                    text="Describe your requirements above and click 'Generate Template' so AI constructs structured fields.",
+                    font=("Segoe UI", 8),
+                ).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
+            return
+
+        pt = self.pt_v.get().strip() or "IT Services"
+        pdir_now = self.pd_v.get().strip()
+        row_pad = 8 if is_proj else 5
+        fields = list(tpl.get("fields") or [])
+        if is_proj:
+            # Place single-line fields cleanly in a 2-column (4-track) grid; span multi-line text fields across cols 1..3
+            compact_fields: list[dict[str, Any]] = []
+            text_fields: list[dict[str, Any]] = []
+            for f in fields:
+                k_f = str(f.get("key") or "")
+                fk = str(f.get("kind") or "entry").lower()
+                if fk == "text" and k_f not in ("runtime", "test_gate"):
+                    text_fields.append(f)
+                else:
+                    compact_fields.append(f)
+            ordered: list[tuple[dict[str, Any], int, int, int]] = []
+            grid_r = 0
+            for idx_c, f in enumerate(compact_fields):
+                col_pair = (idx_c % 2) * 2
+                if idx_c > 0 and col_pair == 0:
+                    grid_r += 1
+                ordered.append((f, grid_r, col_pair, 1))
+            if compact_fields:
+                grid_r += 1
+            for f in text_fields:
+                ordered.append((f, grid_r, 0, 3))
+                grid_r += 1
+        else:
+            ordered = [(f, r_i, 0, 1) for r_i, f in enumerate(fields)]
+
+        for r_idx, (f, g_row, g_col, g_span) in enumerate(ordered):
+            key = str(f.get("key") or f"f{r_idx}")
+            cap = str(f.get("caption") or key.title()) + (" *:" if f.get("required") else ":")
+            self._mk_wrapped_caption(frame, cap).grid(row=g_row, column=g_col, sticky="nw", pady=row_pad)
+            val = saved.get(key) if key in saved else str(f.get("default") or "")
+            fkind = str(f.get("kind") or "entry").lower()
+            opts = sorted(list(f.get("options") or []), key=lambda s: str(s).lower())
+            if key == "runtime":
+                fkind = "combo"
+                opts = hpb.get_available_runtimes_for_platform(pt, app_root=self._app_root)
+            elif key == "test_gate":
+                fkind = "combo"
+                opts = hpb.get_available_test_commands_for_platform(pt, app_root=self._app_root, project_dir=pdir_now or None)
+
+            val_padx = (8, 18) if (is_proj and g_col == 0 and g_span == 1) else (8, 0)
+            if fkind == "combo" and opts:
+                if val and val not in opts:
+                    opts = sorted(opts + [val], key=lambda s: str(s).lower())
+                var = tk.StringVar(value=val if val in opts else opts[0])
+                w = ttk.Combobox(frame, textvariable=var, values=opts, state="readonly", width=26 if g_span == 1 else 48)
+                w.grid(row=g_row, column=g_col + 1, columnspan=g_span, sticky="ew", padx=val_padx, pady=row_pad)
+                var.trace_add("write", lambda *_a, k=kind: self._mark_dirty(k))
+                store[key] = (f, var)
+            elif fkind == "text":
+                t_wrap = ttk.Frame(frame)
+                expand_row = is_proj and key == "objective"
+                t_wrap.grid(row=g_row, column=g_col + 1, columnspan=g_span, sticky=("nsew" if expand_row else "ew"), padx=val_padx, pady=row_pad)
+                if expand_row:
+                    frame.rowconfigure(g_row, weight=1)
+                t_wrap.columnconfigure(0, weight=1)
+                t_wrap.rowconfigure(0, weight=1)
+                h_lines = 5 if expand_row else 3
+                w = tk.Text(
+                    t_wrap, height=h_lines, wrap="word", font=("Segoe UI", 9),
+                    bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken",
+                )
+                tsb = ttk.Scrollbar(t_wrap, orient="vertical", command=w.yview)
+                w.configure(yscrollcommand=tsb.set)
+                w.grid(row=0, column=0, sticky="nsew")
+                tsb.grid(row=0, column=1, sticky="ns")
+                if val:
+                    w.insert("1.0", val)
+                w.bind("<KeyRelease>", lambda _e, k=kind: self._mark_dirty(k))
+                store[key] = (f, w)
+            else:
+                var = tk.StringVar(value=val)
+                w = ttk.Entry(frame, textvariable=var, width=26 if g_span == 1 else 48)
+                w.grid(row=g_row, column=g_col + 1, columnspan=g_span, sticky="ew", padx=val_padx, pady=row_pad)
+                var.trace_add("write", lambda *_a, k=kind: self._mark_dirty(k))
+                store[key] = (f, var)
+        if not self._loading:
+            self._sync_panel_locks()
+
+    def get_template_values(self, kind: str) -> dict[str, str]:
+        store = self._proj_field_widgets if kind == "project" else self._task_field_widgets
+        out: dict[str, str] = {}
+        for key, (_f, w) in store.items():
+            if isinstance(w, tk.StringVar):
+                out[key] = w.get().strip()
+            elif isinstance(w, tk.Text):
+                out[key] = w.get("1.0", "end-1c").strip()
+        return out
+
+    def set_template_field_value(self, kind: str, key: str, value: str) -> None:
+        store = self._proj_field_widgets if kind == "project" else self._task_field_widgets
+        if key not in store:
+            return
+        _f, w = store[key]
+        if isinstance(w, tk.StringVar):
+            w.set(value)
+        elif isinstance(w, tk.Text):
+            w.delete("1.0", "end")
+            w.insert("1.0", value)
+        self._mark_dirty(kind)
+
+    def _run_ai_template(self, kind: str, *, synchronous: bool = False) -> dict[str, Any] | None:
+        is_proj = kind == "project"
+        desc = (self.proj_ai_desc_v if is_proj else self.task_ai_desc_v).get().strip()
+        st_var = self.proj_ai_status_v if is_proj else self.task_ai_status_v
+        btn = self.proj_ai_gen_btn if is_proj else self.task_ai_gen_btn
+        save_flag = bool((self.proj_ai_save_v if is_proj else self.task_ai_save_v).get())
+        llm_cfg = {"provider": self.pv.get().strip() or "openai", "base_url": self.uv.get().strip(), "model": self.mv.get().strip()}
+        api_key = self.kv.get().strip()
+        pt = self.pt_v.get().strip() or "IT Services"
+        wos = self.wo_v.get().strip() or self._detect_os()
+        svcs = list(self._services)
+
+        st_var.set("Generating structured template via verified LLM...")
+        btn.configure(state="disabled")
+
+        def _apply(res: dict[str, Any]) -> None:
+            if not self.winfo_exists():
+                return
+            btn.configure(state="normal")
+            tpl = res["template"]
+            if save_flag:
+                try:
+                    tpl = hpb.save_custom_template(tpl, app_root=self._app_root)
+                except Exception:
+                    pass
+            if is_proj:
+                self._active_proj_tpl = tpl
+                self._proj_tpl_map[tpl["title"]] = tpl
+            else:
+                self._active_task_tpl = tpl
+                self._task_tpl_map[tpl["title"]] = tpl
+            self._render_template_fields(kind, tpl)
+            st_var.set(res.get("message", "Template ready."))
+            self._mark_dirty(kind)
+
+        def _work() -> dict[str, Any]:
+            return hpb.generate_ai_template(
+                llm_cfg=llm_cfg, api_key=api_key, entity_type=kind,
+                project_type=pt, workspace_os=wos, services=svcs, user_description=desc,
+            )
+
+        if synchronous:
+            res = _work()
+            _apply(res)
+            return res
+
+        def _bg() -> None:
+            res = _work()
+            try:
+                self._app.after(0, lambda r=res: _apply(r))
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return None
+
+    # --- LLM Model Auto-Refresh ---
+    def _refresh_models_now(self) -> None:
+        self._fetch_gen += 1
+        my_gen = self._fetch_gen
+        p_val, u_val, k_val = self.pv.get().strip(), self.uv.get().strip(), self.kv.get().strip()
+        self.mst_v.set("Fetching available models...")
+
+        def _bg() -> None:
+            _ok, mdls, msg = self._fetch_models(p_val, u_val, k_val, timeout=4.0)
+
+            def _apply() -> None:
+                if my_gen != self._fetch_gen or not self.winfo_exists():
+                    return
+                if mdls:
+                    self.llm_model_cb.configure(values=mdls)
+                    cur_m = self.mv.get().strip()
+                    if not cur_m or cur_m not in mdls:
+                        prev_l = self._loading
+                        self._loading = True
+                        try:
+                            self.mv.set(mdls[0])
+                        finally:
+                            self._loading = prev_l
+                self.mst_v.set(msg)
+                if _ok and mdls and self.mv.get().strip() in mdls and not self.verified.get("llm"):
+                    if callable(getattr(self._app, "_on_live_llm_detected", None)):
+                        self._app._on_live_llm_detected(self.pv.get().strip(), self.uv.get().strip(), self.mv.get().strip())
+
+            try:
+                self._app.after(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _schedule_refresh(self, *_a) -> None:
+        if self._debounce_id:
+            try:
+                self._app.after_cancel(self._debounce_id)
+            except Exception:
+                pass
+        self._debounce_id = self._app.after(450, self._refresh_models_now)
+
+    def _pick_best_local(self) -> None:
+        best = self._pick_best(self._app_root)
+        if best:
+            self.pv.set("openai")
+            self.uv.set(best["base_url"])
+            self.mv.set(best["model"])
+            self.mst_v.set(best["reason"])
+        else:
+            self.mst_v.set("No .gguf models found in .\\LocalLLM\\models.")
+
+    # --- Per-Object Verification, Save & Gate ---
+    def _set_panel_badge(self, key: str, text: str, color: str) -> None:
+        lbl = self._badge_lbls.get(key)
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text=text, fg=BRAG_HEX.get(color, "#000000"))
+
+    def _refresh_panel_badge(self, key: str) -> None:
+        if self.verified.get(key):
+            self._set_panel_badge(key, "Verified & Saved", "green")
+        else:
+            self._set_panel_badge(key, "Not Verified — click Verify / Save", "amber")
+
+    def _mark_dirty(self, key: str) -> None:
+        if self._loading:
+            return
+        self._panel_errors.pop(key, None)
+        self._panel_success.pop(key, None)
+        if self.verified.get(key):
+            self.verified[key] = False
+        self._refresh_panel_badge(key)
+        self._update_gate_state()
+
+    def _split_folders(self, raw: str) -> list[str]:
+        out: list[str] = []
+        for x in (raw or "").split(";"):
+            p = x.strip()
+            if p and p not in out:
+                out.append(p)
+        return out
+
+    def _validate_template_fields(self, kind: str) -> tuple[bool, str, dict[str, str]]:
+        tpl = self._active_proj_tpl if kind == "project" else self._active_task_tpl
+        vals = self.get_template_values(kind)
+        missing: list[str] = []
+        if tpl:
+            for f in (tpl.get("fields") or []):
+                if f.get("required") and not vals.get(str(f.get("key") or "")):
+                    missing.append(str(f.get("caption") or f.get("key")))
+        if missing:
+            return False, f"Missing required template field(s): {', '.join(missing)}", vals
+        return True, "", vals
+
+    def _report_panel_validation(self, key: str, ok: bool, msg: str) -> bool:
+        """Persist and display unmistakable red validation error or green save confirmation."""
+        if ok:
+            self._panel_errors.pop(key, None)
+            self._panel_success[key] = msg or "Verified & Saved"
+            self.verified[key] = True
+            self._set_panel_badge(key, self._panel_success[key], "green")
+        else:
+            self._panel_success.pop(key, None)
+            self._panel_errors[key] = msg or "Validation failed — check required fields marked *."
+            self.verified[key] = False
+            self._set_panel_badge(key, self._panel_errors[key], "red")
+        if hasattr(self._app, "help_var"):
+            try:
+                self._app.help_var.set(self._panel_success.get(key) if ok else self._panel_errors.get(key, ""))
+            except Exception:
+                pass
+        self._update_gate_state()
+        return bool(ok)
+
+    def _verify_save_llm(self) -> bool:
+        prov = self.pv.get().strip().lower() or "openai"
+        url = self.uv.get().strip()
+        mdl = self.mv.get().strip()
+        key = self.kv.get().strip()
+        if not mdl:
+            return self._report_panel_validation("llm", False, "Cannot save — LLM Model is required.")
+        if prov == "gemini" and not key:
+            return self._report_panel_validation("llm", False, "Cannot save — Gemini API Key is required.")
+        if prov != "gemini" and not url:
+            return self._report_panel_validation("llm", False, "Cannot save — Base URL is required.")
+
+        llm_data = {"provider": prov, "base_url": url, "model": mdl}
+        try:
+            if self._on_verify_llm is not None:
+                ok, msg = self._on_verify_llm(llm_data, key)
+            else:
+                ok_p, mdls, pmsg = self._fetch_models(prov, url, key, timeout=3.5)
+                if not ok_p:
+                    ok, msg = False, pmsg
+                elif mdls and mdl not in mdls:
+                    ok, msg = False, f"Model '{mdl}' not reported by server ({len(mdls)} available)."
+                else:
+                    ok, msg = True, f"Verified & Saved ({prov} / {mdl})"
+        except Exception as ex:
+            ok, msg = False, f"LLM verification failed: {ex}"
+        res = self._report_panel_validation("llm", bool(ok), msg)
+        if res and self._selected_node_id == "llm":
+            self.select_node("project" if self.verified.get("workspace") else "workspace")
+        return res
+
+    def _verify_save_workspace(self) -> bool:
+        nm = self.wn_v.get().strip()
+        host = self.wh_v.get().strip()
+        os_t = self.wo_v.get().strip() or self._detect_os()
+        missing: list[str] = []
+        if not nm:
+            missing.append("Workspace Name")
+        if not host:
+            missing.append("Host / IP")
+        if missing:
+            return self._report_panel_validation("workspace", False, f"Cannot save — missing required field(s): {', '.join(missing)}.")
+        try:
+            p_int = max(0, min(65535, int((self.wpt_v.get() or "0").strip())))
+        except ValueError:
+            return self._report_panel_validation("workspace", False, "Invalid Port: must be a whole number between 0 and 65535.")
+        ws_data = {
+            "name": nm, "host": host, "os_type": os_t, "protocol": self.wp_v.get().strip() or "local",
+            "port": p_int, "url": self.wu_v.get().strip(),
+            "services": list(self._services),
+            "folders": self._split_folders(self.wf_v.get()),
+        }
+        try:
+            if self._on_verify_workspace is not None:
+                ok, msg = self._on_verify_workspace(ws_data)
+            else:
+                ok, msg = True, f"Verified & Saved ({nm} / {os_t})"
+        except Exception as ex:
+            ok, msg = False, f"Workspace save failed: {ex}"
+        return self._report_panel_validation("workspace", bool(ok), msg)
+
+    def _verify_save_project(self) -> bool:
+        pname = self.pn_v.get().strip()
+        pdir = self.pd_v.get().strip()
+        ptype = self.pt_v.get().strip() or "IT Services"
+        problems: list[str] = []
+        if not pname:
+            problems.append("Project Name")
+        if not pdir:
+            problems.append("Project Folder")
+        ok_f, err_f, vals = self._validate_template_fields("project")
+        if problems:
+            extra = f" ({err_f})" if (not ok_f and err_f) else ""
+            return self._report_panel_validation(
+                "project", False, f"Cannot save — missing required field(s): {', '.join(problems)}{extra}.",
+            )
+        if not ok_f:
+            return self._report_panel_validation("project", False, f"Cannot save — {err_f}.")
+        self._proj_saved_values = dict(vals)
+        extra_f = self._split_folders(self.pf_extra_v.get())
+        tpl = self._active_proj_tpl
+        proj_data = {
+            "name": pname, "project_type": ptype, "folder": pdir, "extra_folders": extra_f,
+            "github_repo_url": self.pg_url_v.get().strip(),
+            "github_local_dir": self.pg_dir_v.get().strip(),
+            "template_id": str((tpl or {}).get("id") or ""),
+            "template_title": str((tpl or {}).get("title") or self.ptpl_v.get().strip()),
+            "template": tpl, "fields": vals,
+            "workspace": {
+                "name": self.wn_v.get().strip(), "host": self.wh_v.get().strip(),
+                "os_type": self.wo_v.get().strip(), "services": list(self._services),
+            },
+        }
+        try:
+            if self._on_verify_project is not None:
+                ok, msg = self._on_verify_project(proj_data)
+            else:
+                proj.create_project(pdir, ptype, project_name=pname)
+                ok, msg = True, f"Verified & Saved ({pname} / {ptype})"
+        except Exception as ex:
+            ok, msg = False, f"Project save failed: {ex}"
+        return self._report_panel_validation("project", bool(ok), msg)
+
+    def _collect_task_form_payload(self) -> dict[str, Any]:
+        """Collect all current unified Task / Error / Enhancement form values into a clean dict."""
+        vals = self.get_template_values("task")
+        desc = self.task_desc_txt.get("1.0", "end-1c").strip() if hasattr(self, "task_desc_txt") else ""
+        notes = self.task_notes_txt.get("1.0", "end-1c").strip() if hasattr(self, "task_notes_txt") else ""
+        tpl = self._active_task_tpl
+        pctx = dict(self._task_parent_ctx or {"kind": "project", "iid": "project", "label": self.pn_v.get().strip() or "Project"})
+        existing = next((t for t in self._tasks if self._active_task_uid and t.get("uid") == self._active_task_uid), None)
+        item_type = self.t_type_v.get().strip() or "Task"
+        if item_type not in WORK_ITEM_TYPES:
+            item_type = "Task"
+        return {
+            "uid": self._active_task_uid,
+            "db_id": existing.get("db_id") if existing else None,
+            "enh_id": existing.get("enh_id") if existing else None,
+            "task_dir": str(existing.get("task_dir") or "") if existing else "",
+            "item_type": item_type,
+            "priority": self.t_prio_v.get().strip() or "Medium",
+            "status": self.t_status_v.get().strip() or "Open",
+            "app_area": self.t_area_v.get().strip(),
+            "ui_element": self.t_elem_v.get().strip(),
+            "title": self.tt_v.get().strip(),
+            "description": desc,
+            "comments": notes,
+            "project_name": self.pn_v.get().strip() or (Path(self.pd_v.get().strip()).name if self.pd_v.get().strip() else ""),
+            "project_type": self.pt_v.get().strip() or "IT Services",
+            "project_folder": self.pd_v.get().strip(),
+            "workspace_name": self.wn_v.get().strip() or "localhost",
+            "parent_kind": pctx.get("kind", "project"),
+            "parent_iid": pctx.get("iid", "project"),
+            "parent_label": f"{str(pctx.get('kind') or 'project').title()} '{pctx.get('label') or 'Project'}'",
+            "parent_task_id": pctx.get("db_id") if pctx.get("kind") == "task" else None,
+            "template_id": str((tpl or {}).get("id") or ""),
+            "template_title": str((tpl or {}).get("title") or ("" if self.tpl_v.get().strip() == STANDARD_ITEM_TEMPLATE else self.tpl_v.get().strip())),
+            "template": tpl,
+            "fields": vals,
+            "folders": self._split_folders(self.tf_v.get()),
+            "workspace": {
+                "name": self.wn_v.get().strip(), "host": self.wh_v.get().strip(),
+                "os_type": self.wo_v.get().strip(), "services": list(self._services),
+            },
+        }
+
+    def _toggle_task_closed(self) -> bool:
+        """Mark the current Task / Error / Enhancement Closed (auto-stamping Closed date) or Reopen it."""
+        cur_st = self.t_status_v.get().strip() or "Open"
+        self.t_status_v.set("Open" if cur_st in ("Closed", "Completed") else "Closed")
+        self._sync_task_card_header()
+        return self._verify_save_task()
+
+    def _send_active_task_to_cline(self) -> dict[str, Any] | None:
+        """Save, export (.md + .json), enable Plan mode, switch to Cline view, and start processing automatically."""
+        if not self._verify_save_task():
+            return None
+        payload = self._collect_task_form_payload()
+        existing = next((t for t in self._tasks if self._active_task_uid and t.get("uid") == self._active_task_uid), None)
+        if existing:
+            payload["task_dir"] = str(existing.get("task_dir") or payload.get("task_dir") or "")
+            payload["created_date"] = str(existing.get("created_date") or "")
+            payload["actual_date"] = str(existing.get("actual_date") or "")
+        if callable(self._on_send_to_cline):
+            res = self._on_send_to_cline(payload)
+        else:
+            pdir = payload.get("project_folder") or str(self._app_root)
+            out_dir = Path(payload["task_dir"]) if payload.get("task_dir") else (Path(pdir) / "Tasks")
+            res = bk.export_work_item_for_cline(out_dir, payload)
+        self._last_sent_export = res
+        return res
+
+    def _verify_save_task(self) -> bool:
+        task_data = self._collect_task_form_payload()
+        title = task_data["title"]
+        pdir = task_data["project_folder"]
+        item_type = task_data["item_type"]
+        problems: list[str] = []
+        if not title:
+            problems.append("Title / Summary")
+        if not pdir:
+            problems.append("Project Folder (save Project Details first)")
+        ok_f, err_f, vals = self._validate_template_fields("task")
+        if problems:
+            extra = f" ({err_f})" if (not ok_f and err_f) else ""
+            return self._report_panel_validation(
+                "task", False, f"Cannot save — missing required field(s): {', '.join(problems)}{extra}.",
+            )
+        if not ok_f:
+            return self._report_panel_validation("task", False, f"Cannot save — {err_f}.")
+        self._task_saved_values = dict(vals)
+        self.tg_v.set(task_data["description"] or vals.get("objective") or vals.get("symptom") or vals.get("packages") or next(iter(vals.values()), ""))
+        self.ta_v.set(vals.get("acceptance") or "")
+        saved_meta: dict[str, Any] = {}
+        try:
+            if self._on_verify_task is not None:
+                ret = self._on_verify_task(task_data)
+                if isinstance(ret, tuple) and len(ret) >= 2:
+                    ok, msg = bool(ret[0]), str(ret[1])
+                    if len(ret) >= 3 and isinstance(ret[2], dict):
+                        saved_meta = dict(ret[2])
+                else:
+                    ok, msg = bool(ret), f"Verified & Saved {item_type} '{title}'"
+            else:
+                ok, msg = True, f"Verified & Saved {item_type} '{title}'"
+        except Exception as ex:
+            ok, msg = False, f"Save failed: {ex}"
+        if ok:
+            today_s = _dt.date.today().isoformat()
+            c_dt = str(saved_meta.get("created_date") or saved_meta.get("created_at") or today_s)
+            cl_dt = str(saved_meta.get("actual_date") or saved_meta.get("closed_at") or (today_s if task_data["status"] in ("Closed", "Completed") else ""))
+            self.t_dates_v.set(f"Created: {c_dt[:16]}  |  Closed: {cl_dt[:16] or '—'}")
+            target_uid = self._active_task_uid
+            existing = next((t for t in self._tasks if target_uid and t.get("uid") == target_uid), None)
+            rec_update = {
+                "title": title,
+                "item_type": item_type,
+                "priority": task_data["priority"],
+                "status": task_data["status"],
+                "app_area": task_data["app_area"],
+                "ui_element": task_data["ui_element"],
+                "description": task_data["description"],
+                "comments": task_data["comments"],
+                "created_date": c_dt,
+                "actual_date": cl_dt,
+                "template_title": task_data["template_title"],
+                "folders": list(task_data["folders"]),
+                "fields": dict(vals),
+                "hidden": False,
+            }
+            if saved_meta.get("id") is not None:
+                rec_update["db_id"] = saved_meta["id"]
+            if saved_meta.get("enh_id") is not None:
+                rec_update["enh_id"] = saved_meta["enh_id"]
+            if saved_meta.get("task_dir"):
+                rec_update["task_dir"] = str(saved_meta["task_dir"])
+            if existing is not None:
+                existing.update(rec_update)
+            else:
+                target_uid = f"task_{len(self._tasks)}_{int(_dt.datetime.now().timestamp())}"
+                new_rec = {
+                    "uid": target_uid,
+                    "db_id": saved_meta.get("id"),
+                    "enh_id": saved_meta.get("enh_id"),
+                    "parent_kind": task_data["parent_kind"],
+                    "parent_iid": task_data["parent_iid"],
+                    "parent_task_id": task_data["parent_task_id"],
+                    **rec_update,
+                }
+                self._tasks.append(new_rec)
+                self._active_task_uid = target_uid
+            self._creating_new_task = False
+            self._selected_node_id = target_uid
+            self._sync_task_card_header()
+        return self._report_panel_validation("task", bool(ok), msg)
+
+    def collect_missing(self) -> list[str]:
+        labels = (("llm", "LLM Server/Model"), ("workspace", "Workspace"), ("project", "Project"), ("task", "Task"))
+        return [lbl for k, lbl in labels if not self.verified.get(k)]
+
+    def can_open_cline(self) -> bool:
+        """Open in Cline is always available whenever at least one LLM is online."""
+        if self._is_llm_online_fn is not None:
+            try:
+                return bool(self._is_llm_online_fn())
+            except Exception:
+                pass
+        return bool(self.verified.get("llm"))
+
+    def _update_gate_state(self) -> None:
+        self._sync_panel_locks()
+        if not self._loading:
+            self.refresh_hierarchy_tree(select_id=self._selected_node_id)
+        miss = self.collect_missing()
+        ready = len(miss) == 0
+        can_open = self.can_open_cline()
+        if self.launch_cline_btn is not None:
+            try:
+                if self.launch_cline_btn.winfo_exists():
+                    if hasattr(self._app, "_set_btn_state"):
+                        self._app._set_btn_state(
+                            self.launch_cline_btn, "normal" if can_open else "disabled",
+                            tip=(
+                                "Open in Embedded Cline Console."
+                                if can_open else "Disabled: at least one LLM must be online to open in Cline."
+                            ),
+                        )
+                    elif hasattr(self._app, "_set_inline_btn"):
+                        self._app._set_inline_btn(self.launch_cline_btn, state=("normal" if can_open else "disabled"))
+                    else:
+                        self.launch_cline_btn.configure(state=("normal" if can_open else "disabled"))
+            except tk.TclError:
+                pass
+        if self._on_gate_change is not None:
+            try:
+                self._on_gate_change(ready, miss)
+            except Exception:
+                pass
+
+    def _open_cline_clicked(self) -> None:
+        if not self.can_open_cline():
+            self._update_gate_state()
+            return
+        self._on_open_cline()
+

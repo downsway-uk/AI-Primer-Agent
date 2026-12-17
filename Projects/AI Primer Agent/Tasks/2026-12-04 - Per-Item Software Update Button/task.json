@@ -1,0 +1,15 @@
+{
+  "title": "Per-Item Inline Update Button on Software Tab",
+  "created_date": "2026-12-04",
+  "status": "Completed",
+  "brag": "Blue",
+  "platform": "Python",
+  "agent": "Cline",
+  "summary": "Added a compact per-item inline Update button on System Administration -> Software shown only when an installed component has an available update, wired to single-item portable update, and verified 35/35 tests PASS.",
+  "verification": {
+    "unit": "4/4 PASS",
+    "integration": "26/26 PASS",
+    "system": "5/5 PASS (--offline-only)",
+    "total": "35/35 PASS"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "title": "Isolate Bundled Portable Cline, Unified Software Pane & Fix Stale Update Banner",
+  "created_date": "2026-12-04",
+  "status": "Completed",
+  "brag": "Blue",
+  "platform": "Python",
+  "agent": "Cline",
+  "summary": "Isolated bundled portable Cline 100% into <APP_ROOT>\\ClineData\\ driven strictly by the Hub's LLM 1 / routing ladder (completely ignoring VS Codium / system Cline and ~/.cline), combined the 3 Software panes into a single unified 'Portable Software & AI Tools' pane, and fixed stale post-Update badges/buttons so they clear immediately without restart. Verified 36/36 PASS.",
+  "verification": {
+    "unit": "4/4 PASS",
+    "integration": "27/27 PASS",
+    "system": "5/5 PASS (--offline-only)",
+    "total": "36/36 PASS"
+  }
+}

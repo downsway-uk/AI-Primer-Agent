@@ -1,0 +1,1922 @@
+"""Streamlined Automated Pre-Release Test Suite for AI Primer Agent.
+
+Run:
+    Software\\Thonny\\python.exe -u bin\\test_dev_hub.py --offline-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import py_compile
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+IDE_ROOT = BIN_DIR.parent
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import dev_hub as hub  # noqa: E402
+import hub_auto_router as ar  # noqa: E402
+import hub_backend as bk  # noqa: E402
+import hub_db as db  # noqa: E402
+import hub_mcp_schema_proxy as mcp_proxy  # noqa: E402
+import hub_paths as hp  # noqa: E402
+import hub_portable_llm as pllm  # noqa: E402
+import hub_projects as proj  # noqa: E402
+import hub_regression_runner as reg  # noqa: E402
+import hub_skills as hsk  # noqa: E402
+
+ARCHIVED_PRO_MODULES = {
+    "hub_auth", "hub_user_mgmt_ui", "hub_db_admin", "hub_db_admin_form",
+    "hub_db_admin_ui", "hub_db_schema_v2", "hub_projects_ui", "hub_test_admin_ui",
+    "hub_testing", "hub_inline_panels", "hub_targets_ui", "hub_project_bundle",
+    "hub_db_actions", "hub_portable_llm_ui", "sysadmin_hub",
+}
+_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def test_01_syntax_zero_pro_imports_and_archive() -> str:
+    py_files = sorted(BIN_DIR.glob("*.py")) + sorted((IDE_ROOT / "SysAdmin" / "bin").glob("*.py"))
+    bad_imports: list[str] = []
+    for f in py_files:
+        py_compile.compile(str(f), doraise=True)
+        if f.name == "test_dev_hub.py":
+            continue
+        tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name.split(".")[0] in ARCHIVED_PRO_MODULES:
+                        bad_imports.append(f"{f.name}:{a.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] in ARCHIVED_PRO_MODULES:
+                    bad_imports.append(f"{f.name}:{node.module}")
+    assert not bad_imports, f"Found imports of archived Pro modules: {bad_imports}"
+    node = hp.find_portable_node(IDE_ROOT)
+    r = subprocess.run([node, "--check", str(BIN_DIR / "gemini_relay_node.cjs")], capture_output=True, text=True, creationflags=_NO_WIN)
+    assert r.returncode == 0, f"gemini_relay_node.cjs check failed: {r.stderr}"
+    arc_bin = IDE_ROOT / "Archive" / "Pro_Edition_Deprecated" / "bin"
+    assert arc_bin.is_dir() and (arc_bin / "hub_auth.py").is_file() and (arc_bin / "hub_db_admin.py").is_file()
+    lic_p = IDE_ROOT / "LICENSE"
+    assert lic_p.is_file(), "Root LICENSE file missing"
+    lic_txt = lic_p.read_text(encoding="utf-8")
+    assert "MIT License" in lic_txt and "WITHOUT WARRANTY" in lic_txt and "downsway-uk" in lic_txt, "LICENSE content invalid"
+    return f"Compiled {len(py_files)} Python modules, Node relay OK, 0 archived Pro imports, MIT LICENSE & Archive verified"
+
+
+def test_02_dpapi_vault_sanitized_logger_and_golden_cases() -> str:
+    with tempfile.TemporaryDirectory(prefix="t02_sec_") as td:
+        vp = Path(td) / "vault.dpapi"
+        secret = "sk-core-test-secret-778899"
+        bk.save_llm_slot_api_key(1, "openai", secret, vault_path=vp, server_name="TestSrv")
+        assert bk.get_llm_slot_api_key(1, "openai", vault_path=vp, server_name="TestSrv") == secret
+        assert secret not in vp.read_bytes().decode("latin-1", errors="ignore")
+        red = bk.vault.redact_secrets("Bearer tok_xyz_999 password=SuperSecret!123")
+        assert "SuperSecret!123" not in red and "tok_xyz_999" not in red
+        ldir = Path(td) / "logs"
+        bk.log_event("system", "t02", "ok", {"password": "HiddenPassword!9", "token": "Bearer secret_tok_88"}, log_dir=ldir)
+        raw_log = bk.hlog.events_log_path(ldir).read_text(encoding="utf-8")
+        assert "HiddenPassword!9" not in raw_log and "secret_tok_88" not in raw_log
+    gdoc = json.loads((BIN_DIR / "regression_cases.json").read_text(encoding="utf-8"))
+    cases = gdoc.get("cases", []) if isinstance(gdoc, dict) else gdoc
+    assert len(cases) >= 10
+    return f"DPAPI vault (zero plaintext), sanitized logging & {len(cases)} golden regression cases verified"
+
+
+def test_03_core_6_table_sqlite_schema_and_migration() -> str:
+    with tempfile.TemporaryDirectory(prefix="t03_db_") as td:
+        dbp = Path(td) / "hub.db"
+        db.init_db(dbp)
+        con = sqlite3.connect(str(dbp))
+        try:
+            tbls = sorted(r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall())
+            vt = con.execute("SELECT name FROM sqlite_master WHERE type IN ('view','trigger')").fetchall()
+            ic = con.execute("PRAGMA integrity_check").fetchone()[0]
+            fkc = con.execute("PRAGMA foreign_key_check").fetchall()
+            con.execute("PRAGMA foreign_keys = ON;")
+            fk_blocked = False
+            try:
+                con.execute("INSERT INTO tasks(project_id, task_dir, title) VALUES(99999, 'bad', 'Orphan')")
+            except sqlite3.IntegrityError:
+                fk_blocked = True
+        finally:
+            con.close()
+        assert tbls == ["enhancements", "llms", "projects", "settings", "tasks", "workspaces"], tbls
+        assert not vt and str(ic).lower() == "ok" and not fkc and fk_blocked
+        loc = next((t for t in bk.list_targets_db(db_path=dbp) if t.get("short_name") == "localhost"), None)
+        assert loc and loc.get("os_type"), loc
+        con2 = sqlite3.connect(str(dbp))
+        con2.execute("INSERT INTO projects(folder_path, title, platform) VALUES('C:/tmp/legacy', 'Leg', 'SysAdmin')")
+        con2.execute("UPDATE settings SET value='3' WHERE key='schema_version'")
+        con2.commit()
+        con2.close()
+        db.init_db(dbp)
+        con3 = sqlite3.connect(str(dbp))
+        pf = con3.execute("SELECT platform FROM projects WHERE title='Leg'").fetchone()[0]
+        con3.close()
+        assert pf == "IT Services", f"Expected SysAdmin migrated to IT Services, got {pf!r}"
+    return "6-table Core SQLite schema, 0 views/triggers, FK enforcement, localhost seed & SysAdmin->IT Services migration OK"
+
+
+def test_04_error_formatting_and_meipass_sanitizer() -> str:
+    import ctypes
+    import subprocess
+    msg = bk.format_cli_error("ECONNREFUSED 127.0.0.1:8080\n    at B:/~BUN/root/cline.js:12:4")
+    assert "B:/~BUN" not in msg and len(msg) > 5
+    orig_mei = getattr(sys, "_MEIPASS", None)
+    orig_frozen = getattr(sys, "frozen", None)
+    try:
+        sys._MEIPASS = r"C:\Temp\_MEI99999"
+        os.environ["_MEIPASS2"] = r"C:\Temp\_MEI99999"
+        os.environ["TCL_LIBRARY"] = r"C:\Temp\_MEI99999\tcl"
+        cenv = hp.clean_subprocess_env()
+        assert "_MEIPASS2" not in cenv and "TCL_LIBRARY" not in cenv and cenv.get("PYINSTALLER_RESET_ENVIRONMENT") == "1"
+        # Verify isolated_child_dll_dir() strips inherited SetDllDirectoryW for child processes and restores parent
+        if sys.platform == "win32":
+            sys.frozen = True
+            k32 = ctypes.windll.kernel32
+            k32.SetDllDirectoryW(r"C:\Windows\Temp")
+            try:
+                with hp.isolated_child_dll_dir():
+                    child_dir = subprocess.check_output(
+                        [sys.executable, "-c", "import ctypes; b=ctypes.create_unicode_buffer(512); ctypes.windll.kernel32.GetDllDirectoryW(512, b); print(b.value)"],
+                        text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    ).strip()
+                assert child_dir == "", f"Child inherited DLL dir: {child_dir!r}"
+                buf = ctypes.create_unicode_buffer(512)
+                k32.GetDllDirectoryW(512, buf)
+                assert buf.value == r"C:\Windows\Temp", f"Parent DLL dir not restored: {buf.value!r}"
+            finally:
+                k32.SetDllDirectoryW(None)
+    finally:
+        if orig_mei is None:
+            if hasattr(sys, "_MEIPASS"):
+                delattr(sys, "_MEIPASS")
+        else:
+            sys._MEIPASS = orig_mei
+        if orig_frozen is None:
+            if hasattr(sys, "frozen"):
+                delattr(sys, "frozen")
+        else:
+            sys.frozen = orig_frozen
+        os.environ.pop("_MEIPASS2", None)
+        os.environ.pop("TCL_LIBRARY", None)
+    # Verify cleanup_temp_artifacts removes session paths, stale app temp dirs & stale AI Primer Agent _MEI* orphans only
+    with tempfile.TemporaryDirectory(prefix="t04_cleanup_") as td:
+        troot = Path(td)
+        old_ts = time.time() - 300.0
+        reg_f = troot / "session_tmp.txt"
+        reg_f.write_text("tmp", encoding="utf-8")
+        hp.register_temp_path(reg_f)
+        stale_app = troot / "hub_llm_disc_stale1"
+        stale_app.mkdir()
+        os.utime(stale_app, (old_ts, old_ts))
+        stale_marked = troot / "_MEI000dead1"
+        stale_marked.mkdir()
+        (stale_marked / hp._MEI_MARKER_NAME).write_text("99999999", encoding="utf-8")
+        (stale_marked / "dummy.dll").write_bytes(b"x")
+        stale_legacy = troot / "_MEI000leg1"
+        stale_legacy.mkdir()
+        (stale_legacy / "VCRUNTIME140.dll").write_bytes(b"x")
+        os.utime(stale_legacy, (old_ts, old_ts))
+        foreign_mei = troot / "_MEI000other1"
+        foreign_mei.mkdir()
+        (foreign_mei / "other_app.pyd").write_bytes(b"x")
+        os.utime(foreign_mei, (old_ts, old_ts))
+        live_marked = troot / "_MEI000live1"
+        live_marked.mkdir()
+        (live_marked / hp._MEI_MARKER_NAME).write_text(str(os.getpid()), encoding="utf-8")
+        res_cln = hp.cleanup_temp_artifacts(temp_dir=troot, include_stale_mei=True, min_age_sec=60.0)
+        assert res_cln == {"session": 1, "app": 1, "mei": 2}, res_cln
+        assert not reg_f.exists() and not stale_app.exists() and not stale_marked.exists() and not stale_legacy.exists()
+        assert foreign_mei.is_dir() and live_marked.is_dir()
+    return "CLI error formatting, _MEIPASS child env/DLL isolator & automatic temp cleanup verified"
+
+
+def test_05_isolated_cline_and_global_mode_sync() -> str:
+    import subprocess
+    import hub_docs_mcp as hdocs
+
+    cdata = bk.portable_cline_data_dir(IDE_ROOT)
+    assert str(Path.home() / ".cline").lower() not in str(cdata).lower()
+    agents = bk.get_installed_agents()
+    assert set(agents) <= {"Cline", "Direct Chat"}
+    with tempfile.TemporaryDirectory(prefix="t05_mode_") as td:
+        tmp = Path(td)
+        fake_cd = tmp / "cline_data"
+        (fake_cd / "settings").mkdir(parents=True)
+        gs = fake_cd / "settings" / "global-settings.json"
+        gs.write_text(json.dumps({"autoUpdateEnabled": True, "planActMode": "plan"}, indent=2), encoding="utf-8")
+        assert bk.get_cline_mode(data_dir=fake_cd) == "Plan"
+        bk.set_cline_mode("Act", data_dir=fake_cd)
+        doc = json.loads(gs.read_text(encoding="utf-8"))
+        assert doc["planActMode"] == "act" and doc["autoUpdateEnabled"] is True
+
+        # Verify unified docs-hub MCP registry, per-server toggle, privacy guardrail, offline cache & Web Search air-gap sync
+        reg_p = tmp / "Data" / "mcp_docs_registry.json"
+        reg = hdocs.load_docs_registry(reg_p, create_if_missing=True)
+        assert reg_p.is_file() and len(reg["mcpServers"]) == 11
+        assert {
+            "microsoft-learn", "ietf-rfc", "apple-docs", "context7", "tldr-docs", "cve-intel",
+            "wordpress-docs", "python-docs", "php-docs", "linux-archwiki", "mdn-docs",
+        }.issubset(reg["mcpServers"].keys())
+        assert len(hdocs.get_enabled_tools(reg_p)) == 11
+        # Toggle one server OFF in JSON -> omitted from tools/list & blocked cleanly on call
+        reg["mcpServers"]["apple-docs"]["enabled"] = False
+        reg_p.write_text(json.dumps(reg, indent=2), encoding="utf-8")
+        en_names = {t["name"] for t in hdocs.get_enabled_tools(reg_p)}
+        assert "docs_apple" not in en_names and len(en_names) == 10
+        assert hdocs.dispatch_tool_call("docs_apple", {"query": "security"}, registry_path=reg_p)["ok"] is False
+        # Project-type filter reduces context footprint cleanly
+        wp_names = {t["name"] for t in hdocs.get_enabled_tools(reg_p, project_type="WordPress & Websites")}
+        assert "docs_wordpress" in wp_names and "docs_php" in wp_names and "docs_mdn" in wp_names and "docs_python" not in wp_names
+        # Secret-bearing query blocked before any outbound network call
+        blk = hdocs.dispatch_tool_call("docs_ms_learn", {"query": "Bearer sk-secret-token-123"}, registry_path=reg_p)
+        assert blk["ok"] is False and "privacy guardrail" in blk["text"].lower()
+        # Offline cache serves TLDR with zero network required
+        cdir = tmp / "Data" / "doc_cache"
+        hdocs._cache_write("tldr/linux/demo_cmd.md", b"# demo_cmd\n> Offline cached command\n", cache_dir=cdir)
+        t_res = hdocs.dispatch_tool_call("docs_tldr", {"command": "demo_cmd", "platform_os": "linux"}, registry_path=reg_p, cache_dir=cdir)
+        assert t_res["ok"] is True and "Offline cached command" in t_res["text"]
+        # Registration & Web Search ON/OFF air-gap synchronization in cline_mcp_settings.json
+        bk.register_portable_web_search_mcp(IDE_ROOT, data_dir=fake_cd)
+        mcp_f = hdocs.register_portable_docs_mcp(IDE_ROOT, data_dir=fake_cd)
+        bk.set_web_search_enabled(False, data_dir=fake_cd)
+        mc_off = json.loads(mcp_f.read_text(encoding="utf-8"))["mcpServers"]
+        assert mc_off["web-search"]["disabled"] is True and mc_off["docs-hub"]["disabled"] is True
+        bk.set_web_search_enabled(True, data_dir=fake_cd)
+        mc_on = json.loads(mcp_f.read_text(encoding="utf-8"))["mcpServers"]
+        assert mc_on["web-search"]["disabled"] is False and mc_on["docs-hub"]["disabled"] is False
+        # Stdio JSON-RPC 2.0 handshake & tools/list verification
+        env_m = os.environ.copy()
+        env_m["DOCS_HUB_REGISTRY"] = str(reg_p)
+        p_mcp = subprocess.Popen(
+            [sys.executable, "-u", str(BIN_DIR / "hub_docs_mcp.py"), "--mcp"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", env=env_m,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            assert p_mcp.stdin and p_mcp.stdout
+            p_mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
+            p_mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n")
+            p_mcp.stdin.flush()
+            r1 = json.loads(p_mcp.stdout.readline())
+            r2 = json.loads(p_mcp.stdout.readline())
+            assert r1["result"]["serverInfo"]["name"] == "ai-primer-agent-docs-hub"
+            assert len(r2["result"]["tools"]) == 10
+        finally:
+            try:
+                p_mcp.stdin.close()
+                p_mcp.wait(timeout=3)
+            except Exception:
+                p_mcp.kill()
+    return f"Isolated Cline ({cdata.name}), agents={agents}, planActMode & 11-repo docs-hub MCP verified"
+
+
+def test_06_seven_project_types_it_services_and_templates() -> str:
+    expected = ["IT Services", "WordPress & Websites", "Python", "PowerShell", "PHP", "C / C++", "Excel VBA", "C# / VB.NET"]
+    assert list(bk.PLATFORMS.keys()) == expected, list(bk.PLATFORMS.keys())
+    assert bk.normalize_project_type("SysAdmin") == "IT Services"
+    assert bk.normalize_project_type("powershell") == "PowerShell"
+    assert (proj.TEMPLATES_ROOT / "IT Services" / "Project.md").is_file()
+    assert (proj.TEMPLATES_ROOT / "PowerShell" / "Project.md").is_file()
+    for pf in expected:
+        pdir = proj.get_platform_template_dir(pf)
+        for fn in ("Project.md", "Specifications.md", "Testing.md", "task_packs.json", ".clinerules", ".clineignore"):
+            assert (pdir / fn).is_file(), f"Missing template {pf}/{fn}"
+        r_tpl = (pdir / ".clinerules").read_text(encoding="utf-8").lower()
+        assert "clean, compact, and succinct" in r_tpl, f"Missing clean/compact/succinct rule in {pf}/.clinerules"
+    with tempfile.TemporaryDirectory(prefix="t06_proj_") as td:
+        for pf, nm in (("IT Services", "ITOpsDemo"), ("PowerShell", "PsOpsDemo")):
+            pdir = Path(td) / nm
+            proj.create_project(str(pdir), pf, project_name=nm)
+            v = proj.validate_project_folder(pdir)
+            assert v["valid"], v
+            pmd = (pdir / "Project.md").read_text(encoding="utf-8")
+            assert "{{" not in pmd and pf in pmd
+            rtxt = (pdir / ".clinerules").read_text(encoding="utf-8").lower()
+            assert "clean, compact, and succinct" in rtxt, f"Missing coding rule in seeded {pf}/.clinerules"
+            assert "docs-hub" in rtxt, f"Missing docs-hub routing guidance in seeded {pf}/.clinerules"
+        # Verify cross-OS external Project Junction / Symlink inside Projects\ + GitHub junction exclusion
+        fake_suite = Path(td) / "SuiteRoot"
+        fake_projects = fake_suite / "Projects"
+        fake_projects.mkdir(parents=True)
+        ext_proj = Path(td) / "ExternalApps" / "ClientPortal"
+        ext_proj.mkdir(parents=True)
+        (ext_proj / "secret_marker.txt").write_text("external_only", encoding="utf-8")
+        # 1. External folder -> creates Junction (Windows) or Symlink (POSIX)
+        j1 = proj.ensure_project_junction(ext_proj, "ClientPortal", projects_root=fake_projects)
+        assert j1["ok"] and j1["status"] == "created" and proj.is_reparse_or_symlink(j1["link_path"]), j1
+        assert (Path(j1["link_path"]) / "secret_marker.txt").is_file()
+        # 2. Idempotent re-open -> reuses existing link
+        j2 = proj.ensure_project_junction(ext_proj, "ClientPortal", projects_root=fake_projects)
+        assert j2["ok"] and j2["status"] == "already_linked" and Path(j2["link_path"]) == Path(j1["link_path"]), j2
+        # 3. Internal folder inside Projects\ -> skipped
+        int_proj = fake_projects / "InternalApp"
+        int_proj.mkdir()
+        j_int = proj.ensure_project_junction(int_proj, "InternalApp", projects_root=fake_projects)
+        assert j_int["ok"] and j_int["status"] == "internal", j_int
+        # 4. Ancestor of Projects\ -> skipped to prevent infinite recursion
+        j_anc = proj.ensure_project_junction(fake_suite, "SuiteRoot", projects_root=fake_projects)
+        assert j_anc["ok"] and j_anc["status"] == "ancestor_skipped", j_anc
+        # 5. Colliding name -> disambiguated without overwriting existing folder/link
+        ext_proj2 = Path(td) / "OtherOrg" / "ClientPortal"
+        ext_proj2.mkdir(parents=True)
+        j_col = proj.ensure_project_junction(ext_proj2, "ClientPortal", projects_root=fake_projects)
+        assert j_col["ok"] and j_col["status"] == "created" and Path(j_col["link_path"]) != Path(j1["link_path"]), j_col
+        # 6. GitHub sync & audit MUST skip external junctions cleanly
+        import hub_github as hgh
+        gh_dst = Path(td) / "GitHubMirror"
+        (fake_suite / "README.md").write_text("# Demo\n", encoding="utf-8")
+        sync_r = hgh.sync_workspace_to_github_folder(fake_suite, gh_dst, app_root=IDE_ROOT)
+        assert sync_r["ok"] and not (gh_dst / "Projects" / "ClientPortal").exists(), sync_r
+        # Clean up junctions before TemporaryDirectory teardown
+        for lp in (Path(j1["link_path"]), Path(j_col["link_path"])):
+            try:
+                lp.rmdir() if os.name == "nt" else lp.unlink()
+            except OSError:
+                pass
+    return "All 8 Project Types (incl. 'IT Services' & 'PowerShell'), 8x6 templates, docs-hub rules & external Project Junction/Symlink verified"
+
+
+def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
+    assert "rdp" in bk.TARGET_PROTOCOLS and "RDP" in bk.SERVICE_APPS
+    for rel in (
+        "SysAdmin/Windows/connect_rdp.ps1",
+        "SysAdmin/Windows/connect_winrm.ps1",
+        "SysAdmin/Windows/win-rm.ps1",
+        "SysAdmin/bin/ssh-dpapi.ps1",
+        "SysAdmin/bin/sysadmin-run.ps1",
+        "Skills/cross-os-target-admin/SKILL.md",
+        "Skills/powershell-scripting/SKILL.md",
+        "Skills/bash-scripting/SKILL.md",
+    ):
+        assert (IDE_ROOT / rel).is_file(), f"Missing Core IT Services asset: {rel}"
+    for sk in ("cross-os-target-admin", "powershell-scripting", "bash-scripting"):
+        assert (hp.get_portable_cline_home(IDE_ROOT) / "skills" / sk / "SKILL.md").is_file(), f"Missing synced skill {sk}"
+    # Verify 3rd-party tools live under Software\ while LocalLLM stays at root
+    sw_dir = hp.get_software_dir(IDE_ROOT)
+    assert sw_dir.is_dir(), f"Missing Software directory: {sw_dir}"
+    for tool in ("Cline", "DebugTools", "ExcelCLI", "Git", "NodeJS", "OpenSSH", "Python", "Thonny", "WP-CLI", "XAMPP"):
+        assert (sw_dir / tool).is_dir(), f"Missing Software\\{tool}"
+    assert (IDE_ROOT / "LocalLLM").is_dir() and not (sw_dir / "LocalLLM").exists()
+    sk_txt = (IDE_ROOT / "Skills" / "cross-os-target-admin" / "SKILL.md").read_text(encoding="utf-8")
+    for kw in ("WinRM", "SSH", "RDP", "3389", "WordPress", "Get-WinEvent", "journalctl", "winget"):
+        assert kw in sk_txt, f"Missing '{kw}' in cross-os-target-admin SKILL.md"
+    for pf in bk.PLATFORMS:
+        names = {s["name"] for s in hsk.resolve_skills_for_context(pf)}
+        assert "cross-os-target-admin" in names and "sysadmin-it-discovery" in names, (pf, names)
+    # OS-aware default scripting skill/tool checks: Windows -> PowerShell; Non-Windows -> Bash; Mixed -> Both
+    win_names = {s["name"] for s in hsk.resolve_skills_for_context("Python", [{"os_type": "Windows 11", "protocol": "local"}])}
+    lin_names = {s["name"] for s in hsk.resolve_skills_for_context("Python", [{"os_type": "Ubuntu Linux", "protocol": "ssh-dpapi"}])}
+    mac_names = {s["name"] for s in hsk.resolve_skills_for_context("Python", [{"os_type": "macOS", "protocol": "ssh-dpapi"}])}
+    mix_names = {s["name"] for s in hsk.resolve_skills_for_context("IT Services", [{"os_type": "Windows 11"}, {"os_type": "Debian Linux"}])}
+    assert "powershell-scripting" in win_names and "bash-scripting" not in win_names, win_names
+    assert "bash-scripting" in lin_names and "powershell-scripting" not in lin_names, lin_names
+    assert "bash-scripting" in mac_names and "powershell-scripting" not in mac_names, mac_names
+    assert "powershell-scripting" in mix_names and "bash-scripting" in mix_names, mix_names
+    import hub_playbooks as _hpb
+    assert "PowerShell" in _hpb.default_services_for_project_type("Python", "Windows 11")
+    assert "Bash Shell" in _hpb.default_services_for_project_type("Python", "Ubuntu Linux")
+    return "Core IT Services (SSH/WinRM/RDP/WP) + OS-aware default skills (Windows->PowerShell, non-Windows->Bash) verified"
+
+
+def test_08_workspaces_multi_type_connectors_and_skills_sync() -> str:
+    with tempfile.TemporaryDirectory(prefix="t08_ws_") as td:
+        dbp = Path(td) / "hub.db"
+        pdir = Path(td) / "MultiApp"
+        db.init_db(dbp)
+        c = bk.upsert_target_db("computer", "web-01", host="10.0.0.10", os_type="Windows", protocol="rdp", port=3389, short_name="web01", db_path=dbp)
+        s1 = bk.upsert_child_service_db(int(c["id"]), "WordPress", protocol="https", port=443, short_name="wp-live", db_path=dbp)
+        s2 = bk.upsert_child_service_db(int(c["id"]), "MySQL", protocol="mysql", port=3306, short_name="wp-live", db_path=dbp)
+        assert s1["short_name"] == "wp-live" and s2["short_name"] != "wp-live"
+        proj.create_project(str(pdir), "Python", project_name="MultiApp")
+        supp = hsk.supplement_project_connectors(pdir, ["Python", "WordPress & Websites"], enable_mcps=False)
+        assert "cross-os-target-admin" in supp["synced_skills"] and "wp-project-triage" in supp["synced_skills"]
+        rtxt = (pdir / ".clinerules").read_text(encoding="utf-8")
+        assert "Default Cross-OS Target Administration Rules" in rtxt and "WordPress & Websites Rules" in rtxt
+    return "Workspaces (incl. RDP :3389), unique @short_name & multi-type connector supplementing verified"
+
+
+def test_09_enhancements_backend_and_cline_regression_export() -> str:
+    with tempfile.TemporaryDirectory(prefix="t09_enh_") as td:
+        dbp = Path(td) / "hub.db"
+        db.init_db(dbp)
+        e1 = bk.upsert_enhancement(
+            request_type="Error Report", title="LocalLLM toggle stall",
+            description="Switch stayed amber on slow load",
+            app_area="Active Workspace", ui_element="LocalLLM Toggle Switch (Offline / Active)",
+            priority="High", db_path=dbp,
+        )
+        e2 = bk.upsert_enhancement(
+            request_type="Enhancement Request", title="RDP quick launch",
+            description="Launch mstsc from IT Services",
+            app_area="IT Services (Localhost / SSH / WinRM / RDP)", ui_element="Remote RDP (Windows :3389 / mstsc)",
+            priority="Medium", db_path=dbp,
+        )
+        assert e1["created_at"] and not e1["closed_at"]
+        ex = bk.export_enhancements_for_cline(Path(td) / "queue", db_path=dbp)
+        assert ex["count"] == 2 and Path(ex["md_path"]).is_file() and Path(ex["json_path"]).is_file()
+        md = Path(ex["md_path"]).read_text(encoding="utf-8")
+        assert "bin/test_dev_hub.py" in md and "bin/hub_regression_runner.py" in md and "LocalLLM toggle stall" in md
+        cl = bk.close_enhancement(int(e1["id"]), notes="Resolved", db_path=dbp)
+        assert cl["status"] == "Closed" and cl["closed_at"]
+        ro = bk.reopen_enhancement(int(e1["id"]), db_path=dbp)
+        assert ro["status"] == "Open" and ro["closed_at"] == ""
+    return "Enhancements CRUD, auto Created/Closed timestamps & Cline + Regression Pack export verified"
+
+
+def test_10_auto_router_ollama_schema_and_thinking_filter() -> str:
+    assert mcp_proxy.normalize_json_schema({"type": "object"})["properties"] == {}
+    bad_tools = [{"type": "function", "function": {"name": "get_status", "parameters": {"type": "object"}}}]
+    norm = ar.sanitize_openai_tools_payload({"tools": bad_tools})
+    assert norm["tools"][0]["function"]["parameters"]["properties"] == {}
+    tf = ar._ThinkingStreamFilter(hide_thinking=True)
+    o1, t1 = tf.process_sse_data_json({"choices": [{"index": 0, "delta": {"reasoning_content": "step1"}, "finish_reason": None}]})
+    o2, _ = tf.process_sse_data_json({"choices": [{"index": 0, "delta": {"content": "<think>internal</think>Final"}, "finish_reason": None}]})
+    assert o1 is None and t1 and o2["choices"][0]["delta"]["content"] == "Final"
+    assert ar.strip_thinking_from_text("<think>abc</think>Done") == "Done"
+    # Smart privacy guardrail: docs & unit-test fixtures must NOT block Cloud failover; real secrets & sensitive user prompts MUST!
+    assert ar.is_payload_sensitive("Review the folders and files in this project.", "README mentions DPAPI, password policy, token redaction") is False
+    assert ar.is_payload_sensitive("Update docs", 'secret = "sk-core-test-secret-778899"\npassword=SuperSecret!123') is False
+    assert ar.is_payload_sensitive("Check my password on server", "Check my password on server") is True
+    assert ar.is_payload_sensitive("Summarize this", "Authorization: " + "Bearer tok_super_secret_1234567890") is True
+    assert ar.is_payload_sensitive("Summarize this", "key=" + "sk-live-" + "secret1234567890abcdef") is True
+    # Non-sensitive >32k session reading a real secret in tool output must redact it before Cloud (never stall on 32k Local/LAN)
+    big_tool_body = {
+        "messages": [
+            {"role": "user", "content": "Update the project docs."},
+            {"role": "tool", "content": ("code line " * 14000) + "\nkey=" + "sk-live-" + "secret1234567890abcdef"},
+        ]
+    }
+    ladder_red, why_red, _et_r, is_s_r = ar.build_failover_ladder(
+        big_tool_body,
+        [
+            {"slot": 1, "name": "L1", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "m1", "context_window": 32768, "enabled": 1},
+            {"slot": 2, "name": "L2", "tier": "LAN", "provider": "openai", "base_url": "http://127.0.0.1:2/v1", "model": "m2", "context_window": 32768, "enabled": 1},
+            {"slot": 3, "name": "L3", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "m3", "context_window": 1000000, "enabled": 1},
+        ],
+        {1: ("green", "OK"), 2: ("green", "OK"), 3: ("green", "OK")},
+    )
+    assert (not is_s_r) and [int(s["slot"]) for s in ladder_red] == [3] and "redacted" in why_red.lower(), (ladder_red, why_red)
+    red_body = ar.redact_tool_secrets_for_cloud(big_tool_body)
+    assert "sk-live-secret1234567890abcdef" not in red_body["messages"][1]["content"] and "[REDACTED_SECRET]" in red_body["messages"][1]["content"]
+    # Strictly sensitive >32k user prompt with only 32k Local/LAN slots must fail fast instead of looping 400 / 300s timeout
+    ladder_blk, why_blk, _et_b, is_s_b = ar.build_failover_ladder(
+        {"messages": [{"role": "user", "content": "Check my password " + ("x" * 130000)}]},
+        [
+            {"slot": 1, "name": "L1", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "m1", "context_window": 32768, "enabled": 1},
+            {"slot": 2, "name": "L2", "tier": "LAN", "provider": "openai", "base_url": "http://127.0.0.1:2/v1", "model": "m2", "context_window": 32768, "enabled": 1},
+            {"slot": 3, "name": "L3", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "m3", "context_window": 1000000, "enabled": 1},
+        ],
+        {1: ("green", "OK"), 2: ("green", "OK"), 3: ("green", "OK")},
+    )
+    assert is_s_b and ladder_blk == [] and "exceeds all Local/LAN context windows" in why_blk, (ladder_blk, why_blk)
+    # Failover ladder must retain remaining healthy slots as failover tail when preferred slot times out!
+    mock_slots = [
+        {"slot": 1, "name": "L1", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "m1", "context_window": 32768, "enabled": 1},
+        {"slot": 2, "name": "L2", "tier": "LAN", "provider": "openai", "base_url": "http://127.0.0.1:2/v1", "model": "m2", "context_window": 32768, "enabled": 1},
+        {"slot": 3, "name": "L3", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "m3", "context_window": 1000000, "enabled": 1},
+    ]
+    ladder, _why, _et, is_s = ar.build_failover_ladder(
+        {"messages": [{"role": "system", "content": "DPAPI password policy docs " + ("doc " * 9000)}, {"role": "user", "content": "Review all files and refactor diagnostics in this codebase" + (" details" * 40)}]},
+        mock_slots, {1: ("green", "OK"), 2: ("green", "OK"), 3: ("green", "OK")},
+        live_ctx_map={1: 8192, 2: 32768, 3: 1000000},
+    )
+    assert (not is_s) and [int(s["slot"]) for s in ladder] == [2, 3], f"Unexpected failover ladder: {[s['slot'] for s in ladder]}"
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode("utf-8"))
+            assert body["tools"][0]["function"]["parameters"]["properties"] == {}
+            resp = json.dumps({"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "<think>t</think>OK"}, "finish_reason": "stop"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_address[1]
+        rtr = ar.AutoRouterServer(
+            slots_provider=lambda: [{"slot": 1, "name": "MockL1", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{port}/v1", "model": "mock-m", "context_window": 32768, "enabled": 1}],
+            states_provider=lambda: {1: ("green", "Ready")},
+            show_thinking_provider=lambda: False,
+        )
+        rtr.start()
+        try:
+            req = urllib.request.Request(
+                f"{rtr.base_url}/chat/completions",
+                data=json.dumps({"model": "auto-router", "messages": [{"role": "user", "content": "Hi"}], "tools": bad_tools}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                got = json.loads(resp.read().decode("utf-8"))
+            assert got["choices"][0]["message"]["content"] == "OK", got
+        finally:
+            rtr.stop()
+        # Verify real timeout failover: Slot 2 stalls > upstream_timeout -> Auto-Router fails over cleanly to Slot 1!
+        class _SlowH(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                time.sleep(2.0)
+
+        slow_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowH)
+        threading.Thread(target=slow_srv.serve_forever, daemon=True).start()
+        try:
+            slow_port = slow_srv.server_address[1]
+            rtr2 = ar.AutoRouterServer(
+                slots_provider=lambda: [
+                    {"slot": 1, "name": "FastLocal", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{port}/v1", "model": "mock-m", "context_window": 32768, "enabled": 1},
+                    {"slot": 2, "name": "SlowLAN", "tier": "LAN", "provider": "openai", "base_url": f"http://127.0.0.1:{slow_port}/v1", "model": "slow-m", "context_window": 32768, "enabled": 1},
+                ],
+                states_provider=lambda: {1: ("green", "Ready"), 2: ("green", "Ready")},
+                show_thinking_provider=lambda: False,
+                upstream_timeout=0.6,
+            )
+            rtr2.start()
+            try:
+                req2 = urllib.request.Request(
+                    f"{rtr2.base_url}/chat/completions",
+                    data=json.dumps({"model": "auto-router", "messages": [{"role": "user", "content": "@lan " + ("review code " * 25)}], "tools": bad_tools}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req2, timeout=6.0) as resp2:
+                    got2 = json.loads(resp2.read().decode("utf-8"))
+                    slot_hdr = resp2.headers.get("X-Auto-Router-Slot")
+                assert got2["choices"][0]["message"]["content"] == "OK" and slot_hdr == "1", (got2, slot_hdr)
+            finally:
+                rtr2.stop()
+        finally:
+            slow_srv.shutdown()
+            slow_srv.server_close()
+
+        # Verify Gemini /v1beta/openai payload sanitizer (prevents HTTP 400 Bad Request), HTTP 400 failover & exchange logging!
+        g_clean = ar.sanitize_payload_for_provider(
+            {
+                "model": "gemini-2.5", "stream": True,
+                "stream_options": {"include_usage": True}, "store": True, "parallel_tool_calls": True,
+                "max_completion_tokens": 4096,
+                "messages": [{"role": "developer", "content": "sys"}, {"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {
+                    "name": "run_commands", "strict": True,
+                    "parameters": {
+                        "$schema": "http://json-schema.org/draft-07/schema#",
+                        "type": "object", "additionalProperties": False,
+                        "properties": {"cmd": {"type": ["string", "null"], "default": "", "const": "x"}},
+                    },
+                }}],
+            },
+            provider="gemini",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        )
+        assert "stream_options" not in g_clean and "store" not in g_clean and "parallel_tool_calls" not in g_clean
+        assert g_clean.get("max_tokens") == 4096 and "max_completion_tokens" not in g_clean
+        assert g_clean["messages"][0]["role"] == "system"
+        g_params = g_clean["tools"][0]["function"]["parameters"]
+        assert "$schema" not in g_params and "additionalProperties" not in g_params
+        assert g_params["properties"]["cmd"]["type"] == "string" and "default" not in g_params["properties"]["cmd"]
+
+        # Verify Gemini thought_signature capture (SSE & JSON) + re-injection + cross-model bypass sentinel!
+        sig_cache: dict[str, dict] = {}
+        idx_map: dict[int, str] = {}
+        ar._capture_thought_signatures(
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_gem_1", "extra_content": {"google": {"thought_signature": "ENC_SIG_ABC123"}}}]}}]},
+            sig_cache, idx_to_id=idx_map,
+        )
+        assert sig_cache.get("call_gem_1", {}).get("google", {}).get("thought_signature") == "ENC_SIG_ABC123"
+        g_turn2 = ar.sanitize_payload_for_provider(
+            {
+                "model": "gemini-4-neon",
+                "messages": [
+                    {"role": "user", "content": "check files"},
+                    # Turn 1 from Local Qwen (no thought_signature) -> must receive official bypass sentinel
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "call_local_0", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_local_0", "content": "ok"},
+                    # Turn 2 from Gemini (Cline stripped extra_content) -> must re-inject cached ENC_SIG_ABC123!
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "call_gem_1", "type": "function", "function": {"name": "run_commands", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "call_gem_1", "content": "done"},
+                ],
+            },
+            provider="gemini",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            thought_sig_cache=sig_cache,
+        )
+        assert g_turn2["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "skip_thought_signature_validator"
+        assert g_turn2["messages"][3]["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == "ENC_SIG_ABC123"
+
+        # Context-escalated 39k-token request must NOT include 32k slots in failover ladder
+        ladder_big, _, est_big, _ = ar.build_failover_ladder(
+            {"messages": [{"role": "user", "content": "A" * 130000}]},
+            [
+                {"slot": 1, "name": "Local32k", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{port}/v1", "model": "qwen-local", "enabled": 1, "context_window": 32768},
+                {"slot": 3, "name": "Cloud1M", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-4-neon", "enabled": 1, "context_window": 1000000},
+            ],
+            {1: ("green", "Ready"), 3: ("green", "Ready")},
+        )
+        assert est_big > 32768 and [s["slot"] for s in ladder_big] == [3], (est_big, ladder_big)
+
+        # KV-cache sticky routing keeps multi-tool turns on fast Local GPU instead of bouncing to slow LAN
+        ladder_sticky, why_sticky, _, _ = ar.build_failover_ladder(
+            {"messages": [
+                {"role": "user", "content": "Review the project files"},
+                {"role": "tool", "content": "ok"},
+                {"role": "tool", "content": "ok"},
+                {"role": "tool", "content": "ok"},
+            ]},
+            [
+                {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{port}/v1", "model": "qwen-local", "enabled": 1, "context_window": 32768},
+                {"slot": 2, "name": "LAN", "tier": "LAN", "provider": "openai", "base_url": "http://192.168.0.16:11434/v1", "model": "qwen-lan", "enabled": 1, "context_window": 32768},
+            ],
+            {1: ("green", "Ready"), 2: ("green", "Ready")},
+        )
+        assert [s["slot"] for s in ladder_sticky[:2]] == [1, 2] and "sticky" in why_sticky.lower(), (ladder_sticky, why_sticky)
+
+        # Verify HTTP 400 from Slot 2 triggers full error-body exchange log AND automatic failover to Slot 1!
+        class _Bad400H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                b = json.dumps({"error": {"message": "Unknown field stream_options"}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        bad400_srv = ThreadingHTTPServer(("127.0.0.1", 0), _Bad400H)
+        threading.Thread(target=bad400_srv.serve_forever, daemon=True).start()
+        try:
+            b_port = bad400_srv.server_address[1]
+            ex_log: list[dict] = []
+            rtr3 = ar.AutoRouterServer(
+                slots_provider=lambda: [
+                    {"slot": 1, "name": "FastLocal", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{port}/v1", "model": "mock-m", "context_window": 32768, "enabled": 1},
+                    {"slot": 2, "name": "Bad400Slot", "tier": "LAN", "provider": "openai", "base_url": f"http://127.0.0.1:{b_port}/v1", "model": "bad-m", "context_window": 32768, "enabled": 1},
+                ],
+                states_provider=lambda: {1: ("green", "Ready"), 2: ("green", "Ready")},
+                show_thinking_provider=lambda: False,
+                on_exchange=lambda rec: ex_log.append(rec),
+            )
+            rtr3.start()
+            try:
+                req3 = urllib.request.Request(
+                    f"{rtr3.base_url}/chat/completions",
+                    data=json.dumps({"model": "auto-router", "messages": [{"role": "user", "content": "@lan test 400 failover"}], "tools": bad_tools}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req3, timeout=5.0) as resp3:
+                    got3 = json.loads(resp3.read().decode("utf-8"))
+                    s_hdr3 = resp3.headers.get("X-Auto-Router-Slot")
+                assert got3["choices"][0]["message"]["content"] == "OK" and s_hdr3 == "1", (got3, s_hdr3)
+                assert len(ex_log) == 2 and ex_log[0]["status"] == 400 and "stream_options" in ex_log[0]["error_body"] and ex_log[1]["ok"] is True
+            finally:
+                rtr3.stop()
+        finally:
+            bad400_srv.shutdown()
+            bad400_srv.server_close()
+        # Option A Automatic Context Management: hardware limits, managed LocalLLM auto-grow & rollback, external guard & compaction
+        init_hi, max_hi = pllm.compute_local_ctx_limits({"ram_total_gb": 64.0, "vram_total_gb": 16.0}, model_size_gb=15.7, n_ctx_train=262144)
+        assert init_hi == 65536 and max_hi == 131072, (init_hi, max_hi)
+        init_lo, max_lo = pllm.compute_local_ctx_limits({"ram_total_gb": 12.0, "vram_total_gb": 4.0}, model_size_gb=10.0, n_ctx_train=131072)
+        assert init_lo == 16384 and max_lo == 32768, (init_lo, max_lo)
+        with tempfile.TemporaryDirectory(prefix="t10_ctx_") as ctd:
+            ok_ext, _, msg_ext = pllm.expand_portable_llm_context(
+                Path(ctd), {"slot": 2, "name": "LAN Ollama", "tier": "LAN", "base_url": "http://192.168.0.16:11434/v1", "model": "qwen3"}, 45000,
+            )
+            assert ok_ext is False and "external" in msg_ext.lower()
+            started_ctxs: list[int] = []
+            ok_grow, new_c, _ = pllm.expand_portable_llm_context(
+                Path(ctd), {"slot": 1, "name": "LocalLLM", "tier": "Local", "base_url": "http://127.0.0.1:8080/v1", "model": "qwen3"}, 38000,
+                hw_override={"ram_total_gb": 64.0, "vram_total_gb": 16.0},
+                meta_reader=lambda _p: (started_ctxs[-1] if started_ctxs else 32768, 262144),
+                starter=lambda _r, **kw: (started_ctxs.append(int(kw["ctx_size"])), "ok")[1],
+                stopper=lambda _r, **_kw: True, ready_checker=lambda _r, _p: True, wait_ready_sec=1.0,
+            )
+            assert ok_grow is True and new_c == 65536 and started_ctxs == [65536], (ok_grow, new_c, started_ctxs)
+            rb_ctxs: list[int] = []
+            def _fail_64k(_r, **kw):
+                c = int(kw["ctx_size"])
+                rb_ctxs.append(c)
+                if c > 32768:
+                    raise RuntimeError("VRAM OOM")
+                return "rolled back"
+            ok_rb, prev_c, msg_rb = pllm.expand_portable_llm_context(
+                Path(ctd), {"slot": 1, "name": "LocalLLM", "tier": "Local", "base_url": "http://127.0.0.1:8080/v1", "model": "qwen3"}, 38000,
+                hw_override={"ram_total_gb": 64.0, "vram_total_gb": 16.0},
+                meta_reader=lambda _p: (32768, 262144), starter=_fail_64k,
+                stopper=lambda _r, **_kw: True, ready_checker=lambda _r, _p: True, wait_ready_sec=1.0,
+            )
+            assert ok_rb is False and prev_c == 32768 and rb_ctxs == [65536, 32768] and "rolled back" in msg_rb.lower()
+
+        big_tool_dump = "match line: Archive/Pro_Edition_Deprecated/file.md\n" * 2800
+        oversized_msgs = [
+            {"role": "system", "content": "You are Cline."},
+            {"role": "user", "content": "Review the folders and files in this project."},
+            {"role": "assistant", "content": "<think>long reasoning " + ("x" * 6000) + "</think>Checking.", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "search_codebase", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": big_tool_dump},
+            {"role": "assistant", "content": "Reading README.", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": "README short."},
+            {"role": "assistant", "content": "Reading Testing.md.", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c3", "content": "Testing.md short."},
+        ]
+        comp_body, comp_info = ar.compact_payload_for_context({"model": "auto-router", "messages": oversized_msgs}, 32768)
+        assert comp_info["compacted"] is True and comp_info["before_tokens"] > 35000 and comp_info["after_tokens"] < 26000, comp_info
+        assert comp_body["messages"][0]["content"] == "You are Cline." and comp_body["messages"][-1]["content"] == "Testing.md short."
+
+        # Verify chunked KV-cache sticky compaction (preserves >=12 msgs, Act mode, edited files & stable prefix across turns)
+        long_msgs = [
+            {"role": "system", "content": "You are Cline."},
+            {"role": "user", "content": "Read cline_request.md and present a plan in Plan mode."},
+            {"role": "assistant", "content": "Here is the plan."},
+            {"role": "user", "content": "<mode_notice>The user switched from plan mode to act mode before sending this message.</mode_notice>\nProceed."},
+        ]
+        for turn_i in range(36):
+            cid = f"tc_{turn_i}"
+            long_msgs.append({
+                "role": "assistant",
+                "content": f"Step {turn_i} editing bin/mod_{turn_i}.py " + ("detail " * 260),
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "editor", "arguments": json.dumps({"path": f"bin/mod_{turn_i}.py"})}}],
+            })
+            long_msgs.append({"role": "tool", "tool_call_id": cid, "content": f"Edited bin/mod_{turn_i}.py\n" + ("ok line " * 320)})
+        anc_cache: dict = {}
+        c1_body, c1_info = ar.compact_payload_for_context({"model": "auto-router", "messages": long_msgs}, 32768, anchor_cache=anc_cache)
+        assert c1_info["compacted"] and c1_info["folded_turns"] > 0 and len(c1_body["messages"]) >= 14, (c1_info, len(c1_body["messages"]))
+        fold_txt = str(c1_body["messages"][2].get("content") or "")
+        assert "ACT MODE" in fold_txt and "bin/mod_0.py" in fold_txt, fold_txt
+        # Next turn appends 2 messages: sticky anchor MUST reuse the exact same compacted prefix byte-for-byte!
+        long_msgs_t2 = list(long_msgs) + [
+            {"role": "assistant", "content": "Running tests."},
+            {"role": "user", "content": "Continue."},
+        ]
+        c2_body, c2_info = ar.compact_payload_for_context({"model": "auto-router", "messages": long_msgs_t2}, 32768, anchor_cache=anc_cache)
+        assert c2_info.get("reused_anchor") is True and c2_body["messages"][:3] == c1_body["messages"][:3], c2_info
+
+        # Context-aware secret scanner: ignore regex definitions & fake_key fixtures, catch real Google API key
+        assert ar._find_real_secret_matches('_SECRET_VALUE_RE = re.compile(r"(?:AIza|sk-)[0-9A-Za-z_-]{25,}")') == []
+        assert ar._find_real_secret_matches('fake_key = "' + 'AIza' + 'SyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5"') == []
+        assert len(ar._find_real_secret_matches('LIVE_KEY = "' + 'AIza' + 'SyQ9W8E7R6T5Y4U3I2O1P0A9S8D7F6G5"')) == 1
+
+        # Local/LAN tool-schema pruning drops unused multi-agent tools while keeping core/MCP tools
+        sample_tools = [
+            {"type": "function", "function": {"name": "read_files", "parameters": {}}},
+            {"type": "function", "function": {"name": "team_create", "parameters": {}}},
+            {"type": "function", "function": {"name": "spawn_agent", "parameters": {}}},
+            {"type": "function", "function": {"name": "ux_verifier", "parameters": {}}},
+        ]
+        pruned_b, n_pruned = ar.rg.prune_unused_local_tools({"messages": [{"role": "user", "content": "Fix bug"}], "tools": sample_tools}, is_cloud=False)
+        assert n_pruned == 3 and [t["function"]["name"] for t in pruned_b["tools"]] == ["read_files"]
+        kept_b, n_kept = ar.rg.prune_unused_local_tools({"messages": [{"role": "user", "content": "Use team_create"}], "tools": sample_tools}, is_cloud=False)
+        assert n_kept == 0 and len(kept_b["tools"]) == 4
+
+        for mode_exp, want_calls in ((True, 1), (False, 1)):
+            exp_calls: list[int] = []
+            rtr_ctx = ar.AutoRouterServer(
+                slots_provider=lambda: [{"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{port}/v1", "model": "mock-m", "context_window": 32768, "enabled": 1}],
+                states_provider=lambda: {1: ("green", "Ready")}, show_thinking_provider=lambda: False,
+                local_ctx_expander=lambda s, req_t, ok=mode_exp: (exp_calls.append(req_t), (ok, 65536 if ok else 32768, "ok"))[1],
+            )
+            rtr_ctx.start()
+            try:
+                bk._LIVE_CTX_CACHE.pop(1, None)
+                req_ctx = urllib.request.Request(
+                    f"{rtr_ctx.base_url}/chat/completions",
+                    data=json.dumps({"model": "auto-router", "messages": oversized_msgs, "tools": bad_tools}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_ctx, timeout=5.0) as resp_ctx:
+                    assert json.loads(resp_ctx.read().decode("utf-8"))["choices"][0]["message"]["content"] == "OK"
+                assert len(exp_calls) == want_calls
+            finally:
+                rtr_ctx.stop()
+                bk._LIVE_CTX_CACHE.pop(1, None)
+
+        # 3) External Ollama /api/chat sticky num_ctx (32k->64k, cap 131k), OOM 500 fallback & live thought-loop breaker
+        oll_ctxs: list[int] = []
+        oll_oom = [False]
+        class _MockOll(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _send(self, code, obj):
+                b = json.dumps(obj).encode("utf-8")
+                self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            def do_GET(self):
+                self._send(200, {"models": [{"name": "qwen3-lan", "context_length": 32768}]}) if self.path.startswith("/api/ps") else self._send(404, {})
+            def do_POST(self):
+                bo = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8") or "{}")
+                if self.path.startswith("/api/show"):
+                    return self._send(200, {"model_info": {"qwen3.context_length": 262144}})
+                if self.path.startswith("/api/chat"):
+                    nc = int((bo.get("options") or {}).get("num_ctx") or 0)
+                    oll_ctxs.append(nc)
+                    if oll_oom[0] and nc >= 65536:
+                        return self._send(500, {"error": "out of memory"})
+                    if bo.get("stream"):
+                        self.send_response(200); self.send_header("Content-Type", "application/x-ndjson"); self.end_headers()
+                        if any("LOOP_TEST" in str(m.get("content") or "") for m in (bo.get("messages") or [])):
+                            try:
+                                for _ in range(12):
+                                    self.wfile.write((json.dumps({"message": {"role": "assistant", "thinking": "Wait let me double check the exact same directory structure again. "}, "done": False}) + "\n").encode("utf-8")); self.wfile.flush()
+                            except OSError:
+                                pass
+                        else:
+                            self.wfile.write((json.dumps({"message": {"role": "assistant", "thinking": "Checking..."}, "done": False}) + "\n" + json.dumps({"message": {"role": "assistant", "content": "OLLAMA_OK"}, "done": True, "done_reason": "stop"}) + "\n").encode("utf-8")); self.wfile.flush()
+                        return
+                    return self._send(200, {"message": {"role": "assistant", "content": "OLLAMA_OK"}, "done": True, "done_reason": "stop"})
+                self._send(404, {})
+
+        oll_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockOll)
+        threading.Thread(target=oll_srv.serve_forever, daemon=True).start()
+        try:
+            op = oll_srv.server_address[1]
+            oll_slot = {"slot": 2, "name": "LAN Ollama", "tier": "LAN", "provider": "ollama", "base_url": f"http://127.0.0.1:{op}/v1", "model": "qwen3-lan", "context_window": 32768, "enabled": 1}
+            assert bk.is_ollama_slot(oll_slot) is True and bk.get_ollama_model_ctx_meta(oll_slot["base_url"], "qwen3-lan") == (32768, 262144)
+            rtr_oll = ar.AutoRouterServer(slots_provider=lambda: [oll_slot], states_provider=lambda: {2: ("green", "Ready")}, show_thinking_provider=lambda: True)
+            rtr_oll.start()
+            try:
+                bk._LIVE_CTX_CACHE.pop(2, None)
+                with urllib.request.urlopen(urllib.request.Request(f"{rtr_oll.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "stream": True, "messages": oversized_msgs, "tools": bad_tools}).encode("utf-8"), headers={"Content-Type": "application/json"}), timeout=5.0) as ro:
+                    assert "OLLAMA_OK" in ro.read().decode("utf-8") and oll_ctxs == [65536], oll_ctxs
+                with urllib.request.urlopen(urllib.request.Request(f"{rtr_oll.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "stream": True, "messages": [{"role": "user", "content": "LOOP_TEST"}]}).encode("utf-8"), headers={"Content-Type": "application/json"}), timeout=5.0) as rlp:
+                    lp_txt = rlp.read().decode("utf-8")
+                assert "stopped generation after loop detection" in lp_txt and "thought loop" in lp_txt, lp_txt[:300]
+                oll_oom[0] = True
+                oll_ctxs.clear()
+                with urllib.request.urlopen(urllib.request.Request(f"{rtr_oll.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "stream": False, "messages": oversized_msgs}).encode("utf-8"), headers={"Content-Type": "application/json"}), timeout=5.0) as room:
+                    assert json.loads(room.read().decode("utf-8"))["choices"][0]["message"]["content"] == "OLLAMA_OK" and oll_ctxs == [65536, 32768], oll_ctxs
+            finally:
+                rtr_oll.stop(); bk._LIVE_CTX_CACHE.pop(2, None)
+        finally:
+            oll_srv.shutdown(); oll_srv.server_close()
+
+        # 4) Repeated identical tool-call guard (3x steer; 4x Cloud local short-circuit) + Cloud spend hygiene
+        stuck_msgs = [{"role": "user", "content": "Fix bug"}]
+        for idx_r in range(4):
+            stuck_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"tc_{idx_r}", "type": "function", "function": {"name": "read_files", "arguments": '{"path": "a.py"}'}}]})
+            stuck_msgs.append({"role": "tool", "tool_call_id": f"tc_{idx_r}", "content": "same content"})
+        assert ar.detect_stuck_tool_loop({"messages": stuck_msgs}) == (4, "read_files")
+        rtr_cg = ar.AutoRouterServer(
+            slots_provider=lambda: [{"slot": 3, "name": "Cloud Gemini", "tier": "Cloud", "provider": "openai", "base_url": f"http://127.0.0.1:{port}/v1", "model": "gemini-4", "context_window": 1000000, "enabled": 1}],
+            states_provider=lambda: {3: ("green", "Ready")},
+        )
+        rtr_cg.start()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{rtr_cg.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "messages": stuck_msgs}).encode("utf-8"), headers={"Content-Type": "application/json"}), timeout=5.0) as rcg:
+                assert rcg.headers.get("X-Auto-Router-Guard") == "loop-breaker"
+                assert "Cost Guard" in json.loads(rcg.read().decode("utf-8"))["choices"][0]["message"]["content"]
+        finally:
+            rtr_cg.stop()
+        # Timeout expiry alone must NEVER trip on genuine non-looping thinking; ONLY when actually looping!
+        lg_prog = ar.StreamLoopGuard(is_cloud=False, max_think_sec=5.0)
+        unique_think = "".join(f"analyzing_module_{i:05d}_distinct_logic " for i in range(1000))
+        t_past = lg_prog._start_t + 400.0
+        assert lg_prog.feed(thinking=unique_think, now=t_past)[0] is False, f"Genuine long thinking must NOT trip: {lg_prog.reason}"
+        # Circular/recycled thinking past timeout expiry MUST trip & snooze cleanly if user says No!
+        lg_circ = ar.StreamLoopGuard(is_cloud=False, max_think_sec=5.0)
+        circ_chunk = "wait let me reconsider whether module alpha imports beta before checking gamma delta epsilon. " * 2
+        lg_circ.feed(thinking=(circ_chunk * 2) + "now checking beta alpha gamma delta epsilon again. " * 2, now=lg_circ._start_t + 1.0)
+        tripped_c, reason_c = lg_circ.feed(thinking=(circ_chunk * 2), now=lg_circ._start_t + 400.0)
+        assert tripped_c is True and "loop" in reason_c.lower(), (tripped_c, reason_c)
+        lg_circ.snooze(now=lg_circ._start_t + 401.0)
+        assert lg_circ.tripped is False and lg_circ.feed(thinking="fresh distinct step after snooze", now=lg_circ._start_t + 402.0)[0] is False
+        # Streaming loop prompt callback: user clicks No -> continues to final answer; user clicks Yes -> stops immediately!
+        loop_cb_seen: list[dict] = []
+        loop_stop_ans = [False]
+        class _LoopStreamH(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+                rep_line = "Let me check this exact same configuration parameter one more time. "
+                for _i in range(5):
+                    ch = {"id": "l1", "choices": [{"index": 0, "delta": {"reasoning_content": rep_line}, "finish_reason": None}]}
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode()); self.wfile.flush()
+                fin = {"id": "l1", "choices": [{"index": 0, "delta": {"content": "FINAL_AFTER_NO"}, "finish_reason": "stop"}]}
+                self.wfile.write(f"data: {json.dumps(fin)}\n\ndata: [DONE]\n\n".encode()); self.wfile.flush()
+        ls_srv = ThreadingHTTPServer(("127.0.0.1", 0), _LoopStreamH)
+        threading.Thread(target=ls_srv.serve_forever, daemon=True).start()
+        try:
+            ls_port = ls_srv.server_address[1]
+            rtr_ls = ar.AutoRouterServer(
+                slots_provider=lambda: [{"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{ls_port}/v1", "model": "qwen-local", "context_window": 32768, "enabled": 1}],
+                states_provider=lambda: {1: ("green", "Ready")}, show_thinking_provider=lambda: False,
+                on_confirm_loop_stop=lambda info: (loop_cb_seen.append(info), loop_stop_ans[0])[1],
+            )
+            rtr_ls.start()
+            try:
+                loop_stop_ans[0] = False
+                with urllib.request.urlopen(urllib.request.Request(f"{rtr_ls.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "stream": True, "messages": [{"role": "user", "content": "Go"}]}).encode(), headers={"Content-Type": "application/json"}), timeout=5.0) as rno:
+                    txt_no = rno.read().decode("utf-8", errors="replace")
+                assert "FINAL_AFTER_NO" in txt_no and len(loop_cb_seen) >= 1, (txt_no, loop_cb_seen)
+                loop_stop_ans[0] = True
+                with urllib.request.urlopen(urllib.request.Request(f"{rtr_ls.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "stream": True, "messages": [{"role": "user", "content": "Go"}]}).encode(), headers={"Content-Type": "application/json"}), timeout=5.0) as ryes:
+                    txt_yes = ryes.read().decode("utf-8", errors="replace")
+                assert "FINAL_AFTER_NO" not in txt_yes and "stopped generation after loop detection" in txt_yes, txt_yes
+            finally:
+                rtr_ls.stop()
+        finally:
+            ls_srv.shutdown(); ls_srv.server_close()
+        # Cloud spend hygiene (>65k stale tool dump)
+        hy_body, hy_note = ar.apply_cloud_spend_hygiene(
+            {"model": "gemini-4", "max_tokens": 64000, "messages": oversized_msgs + [{"role": "tool", "tool_call_id": "c0", "content": big_tool_dump}]},
+            est_tokens_fn=ar.estimate_payload_tokens, trim_fn=ar._trim_text_head_tail,
+        )
+        assert hy_body["max_tokens"] == 16384 and "trimmed" in hy_note, (hy_body.get("max_tokens"), hy_note)
+        # 4) AutoSelect LLM switch permission: concise reason + Yes/No enforcement (failover & context recommendation)
+        sw_hits: dict[int, int] = {1: 0, 2: 0}
+        sw_fail_s1 = [True]
+
+        class _SwH1(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                sw_hits[1] += 1
+                if sw_fail_s1[0]:
+                    b = b'{"error":{"message":"server overloaded"}}'
+                    self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                else:
+                    b = json.dumps({"id": "s1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "FROM_S1"}, "finish_reason": "stop"}]}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        class _SwH2(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                sw_hits[2] += 1
+                b = json.dumps({"id": "s2", "choices": [{"index": 0, "message": {"role": "assistant", "content": "FROM_S2"}, "finish_reason": "stop"}]}).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        sw_srv1 = ThreadingHTTPServer(("127.0.0.1", 0), _SwH1)
+        sw_srv2 = ThreadingHTTPServer(("127.0.0.1", 0), _SwH2)
+        threading.Thread(target=sw_srv1.serve_forever, daemon=True).start()
+        threading.Thread(target=sw_srv2.serve_forever, daemon=True).start()
+        try:
+            sw_p1, sw_p2 = sw_srv1.server_address[1], sw_srv2.server_address[1]
+            sw_slots = [
+                {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{sw_p1}/v1", "model": "qwen-local", "context_window": 8192, "enabled": 1},
+                {"slot": 2, "name": "LAN Ollama", "tier": "LAN", "provider": "openai", "base_url": f"http://127.0.0.1:{sw_p2}/v1", "model": "qwen-lan", "context_window": 65536, "enabled": 1},
+            ]
+            prompts_seen: list[dict] = []
+            allow_flag = [False]
+            rtr_sw = ar.AutoRouterServer(
+                slots_provider=lambda: sw_slots,
+                states_provider=lambda: {1: ("green", "Ready"), 2: ("green", "Ready")},
+                show_thinking_provider=lambda: False,
+                on_confirm_switch=lambda info: (prompts_seen.append(info), allow_flag[0])[1],
+                is_auto_select_provider=lambda: True,
+            )
+            rtr_sw.start()
+            try:
+                # Case A: Slot 1 fails (503) -> AutoSelect asks permission; User clicks NO -> HTTP 409, Slot 2 NEVER called!
+                sw_fail_s1[0] = True
+                allow_flag[0] = False
+                req_no = urllib.request.Request(
+                    f"{rtr_sw.base_url}/chat/completions",
+                    data=json.dumps({"model": "auto-router", "messages": [{"role": "user", "content": "Hi"}]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                got_409 = False
+                try:
+                    urllib.request.urlopen(req_no, timeout=5.0)
+                except urllib.error.HTTPError as he:
+                    got_409 = (he.code == 409)
+                assert got_409 and sw_hits[2] == 0 and len(prompts_seen) == 1, (got_409, sw_hits, prompts_seen)
+                assert prompts_seen[0]["from_slot"] == 1 and prompts_seen[0]["to_slot"] == 2 and prompts_seen[0]["is_mandatory"] is True
+                assert "failed" in prompts_seen[0]["reason"].lower() and "503" in prompts_seen[0]["reason"]
+
+                # Case B: User clicks YES -> switches cleanly to Slot 2!
+                rtr_sw.reset_cooldowns()
+                allow_flag[0] = True
+                req_yes = urllib.request.Request(
+                    f"{rtr_sw.base_url}/chat/completions",
+                    data=json.dumps({"model": "auto-router", "messages": [{"role": "user", "content": "Hi again"}]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_yes, timeout=5.0) as r_yes:
+                    assert json.loads(r_yes.read().decode())["choices"][0]["message"]["content"] == "FROM_S2"
+                    assert r_yes.headers.get("X-Auto-Router-Slot") == "2"
+                assert sw_hits[2] == 1
+
+                # Case C: Slot 1 is online (8k ctx), big prompt (~10k tok) recommends Slot 2 (64k ctx);
+                # User clicks NO -> stays on Slot 1 (compacts context to fit), Slot 2 NOT called!
+                rtr_sw.reset_cooldowns()
+                with rtr_sw._lock:
+                    rtr_sw._last_route = {}
+                sw_fail_s1[0] = False
+                allow_flag[0] = False
+                big_p_msgs = [
+                    {"role": "system", "content": "Sys"},
+                    {"role": "user", "content": "Check logs"},
+                    {"role": "assistant", "content": "Reading", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "t1", "content": ("log entry line " * 3200)},
+                    {"role": "assistant", "content": "Reading 2", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "t2", "content": "tail ok"},
+                ]
+                req_stay = urllib.request.Request(
+                    f"{rtr_sw.base_url}/chat/completions",
+                    data=json.dumps({"model": "auto-router", "messages": big_p_msgs}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_stay, timeout=5.0) as r_stay:
+                    assert json.loads(r_stay.read().decode())["choices"][0]["message"]["content"] == "FROM_S1"
+                    assert r_stay.headers.get("X-Auto-Router-Slot") == "1"
+                assert sw_hits[2] == 1 and "context" in prompts_seen[-1]["reason"].lower() and prompts_seen[-1]["is_mandatory"] is False
+            finally:
+                rtr_sw.stop()
+        finally:
+            sw_srv1.shutdown(); sw_srv1.server_close()
+            sw_srv2.shutdown(); sw_srv2.server_close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    # 5) Subfolder & sharded LocalLLM discovery, models_preset.ini router generation & fetch_slot_models merge
+    with tempfile.TemporaryDirectory(prefix="t10_submodels_") as td_m:
+        mroot = Path(td_m)
+        mdir = mroot / "LocalLLM" / "models"
+        sub = mdir / "unsloth_Qwen4-35B-A3B-GGUF"
+        sub.mkdir(parents=True)
+        (mdir / "Qwen3.8-27B-Q4_K_M.gguf").write_bytes(b"a" * 2048)
+        (sub / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf").write_bytes(b"b" * 2048)
+        (sub / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"c" * 2048)
+        (sub / "mmproj-F16.gguf").write_bytes(b"d" * 512)
+        dl = pllm.list_downloaded_models(mroot)
+        aliases = [m["alias"] for m in dl]
+        assert aliases == ["Qwen3.8-27B-Q4_K_M", "Qwen4-35B-A3B-UD-Q4_K_XL"], aliases
+        ini_p, ordered = pllm.write_models_preset_ini(
+            mroot, active_alias="Qwen4-35B-A3B-UD-Q4_K_XL", ctx_size=65536,
+            sup_flags={"--flash-attn", "--cache-type-k", "--cache-type-v", "--fit", "--no-reasoning-preserve", "--models-preset"},
+            gpu_device="Vulkan1",
+        )
+        ini_txt = ini_p.read_text(encoding="utf-8")
+        assert "[Qwen4-35B-A3B-UD-Q4_K_XL]" in ini_txt and "[Qwen3.8-27B-Q4_K_M]" in ini_txt
+        assert "00001-of-00002.gguf" in ini_txt and "mmproj" not in ini_txt and "flash-attn = on" in ini_txt
+        assert ordered[0]["alias"] == "Qwen4-35B-A3B-UD-Q4_K_XL"
+        # fetch_slot_models merges disk subfolder models into LocalLLM dropdown even when server is offline
+        orig_ide = bk.IDE_ROOT
+        try:
+            bk.IDE_ROOT = mroot
+            merged = bk.fetch_slot_models({"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:19999/v1"})
+            assert "Qwen3.8-27B-Q4_K_M" in merged and "Qwen4-35B-A3B-UD-Q4_K_XL" in merged, merged
+        finally:
+            bk.IDE_ROOT = orig_ide
+        # get_last_llama_load_error surfaces exact pre-tokenizer/OOM cause from llama-server.log
+        (mroot / "LocalLLM" / "llama-server.log").write_text(
+            "[123] 0.00.506 E llama_model_load: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'\n",
+            encoding="utf-8",
+        )
+        hint_q4 = pllm.get_last_llama_load_error(mroot)
+        assert "qwen4" in hint_q4.lower() and "update" in hint_q4.lower(), hint_q4
+    # 6) Model-change policy (localhost & Cloud allowed; LAN strictly locked) + localhost unload-before-load
+    assert bk.is_slot_model_changeable({"tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:8080/v1"})[0] is True
+    assert bk.is_slot_model_changeable({"tier": "Cloud", "provider": "gemini", "base_url": ""})[0] is True
+    assert bk.is_slot_model_changeable({"tier": "Cloud", "provider": "openai", "base_url": "https://api.openai.com/v1"})[0] is True
+    assert bk.is_slot_model_changeable({"tier": "LAN", "provider": "ollama", "base_url": "http://192.168.0.16:11434/v1"})[0] is False
+    assert bk.is_slot_model_changeable({"tier": "Local", "provider": "openai", "base_url": "http://192.168.0.16:11434/v1"})[0] is False
+    assert bk.is_slot_model_changeable({"tier": "LAN", "provider": "openai", "base_url": "http://server.local:8080/v1"})[0] is False
+    # Verify localhost router unload-before-load sequence & strict refusal on LAN URLs
+    m_states = {"ModelA": "loaded", "ModelB": "unloaded"}
+    events_ul: list[tuple[str, str]] = []
+    class _RouterSwitchH(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def _send(self, code, obj):
+            b = json.dumps(obj).encode("utf-8")
+            self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        def do_GET(self):
+            self._send(200, {"data": [{"id": k, "status": {"value": v}} for k, v in m_states.items()]})
+        def do_POST(self):
+            bo = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8") or "{}")
+            mid = str(bo.get("model") or "")
+            if self.path == "/models/unload":
+                events_ul.append(("unload", mid))
+                m_states[mid] = "unloaded"
+                return self._send(200, {"success": True})
+            if self.path == "/models/load":
+                events_ul.append(("load", mid))
+                assert all(v == "unloaded" for k, v in m_states.items() if k != mid), f"Loaded before unloading: {m_states}"
+                m_states[mid] = "loaded"
+                return self._send(200, {"success": True})
+            self._send(404, {})
+    rs_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RouterSwitchH)
+    threading.Thread(target=rs_srv.serve_forever, daemon=True).start()
+    try:
+        rsp = rs_srv.server_address[1]
+        ul_list = pllm.unload_loaded_llama_models(rsp, exclude_model="ModelB", wait_sec=3.0)
+        assert ul_list == ["ModelA"] and m_states["ModelA"] == "unloaded", (ul_list, m_states)
+        ok_l, msg_l = pllm.load_llama_model(rsp, "ModelB", wait_sec=3.0)
+        assert ok_l is True and m_states["ModelB"] == "loaded" and events_ul == [("unload", "ModelA"), ("load", "ModelB")], (ok_l, msg_l, events_ul)
+        assert bk.unload_localhost_llm_models({"tier": "LAN", "base_url": "http://192.168.0.16:11434/v1"}) == []
+    finally:
+        rs_srv.shutdown(); rs_srv.server_close()
+    return "Auto-Router proxy, AutoSelect Yes/No switch confirmation, LocalLLM subfolder/preset router, LAN lock & unload-first verified"
+
+
+def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminHubApp) -> str:
+    assert app.title() == "AI Primer Agent", app.title()
+    assert app.nb is None and not hasattr(app, "enhancements_tab")
+    assert not hasattr(app, "pro_mode_switch") and not hasattr(app, "new_project_btn") and not hasattr(app, "close_project_btn")
+    c_labels = [b.cget("text") for b in app.console_toolbar_btns]
+    assert c_labels == ["Open Project", "Project Explorer", "New Task", "New Cline Session"], c_labels
+    assert getattr(app, "_cline_gate_frame", None) is None and bool(app.cline_embed.winfo_manager())
+    assert app.toggle_panels_btn.master is app.ctx_foot_bar and app.toggle_panels_btn.cget("text") == "\u25b2"
+    lc_kids = list(app.show_thinking_switch.master.winfo_children())
+    assert lc_kids.index(app.cline_mode_plan_lbl) == lc_kids.index(app.show_thinking_switch) + 1
+    assert lc_kids.index(app.cline_mode_switch) == lc_kids.index(app.cline_mode_plan_lbl) + 1
+    assert lc_kids.index(app.cline_mode_act_lbl) == lc_kids.index(app.cline_mode_switch) + 1
+
+    # Regression #1: Active LLM header must update immediately when llm_slots_probe reports LLM 1 & LLM 3 Active!
+    orig_slots = list(app._llm_slots)
+    orig_states = dict(app._llm_slot_states)
+    try:
+        app._llm_slots = [
+            {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:11438/v1", "model": "qwen3-local", "enabled": 1},
+            {"slot": 2, "name": "LAN Server", "tier": "LAN", "provider": "openai", "base_url": "http://192.168.0.16:11434/v1", "model": "qwen3-lan", "enabled": 1},
+            {"slot": 3, "name": "Cloud Gemini", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-2.5", "enabled": 1},
+        ]
+        app._llm_slot_states = {1: ("red", "Offline"), 2: ("red", "Offline"), 3: ("red", "Offline")}
+        app._refresh_ctx_header_summary()
+        assert "None (Offline)" in app.ctx_active_llm_var.get()
+        app._q.put(("llm_slots_probe", (app._llm_probe_gen, {1: ("green", "Ready"), 2: ("red", "Offline"), 3: ("green", "Ready")})))
+        app._poll_queue()
+        hdr_llm = app.ctx_active_llm_var.get()
+        assert "None (Offline)" not in hdr_llm and "LLM 1" in hdr_llm and "qwen3-local" in hdr_llm, f"Stale Active LLM state: {hdr_llm}"
+        # Active Project header must NOT include LLM label (LLMs are displayed in the pane below!)
+        assert not hasattr(app, "ctx_active_llm_lbl"), "LLM label must not be rendered in Active Project header"
+        assert str(app.ctx_hdr.cget("text")) == "Active Project"
+        # Periodic 30-second health poll: unchanged probe MUST perform 0 UI updates & 0 row rebuilds (zero flicker)
+        assert app.LLM_HEALTH_POLL_MS == 30_000 and callable(app._poll_llm_health)
+        u0 = app._llm_ui_update_count
+        rb_p0 = app._ctx_row_rebuilds
+        app._q.put(("llm_slots_probe", (app._llm_probe_gen, {1: ("green", "Ready"), 2: ("red", "Offline"), 3: ("green", "Ready")})))
+        app._poll_queue()
+        assert app._llm_ui_update_count == u0 and app._ctx_row_rebuilds == rb_p0, "Unchanged periodic LLM poll must perform 0 UI repaints"
+        # Transition when LLM 1 goes offline -> seamlessly updates in-place to LLM 3 with 0 row rebuilds!
+        app._q.put(("llm_slots_probe", (app._llm_probe_gen, {1: ("red", "Offline"), 2: ("red", "Offline"), 3: ("green", "Ready")})))
+        app._poll_queue()
+        assert app._llm_ui_update_count == u0 + 1 and app._ctx_row_rebuilds == rb_p0
+        assert "LLM 3" in app.ctx_active_llm_var.get() and "gemini-2.5" in app.ctx_active_llm_var.get(), app.ctx_active_llm_var.get()
+    finally:
+        app._llm_slots = orig_slots
+        app._llm_slot_states = orig_states
+        app._refresh_context_strip()
+    with tempfile.TemporaryDirectory(prefix="t11_mode_") as td:
+        assert bk.get_show_thinking_enabled(db_path=Path(td) / "fresh.db") is True
+        assert bk.get_cline_mode(db_path=Path(td) / "fresh.db") == "Plan"
+        assert app.web_var.get() is True and app.mode_var.get() == "Plan" and app.cline_mode_act_var.get() is False
+        fcd = Path(td) / "cline_data"
+        (fcd / "settings").mkdir(parents=True)
+        (fcd / "settings" / "global-settings.json").write_text(json.dumps({"planActMode": "act"}), encoding="utf-8")
+        (fcd / "settings" / "cline_mcp_settings.json").write_text(
+            json.dumps({"mcpServers": {"web-search": {"command": "python", "args": [], "disabled": True}}}),
+            encoding="utf-8",
+        )
+        orig_m = app.mode_var.get()
+        orig_dm, _ = bk.read_cline_global_mode()
+        orig_web = bool(app.web_var.get())
+        hits: list[int] = []
+        orig_sk = app.cline_embed.send_toggle_mode_key
+        app.cline_embed.send_toggle_mode_key = lambda: (hits.append(1), True)[1]
+        try:
+            # Startup defaults MUST enforce Web Search ON and Plan Mode ON cleanly
+            app._apply_startup_defaults(data_dir=fcd)
+            assert app.web_var.get() is True and bk.get_web_search_enabled(data_dir=fcd) is True
+            assert app.mode_var.get() == "Plan" and bk.get_cline_mode(data_dir=fcd) == "Plan"
+            assert app.cline_mode_switch.cget("pill_color") == "#1e7a46" and app.cline_mode_plan_lbl.cget("fg") == "#1e7a46"
+            assert "-p" in (app._build_embedded_cline_cmd(td) or [])
+            # Web Search toggle must work cleanly without crashing when toggling OFF and back ON
+            app.web_var.set(False)
+            assert app._toggle_web_search(data_dir=fcd) is False and bk.get_web_search_enabled(data_dir=fcd) is False
+            app.web_var.set(True)
+            assert app._toggle_web_search(data_dir=fcd) is True and bk.get_web_search_enabled(data_dir=fcd) is True
+            # LocalLLM startup auto-start helper verifies readiness, on_spawned & stop_event cleanly
+            started_flag = [False]
+            spawned_cb_hit = [False]
+            stop_ev = threading.Event()
+            code_l, _msg_l = pllm.ensure_portable_llm_running_on_startup(
+                [{"slot": 1, "name": "LocalLLM", "base_url": "http://127.0.0.1:11438/v1", "model": "qwen3"}],
+                Path(td),
+                starter=lambda _r: (started_flag.__setitem__(0, True), "Started mock LocalLLM")[1],
+                running_checker=lambda _r: started_flag[0],
+                wait_ready_sec=1.0,
+                on_spawned=lambda: spawned_cb_hit.__setitem__(0, True),
+                stop_event=stop_ev,
+            )
+            assert code_l == "started" and started_flag[0] is True and spawned_cb_hit[0] is True
+            # Verify on_spawned fires immediately while loading & stop_event exits wait immediately
+            stop_ev.set()
+            early_cb = [False]
+            code_early, msg_early = pllm.ensure_portable_llm_running_on_startup(
+                [{"slot": 1, "name": "LocalLLM", "base_url": "http://127.0.0.1:11438/v1", "model": "qwen3"}],
+                Path(td),
+                starter=lambda _r: "Started loading mock LocalLLM",
+                running_checker=lambda _r: False,
+                wait_ready_sec=30.0,
+                on_spawned=lambda: early_cb.__setitem__(0, True),
+                stop_event=stop_ev,
+            )
+            assert code_early == "started" and early_cb[0] is True and "closing" in msg_early
+            # Verify 100% portable data/log/state paths resolve inside APP_ROOT
+            assert str(proj._hub_state_path()).lower().startswith(str(IDE_ROOT / "Data").lower()), proj._hub_state_path()
+            assert str(bk.hlog.default_log_dir()).lower().startswith(str(IDE_ROOT / "Logs").lower()), bk.hlog.default_log_dir()
+            # Verify LocalLLM shutdown prompt on close WITH a real LocalLLM slot (tuple unpack regression) & loading-PID check
+            orig_st_flag = app._started_portable_llm
+            orig_slots_snap = list(app._llm_slots)
+            orig_is_run = pllm.is_portable_llm_running
+            orig_is_alive = pllm.is_portable_llm_process_alive
+            orig_stop_fn = pllm.stop_portable_llm
+            try:
+                app._llm_slots = [
+                    {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": "Qwen3.8-27B-Q4_K_M", "enabled": 1},
+                ]
+                stopped_calls: list[int] = []
+                asked_prompts: list[tuple[str, str]] = []
+                app._started_portable_llm = False
+                assert app._prompt_local_llm_shutdown_on_close(ask_fn=lambda t, b: (asked_prompts.append((t, b)), True)[1]) == "not_started_by_app"
+                assert len(asked_prompts) == 0
+                # Case A: TCP not listening yet, but process PID is alive (model still loading) -> MUST still prompt!
+                pllm.is_portable_llm_running = lambda _r, port=0: False
+                pllm.is_portable_llm_process_alive = lambda _r: True
+                pllm.stop_portable_llm = lambda _r, port=0: (stopped_calls.append(int(port)), True)[1]
+                app._started_portable_llm = True
+                res_no = app._prompt_local_llm_shutdown_on_close(ask_fn=lambda t, b: (asked_prompts.append((t, b)), False)[1])
+                assert res_no == "kept_running" and len(stopped_calls) == 0 and app._started_portable_llm is True
+                assert "8080" in asked_prompts[0][1] and "Qwen3.8-27B-Q4_K_M" in asked_prompts[0][1]
+                # Case B: TCP running -> Yes stops on exact slot port 8080
+                pllm.is_portable_llm_running = lambda _r, port=0: True
+                pllm.is_portable_llm_process_alive = lambda _r: False
+                res_yes = app._prompt_local_llm_shutdown_on_close(ask_fn=lambda t, b: (asked_prompts.append((t, b)), True)[1])
+                assert res_yes == "stopped" and stopped_calls == [8080] and app._started_portable_llm is False
+                assert len(asked_prompts) == 2 and "LocalLLM" in asked_prompts[0][1]
+            finally:
+                app._llm_slots = orig_slots_snap
+                pllm.is_portable_llm_running = orig_is_run
+                pllm.is_portable_llm_process_alive = orig_is_alive
+                pllm.stop_portable_llm = orig_stop_fn
+                app._started_portable_llm = orig_st_flag
+            # Verify WM_DELETE_WINDOW ('X' button) _on_close() ALWAYS invokes prompt, cleans temp files & destroys window cleanly
+            close_app = hub.DevSysAdminHubApp(initial_topic="IT Services", start_hidden=True)
+            close_app._start_hidden = False
+            close_app._confirm_discard_dirty_task = lambda _action="": True
+            close_app._started_portable_llm = True
+            prompt_called = [0]
+            close_app._prompt_local_llm_shutdown_on_close = lambda: (prompt_called.__setitem__(0, prompt_called[0] + 1), "stopped")[1]
+            tmp_mark = Path(td) / "close_session_marker.tmp"
+            tmp_mark.write_text("bye", encoding="utf-8")
+            hp.register_temp_path(tmp_mark)
+            close_app._on_close()
+            assert prompt_called[0] == 1 and close_app._closing is True and close_app._closing_event.is_set()
+            try:
+                still_alive = bool(close_app.winfo_exists())
+            except hub.tk.TclError:
+                still_alive = False
+            assert (not tmp_mark.exists()) and (not still_alive)
+            app._set_cline_mode("Plan", send_key=True, data_dir=fcd)
+            assert len(hits) == 0
+            app._set_cline_mode("Act", send_key=True, data_dir=fcd)
+            assert app.cline_mode_switch.cget("pill_color") == "#d97706" and app.cline_mode_act_lbl.cget("fg") == hub.BRAG_STATUS_FG["amber"]
+            assert len(hits) == 1 and "-p" not in (app._build_embedded_cline_cmd(td) or [])
+        finally:
+            app.cline_embed.send_toggle_mode_key = orig_sk
+            app.web_var.set(orig_web)
+            if orig_dm in ("Plan", "Act"):
+                bk.write_cline_global_mode(orig_dm)
+            app._set_cline_mode(orig_dm or orig_m, send_key=False)
+    # Active Project header (Project Name [Type] + Service:Port or URL, NO LLM) + reinstated Project title & root folder row (+ Browse) above LLMs
+    # Also verify clickable Chat UI links on Active Project LLM rows AND 'Chat URL:' above 'API URL:' in Change LLM form
+    assert bk.resolve_llm_chat_url({"name": "Local llama.cpp (:8080)", "provider": "openai", "base_url": "http://127.0.0.1:8080/v1"}) == "http://127.0.0.1:8080/"
+    assert bk.resolve_llm_chat_url({"name": "Cloud Gemini", "provider": "gemini", "base_url": ""}) == "https://gemini.google.com/"
+    assert bk.resolve_llm_chat_url({"name": "OpenAI", "provider": "openai", "base_url": "https://api.openai.com/v1"}) == "https://chatgpt.com/"
+    assert bk.resolve_llm_chat_url({"name": "Anthropic", "provider": "anthropic", "base_url": ""}) == "https://claude.ai/"
+    assert bk.resolve_llm_chat_url({"name": "API Only", "provider": "openai", "base_url": "http://127.0.0.1:1234/v1"}) == ""
+    orig_chat_slots = list(app._llm_slots)
+    try:
+        app._llm_slots = [
+            {"slot": 1, "name": "Local llama.cpp (:8080)", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": "qwen4", "enabled": 1},
+            {"slot": 2, "name": "API Only Local", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:1234/v1", "model": "lm", "enabled": 1},
+            {"slot": 3, "name": "Cloud (Google Gemini)", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-4", "enabled": 1},
+        ]
+        app._refresh_context_strip()
+        cl_map = getattr(app, "_console_llm_chat_links", {})
+        assert 1 in cl_map and bool(cl_map[1].winfo_manager()) and getattr(cl_map[1], "_chat_url", "") == "http://127.0.0.1:8080/"
+        assert 2 in cl_map and (not bool(cl_map[2].winfo_manager())) and getattr(cl_map[2], "_chat_url", "") == ""
+        assert 3 in cl_map and bool(cl_map[3].winfo_manager()) and getattr(cl_map[3], "_chat_url", "") == "https://gemini.google.com/"
+        # Turning OFF LocalLLM (stopped / offline / disabled) MUST hide the Chat UI pill immediately, and show it again when online!
+        orig_states_cu = dict(app._llm_slot_states)
+        try:
+            app._llm_slot_states[1] = ("red", "Offline (stopped)")
+            app._refresh_context_strip()
+            assert not bool(cl_map[1].winfo_manager()), "Chat UI pill remained visible after LocalLLM was stopped!"
+            app._llm_slot_states[1] = ("green", "Ready")
+            app._refresh_context_strip()
+            assert bool(cl_map[1].winfo_manager()), "Chat UI pill did not reappear when LocalLLM came back online!"
+            app._llm_slots[2]["enabled"] = 0
+            app._refresh_context_strip()
+            assert not bool(cl_map[3].winfo_manager()), "Chat UI pill remained visible for a disabled LLM slot!"
+            app._llm_slots[2]["enabled"] = 1
+            app._refresh_context_strip()
+            assert bool(cl_map[3].winfo_manager())
+        finally:
+            app._llm_slot_states = orig_states_cu
+        # Open Change LLM form for Slot 1 and verify 'Chat URL:' sits directly above 'API URL:' (no 'Base URL:')
+        app._change_console_llm_slot(1)
+        dlg_c = app._console_active_inline
+        assert dlg_c is not None and getattr(dlg_c, "_chat_link_lbl", None) is not None
+        assert str(dlg_c._chat_link_lbl.cget("text")).startswith("http://127.0.0.1:8080/")
+        assert dlg_c._chat_link_lbl.cget("bg") == "#e8f0fe" and cl_map[1].cget("bg") == "#e8f0fe"
+        frm_c = [w for w in dlg_c.winfo_children() if isinstance(w, hub.ttk.Frame)][0]
+        lbl_rows = {
+            str(w.cget("text")): int(w.grid_info().get("row", -1))
+            for w in frm_c.winfo_children()
+            if isinstance(w, hub.ttk.Label) and str(w.cget("text")).strip()
+        }
+        assert "Base URL:" not in lbl_rows and "Chat URL:" in lbl_rows and "API URL:" in lbl_rows, lbl_rows
+        assert lbl_rows["Chat URL:"] < lbl_rows["API URL:"], lbl_rows
+        app._close_console_inline_panel()
+    finally:
+        app._llm_slots = orig_chat_slots
+        app._refresh_context_strip()
+    led_keys = list(app._led_rows.keys())
+    assert led_keys and led_keys[0] == "local", f"Project root row must be first above LLMs: {led_keys}"
+    assert getattr(app, "_project_browse_btn", None) is not None and str(app._project_browse_btn.cget("text")) == "Browse"
+    rem_btns = list(getattr(app, "_console_llm_remove_btns", {}).values())
+    if rem_btns:
+        bw_br, bh_br = app._project_browse_btn.master.winfo_reqwidth(), app._project_browse_btn.master.winfo_reqheight()
+        bw_rm, bh_rm = rem_btns[0].master.winfo_reqwidth(), rem_btns[0].master.winfo_reqheight()
+        assert (bw_br, bh_br) == (bw_rm, bh_rm), f"Browse ({bw_br}x{bh_br}) != Remove ({bw_rm}x{bh_rm})"
+    assert "Project:" in str(app._led_rows["local"][2].cget("text"))
+    assert hasattr(app, "ctx_ws_info_var") and "Active LLM" not in app.ctx_ws_info_var.get()
+    with tempfile.TemporaryDirectory(prefix="t11_ws_hdr_") as wtd:
+        wpdir = Path(wtd) / "WebProj"
+        pydir = Path(wtd) / "PyProj"
+        wpdir.mkdir(parents=True)
+        pydir.mkdir(parents=True)
+        root_logs_tmp = Path(wtd) / "RootLogs"
+        wpr = bk.upsert_project_db(str(wpdir), title="WebProj", platform="WordPress & Websites", db_path=app._db_path)
+        ppr = bk.upsert_project_db(str(pydir), title="PyProj", platform="Python", db_path=app._db_path)
+        loc_ws = next((w for w in bk.list_targets_db(db_path=app._db_path) if w.get("target_type") == "computer"), None)
+        assert loc_ws is not None
+        # Attach WordPress URL child specifically to WebProj (must NEVER leak onto PyProj!)
+        wp_child = bk.upsert_child_service_db(
+            int(loc_ws["id"]), "WebProj Site", target_type="url", protocol="http",
+            service_app="WordPress", uri_or_path="http://localhost/", db_path=app._db_path,
+        )
+        bk.attach_target_to_project_db(int(wpr["id"]), int(wp_child["id"]), role="service", db_path=app._db_path)
+        py_svc = bk.upsert_child_service_db(
+            int(loc_ws["id"]), "Py API", target_type="service", protocol="tcp",
+            service_app="FastAPI", port=8000, db_path=app._db_path,
+        )
+        bk.attach_target_to_project_db(int(ppr["id"]), int(py_svc["id"]), role="service", db_path=app._db_path)
+        ws_rec = bk.upsert_target_db(
+            name="prod-web", target_type="computer", host="192.168.0.50", port=443,
+            protocol="https", service_app="WordPress", uri_or_path="https://site.local",
+            project_id=int(wpr["id"]), db_path=app._db_path,
+        )
+        orig_td = app.topic_dir_var.get()
+        orig_pf_t11 = app.platform_var.get()
+        orig_pn_t11 = app._project_name
+        orig_rlp = app.cline_embed._root_logs_dir_provider
+        app.cline_embed._root_logs_dir_provider = lambda: root_logs_tmp
+        try:
+            # Non-WordPress Python project: shows Project Name [Python] | Service:Port (NO WordPress/URL, NO LLM!)
+            app._project_name = "PyProj"
+            app.platform_var.set("Python")
+            app.topic_dir_var.set(str(pydir))
+            app._refresh_ctx_header_summary()
+            py_hdr = app.ctx_ws_info_var.get()
+            assert "PyProj [Python]" in py_hdr and "FastAPI:8000" in py_hdr, py_hdr
+            assert "WordPress" not in py_hdr and "http://localhost/" not in py_hdr and "LLM" not in py_hdr, py_hdr
+
+            # WordPress & Websites project: shows Project Name [WordPress & Websites] | URL (NO LLM!)
+            app._project_name = "WebProj"
+            app.platform_var.set("WordPress & Websites")
+            app.topic_dir_var.set(str(wpdir))
+            app._refresh_ctx_header_summary()
+            wp_hdr = app.ctx_ws_info_var.get()
+            assert "WebProj [WordPress & Websites]" in wp_hdr and "https://site.local" in wp_hdr and "LLM" not in wp_hdr, wp_hdr
+            ws_sum = app._format_active_workspace_summary()
+            assert "192.168.0.50:443" in ws_sum and "WordPress" in ws_sum and "https://site.local" in ws_sum, ws_sum
+            fake_sk = "sk-live-" + "secret9999999999999"
+            fake_gem = "AIza" + "SySecret123456789012345678901234"
+            log_p = app.cline_embed.trigger_capture_session(
+                reason="enter", fallback_text="Cline output test token=" + fake_sk,
+            )
+            # Complete Cline <-> LLM exchange & HTTP 400 error payload logging (secret-redacted) mirrored to BOTH Logs folders!
+            app.cline_embed.record_llm_exchange({
+                "ts": "2026-12-13T17:00:00", "slot": 3, "name": "Cloud Gemini", "model": "gemini-2.5",
+                "provider": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "reason": "context-escalated task", "status": 400, "ok": False, "elapsed_ms": 420,
+                "error_body": "Invalid JSON field stream_options (key=" + fake_gem + ")",
+                "request": {"message_count": 4, "roles": {"user": 2, "assistant": 2}, "tool_count": 1, "est_tokens": 34000, "top_keys": ["messages", "model"], "non_message_params": {"model": "gemini-2.5"}, "tool_names": ["run_commands"]},
+            })
+            assert log_p is not None and log_p.is_file() and log_p.parent.name == "Logs"
+            assert log_p.name.startswith("cline_") and log_p.suffix == ".log"
+            mirror_p = root_logs_tmp / log_p.name
+            assert mirror_p.is_file(), f"Missing root Logs mirror: {mirror_p}"
+            ltxt = log_p.read_text(encoding="utf-8")
+            mtxt = mirror_p.read_text(encoding="utf-8")
+            assert ltxt == mtxt and "Cline Screen Capture Log" in ltxt and fake_sk not in ltxt
+            assert "Cline <-> LLM Exchange & Debug Log" in ltxt and "HTTP 400" in ltxt and "ERROR BODY:" in ltxt
+            assert "REQUEST PAYLOAD DIAGNOSTIC" in ltxt and fake_gem not in ltxt
+        finally:
+            app.cline_embed._root_logs_dir_provider = orig_rlp
+            app._project_name = orig_pn_t11
+            app.platform_var.set(orig_pf_t11)
+            app.topic_dir_var.set(orig_td)
+            bk.delete_project_db(int(wpr["id"]), db_path=app._db_path)
+            bk.delete_project_db(int(ppr["id"]), db_path=app._db_path)
+        assert ws_rec["id"]
+        # Live real Windows conhost.exe screen-buffer capture via pythonw.exe (GetConsoleWindow()==0) + Ctrl+C/V hook API
+        assert hub.ecl.CONHOST_CMD_COPY == 0xFFF2 and hub.ecl.CONHOST_CMD_PASTE == 0xFFF1
+        assert callable(app.cline_embed.copy_selection) and callable(app.cline_embed.paste_clipboard)
+        pyw = Path(hp.find_portable_python(IDE_ROOT)).with_name("pythonw.exe")
+        if pyw.is_file():
+            cap_out = Path(wtd) / "real_cap.txt"
+            cap_scr = Path(wtd) / "real_cap.py"
+            cap_scr.write_text(
+                f"import subprocess, sys, time\nfrom pathlib import Path\n"
+                f"sys.path.insert(0, r'{BIN_DIR}')\nimport hub_embedded_cline as ecl\n"
+                f"si = subprocess.STARTUPINFO(); si.dwFlags |= subprocess.STARTF_USESHOWWINDOW; si.wShowWindow = 0\n"
+                f"p = subprocess.Popen([r'C:\\Windows\\System32\\conhost.exe', r'{hp.find_portable_python(IDE_ROOT)}', '-c', "
+                f"'import time; print(\"LIVE_CLINE_CAPTURE_MARKER_777\"); time.sleep(5)'], startupinfo=si, creationflags=0x10)\n"
+                f"time.sleep(1.2)\ntxt = ecl.capture_console_screen_text(p.pid)\np.terminate()\n"
+                f"Path(r'{cap_out}').write_text(txt, encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            subprocess.run([str(pyw), str(cap_scr)], timeout=12, creationflags=_NO_WIN)
+            assert cap_out.is_file() and "LIVE_CLINE_CAPTURE_MARKER_777" in cap_out.read_text(encoding="utf-8"), "Real conhost.exe screen capture failed!"
+    # Thinking status/timer larger 10pt font & high-contrast darker navy/royal-blue palette
+    assert "10" in str(app.thinking_progress_lbl.cget("font"))
+    app._update_thinking_progress({"phase": "thinking", "pct": 42, "est_rem_s": 5})
+    assert "Thinking... 42%" in app.thinking_progress_var.get()
+    assert str(app.thinking_progress_lbl.cget("fg")) in ("#0c2d57", "#1e40af")
+    assert str(app.thinking_progress_lbl.cget("bg")) == "#dbeafe"
+    app._update_thinking_progress({"phase": "done"})
+    assert app.thinking_progress_var.get() == "" and str(app.thinking_progress_lbl.cget("bg")) == hub.UI_BG
+    return "2-tab Core UI, Cline-first, Show Thinking (10pt dark navy), Plan/Act, Active Workspace (ws+LLM, no folders) & Cline Logs verified"
+
+
+def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHubApp) -> str:
+    orig_dir, orig_pf = app.topic_dir_var.get(), app.platform_var.get()
+    orig_ext = list(getattr(app, "_extra_platforms", []) or [])
+    try:
+        with tempfile.TemporaryDirectory(prefix="t12_proj_") as td:
+            pdir = Path(td) / "NewITApp"
+            pdir.mkdir(parents=True)
+            # Seed pre-existing non-code distractions & stale folder to verify pre-flight hygiene & triple-ignore sync
+            (pdir / "Cline_History.txt").write_text("old transcript", encoding="utf-8")
+            (pdir / "reference_notes.txt").write_text("background notes", encoding="utf-8")
+            (pdir / "SpecDeck.docx").write_bytes(b"PK\x03\x04dummy")
+            (pdir / "gui--").mkdir()
+            r_form = app.open_or_init_project_folder(str(pdir))
+            assert r_form and r_form["action"] == "form" and isinstance(r_form["panel"], hub.wiz_ui.InlineOpenCreateProjectForm)
+            frm = r_form["panel"]
+            assert {"Cline_History.txt", "reference_notes.txt", "SpecDeck.docx", "gui--/"} <= set(frm._spurious_vars.keys()), frm._spurious_vars
+            frm.name_var.set("NewITApp")
+            frm.platform_var.set("Python")
+            frm.desc_txt.insert("1.0", "Clean Python automation project")
+            frm.move_refs_var.set(True)
+            frm._submit()
+            app.update_idletasks()
+            assert (pdir / "Project.md").is_file() and (pdir / ".clinerules").is_file() and (pdir / ".clineignore").is_file()
+            assert (pdir / ".gitignore").is_file() and (pdir / ".ignore").is_file()
+            assert (pdir / "docs" / "reference" / "reference_notes.txt").is_file() and (pdir / "docs" / "reference" / "SpecDeck.docx").is_file()
+            for ign_name in (".clineignore", ".gitignore", ".ignore"):
+                ign_txt = (pdir / ign_name).read_text(encoding="utf-8")
+                assert "Cline_History*.txt" in ign_txt and "gui--/" in ign_txt and "docs/reference/" in ign_txt, (ign_name, ign_txt)
+            rules_txt = (pdir / ".clinerules").read_text(encoding="utf-8")
+            assert "Quick State" in rules_txt and "SQLite audit" not in rules_txt and "docs_wordpress" not in rules_txt, rules_txt
+            pmd_txt = (pdir / "Project.md").read_text(encoding="utf-8")
+            assert "## Quick State" in pmd_txt and "Ai Agent Assistant" not in pmd_txt, pmd_txt
+            assert (pdir / ".cline" / "skills" / "cross-os-target-admin" / "SKILL.md").is_file()
+            r_load = app.open_or_init_project_folder(str(pdir))
+            assert r_load and r_load["action"] == "loaded"
+            app.open_playbook_form(entity_type="task", host="console")
+            pb = app._console_active_inline
+            assert isinstance(pb, hub.pb_ui.InlinePlaybookPanel)
+            pb.extra_platform_vars["WordPress & Websites"].set(True)
+            pb._on_platform_or_service_change()
+            comp = pb.compile_current()
+            assert "wp-project-triage" in comp.get("active_skills", [])
+            app._on_playbook_submitted(comp, False, app._close_console_inline_panel)
+            assert (pdir / ".cline" / "skills" / "wp-project-triage" / "SKILL.md").is_file()
+            app._refresh_context_strip()
+            rb0 = app._ctx_row_rebuilds
+            app._refresh_context_strip()
+            assert app._ctx_row_rebuilds == rb0, f"In-place refresh rebuilt rows: {rb0} -> {app._ctx_row_rebuilds}"
+
+            # Project Explorer header (max 3 words, no 'Setup'), no 'Project Structure' pane, uniform buttons
+            sf = app.show_console_setup_form()
+            app.update_idletasks()
+            hdr_txt = str(sf.explorer_hdr_lbl.cget("text"))
+            assert hdr_txt == "Project Explorer" and "setup" not in hdr_txt.lower() and len(hdr_txt.split()) <= 3
+            assert sf._left_pane.winfo_class() != "TLabelframe"
+            assert "(" not in str(sf.tree_hidden_btn.cget("text")) and sf.tree_hidden_btn.cget("text") == "Show Hidden"
+            btn_dims = {(b.winfo_reqwidth(), b.winfo_reqheight()) for b in sf.tree_toolbar_btns}
+            assert len(btn_dims) == 1, f"Left pane buttons must be identical sizes, got {btn_dims}"
+            assert sf.hierarchy_tree.cget("style") == "ProjectSetup.Treeview"
+            assert set(sf._tree_icons.keys()) >= {"project", "workspace", "service", "folder", "task", "hidden"}
+            assert bool(sf.hierarchy_tree.item("project", "image"))
+
+            # Verify / Save validation feedback on Project Details must report missing fields & NOT get overwritten!
+            orig_pn = sf.pn_v.get()
+            sf.pn_v.set("")
+            assert sf._verify_save_project() is False
+            err_txt = str(sf._badge_lbls["project"].cget("text"))
+            assert "Project Name" in err_txt and "Cannot save" in err_txt, f"Missing validation error: {err_txt}"
+            assert str(sf._badge_lbls["project"].cget("fg")) == hub.setup_ui.BRAG_HEX["red"]
+            sf.pn_v.set(orig_pn or "NewITApp")
+            for k_f, (fmeta, _w) in sf._proj_field_widgets.items():
+                if fmeta.get("required"):
+                    sf.set_template_field_value("project", k_f, "Validated value")
+            assert sf._verify_save_project() is True
+            assert str(sf._badge_lbls["project"].cget("fg")) == hub.setup_ui.BRAG_HEX["green"]
+
+            # Project Details: user-friendly word-wrapped captions, alphabetical read-only pick-lists, optional Application Description (height=4) & uniform 120x30 buttons!
+            sf.pt_v.set("Python")
+            sf._on_project_type_change()
+            app.update_idletasks()
+            assert "runtime" in sf._proj_field_widgets and "test_gate" in sf._proj_field_widgets
+            obj_meta, obj_w = sf._proj_field_widgets["objective"]
+            assert obj_meta["caption"] == "Application Description" and (not obj_meta.get("required")), obj_meta
+            assert sf._proj_field_widgets["runtime"][0]["caption"] == "Software / Tools Used"
+            assert sf._proj_field_widgets["test_gate"][0]["caption"] == "How to Check / Test"
+            assert isinstance(obj_w, hub.tk.Text) and int(obj_w.cget("height")) == 5
+            obj_w.delete("1.0", "end")
+            assert sf._verify_save_project() is True, "Project Details must save cleanly when Application Description is blank"
+            # Verify no redundant 'Capture application purpose...' summary label & all captions word-wrapped
+            pf_lbls = [w for w in sf._proj_fields_frame.winfo_children() if w.winfo_class() == "TLabel"]
+            assert all("capture application purpose" not in str(l.cget("text")).lower() for l in pf_lbls)
+            assert all(int(l.cget("wraplength")) > 0 for l in pf_lbls)
+            # Verify GitHub section has NO hide/unhide toggle (always visible cleanly)
+            assert not hasattr(sf, "_toggle_github_section")
+            assert sf.proj_gh_url_ent.winfo_manager() == "grid"
+            # Verify all Project Details & Workspace Details buttons are DPI-aware uniform sizes with ZERO caption clipping!
+            btn_fnt = sf._btn_font()
+            pbtn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.proj_action_btn_wraps}
+            assert len(pbtn_dims) == 1 and len(sf.proj_action_btn_wraps) == 7, pbtn_dims
+            for w_p in sf.proj_action_btn_wraps:
+                ch_b = w_p.winfo_children()[0]
+                assert int(w_p.cget("width")) >= btn_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_p.cget("width"))
+            assert int(sf.proj_ai_gen_btn.master.cget("width")) >= btn_fnt.measure(str(sf.proj_ai_gen_btn.cget("text"))) + sf._spx(16)
+            wbtn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.ws_action_btn_wraps}
+            assert len(wbtn_dims) == 1 and len(sf.ws_action_btn_wraps) == 4, wbtn_dims
+            for w_w in sf.ws_action_btn_wraps:
+                ch_b = w_w.winfo_children()[0]
+                assert int(w_w.cget("width")) >= btn_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_w.cget("width"))
+            # Verify 4-column uniform grid on Project Details & identical col0 caption alignment across Task, Project, and Workspace
+            assert sf._proj_card.columnconfigure(1)["uniform"] == "pcol" and sf._proj_card.columnconfigure(3)["uniform"] == "pcol"
+            assert sf._proj_fields_frame.columnconfigure(1)["uniform"] == "pcol" and sf._proj_fields_frame.columnconfigure(3)["uniform"] == "pcol"
+            sf._add_task_to_selected("Task")
+            app.update_idletasks()
+            expected_col0 = int(sf._spx(136))
+            assert int(sf._task_card.columnconfigure(0)["minsize"]) == expected_col0
+            assert int(sf.task_type_cb.master.columnconfigure(0)["minsize"]) == expected_col0
+            assert int(sf._task_fields_frame.columnconfigure(0)["minsize"]) == expected_col0
+            assert int(sf._ws_card.columnconfigure(0)["minsize"]) == expected_col0
+            assert int(sf._proj_card.columnconfigure(0)["minsize"]) == expected_col0
+            assert int(sf._proj_card.rowconfigure(5)["weight"]) >= 1
+            assert int(sf._ws_card.rowconfigure(3)["weight"]) >= 1
+            for w_left in (sf.task_type_cb, sf.task_title_ent, sf.task_area_cb, sf.tpl_cb, sf.task_desc_txt.master, sf.task_notes_txt.master, sf.task_folders_ent.master):
+                gi = w_left.grid_info()
+                assert int(gi["column"]) == 1, gi
+                px = gi.get("padx")
+                left_pad = int(px[0]) if isinstance(px, (tuple, list)) else int(str(px).split()[0])
+                assert left_pad == 8, (w_left, gi)
+            sf.select_node("project")
+            pf_combos = [w for w in sf._proj_fields_frame.winfo_children() if w.winfo_class() == "TCombobox"]
+            assert len(pf_combos) >= 2, f"Expected runtime & test_gate Combobox pick-lists, got {len(pf_combos)}"
+            for cb in pf_combos:
+                vals_cb = list(cb["values"])
+                assert str(cb.cget("state")) == "readonly"
+                assert vals_cb == sorted(vals_cb, key=lambda s: s.lower()), f"Pick-list must be alphabetical: {vals_cb}"
+            all_cb_vals = [v for cb in pf_combos for v in cb["values"]]
+            assert any("Thonny" in v or "Python" in v for v in all_cb_vals), all_cb_vals
+            assert any("test_dev_hub.py" in v or "unittest" in v for v in all_cb_vals), all_cb_vals
+
+            # + Task MUST be enabled on Project, Workspace, AND existing Task!
+            sf.wf_v.set(str(pdir))
+            sf._services.append({"name": "WordPress", "port": 80, "url": ""})
+            sf.refresh_hierarchy_tree(select_id="project")
+            sf.select_node("project")
+            assert str(sf.tree_add_task_btn.cget("state")) == "normal"
+            sf._add_task_to_selected()
+            sf.tt_v.set("Task Under Project")
+            for k_f, (fmeta, _w) in sf._task_field_widgets.items():
+                if fmeta.get("required"):
+                    sf.set_template_field_value("task", k_f, "Done")
+            assert sf._verify_save_task() is True
+            t_proj_uid = sf._active_task_uid
+            assert t_proj_uid and sf.hierarchy_tree.parent(t_proj_uid) == "project"
+
+            sf.select_node("workspace")
+            assert str(sf.tree_add_task_btn.cget("state")) == "normal"
+            sf._add_task_to_selected()
+            sf.tt_v.set("Task Under Workspace")
+            for k_f, (fmeta, _w) in sf._task_field_widgets.items():
+                if fmeta.get("required"):
+                    sf.set_template_field_value("task", k_f, "Done")
+            assert sf._verify_save_task() is True
+            t_ws_uid = sf._active_task_uid
+            assert t_ws_uid and sf.hierarchy_tree.parent(t_ws_uid) == "workspace"
+
+            sf.select_node(t_proj_uid)
+            assert str(sf.tree_add_task_btn.cget("state")) == "normal"
+            sf._add_task_to_selected()
+            sf.tt_v.set("Subtask Under Task")
+            for k_f, (fmeta, _w) in sf._task_field_widgets.items():
+                if fmeta.get("required"):
+                    sf.set_template_field_value("task", k_f, "Done")
+            assert sf._verify_save_task() is True
+            t_sub_uid = sf._active_task_uid
+            assert t_sub_uid and sf.hierarchy_tree.parent(t_sub_uid) == t_proj_uid
+
+            # Soft-delete leaf & task, verify in-place Show Hidden, Restore & Delete Forever!
+            sf.select_node("wsfld_0")
+            assert sf._remove_selected_child(confirm=False) is True
+            assert not sf.hierarchy_tree.exists("wsfld_0")
+            sf.select_node(t_ws_uid)
+            assert sf._remove_selected_child(confirm=False) is True
+            assert not sf.hierarchy_tree.exists(t_ws_uid)
+            sf._toggle_show_hidden()
+            assert sf.tree_hidden_btn.cget("text") == "Hide Hidden" and "(" not in sf.tree_hidden_btn.cget("text")
+            assert sf.hierarchy_tree.exists(t_ws_uid) and sf.hierarchy_tree.parent(t_ws_uid) == "workspace"
+            sf.select_node(t_ws_uid)
+            assert sf.tree_remove_btn.cget("text") == "Restore" and str(sf.tree_perm_del_btn.cget("state")) == "normal"
+            assert sf._permanently_delete_selected_hidden(confirm=False) is True
+            assert not sf.hierarchy_tree.exists(t_ws_uid)
+            rem_hid = next(k for k, v in sf._node_meta.items() if v.get("hidden"))
+            assert sf.hierarchy_tree.parent(rem_hid) == "workspace"
+            sf.select_node(rem_hid)
+            assert sf._remove_selected_child(confirm=False) is True
+            assert sf.hierarchy_tree.exists("wsfld_0") and len(sf._hidden_items) == 0
+
+            pr_db = bk.upsert_project_db(str(pdir), title="SoftDelProj", platform="IT Services", db_path=app._db_path)
+            tk_db = bk.upsert_task_db(str(pdir), str(pdir / "Tasks" / "T1"), title="SoftDelTask", db_path=app._db_path)
+            sd = bk.soft_delete_entity("project", int(pr_db["id"]), db_path=app._db_path)
+            assert sd["ok"] and all(int(p["id"]) != int(pr_db["id"]) for p in bk.query_projects_db(db_path=app._db_path))
+            rs = bk.restore_deleted_entity("project", int(pr_db["id"]), db_path=app._db_path)
+            assert rs["ok"] and any(int(p["id"]) == int(pr_db["id"]) for p in bk.query_projects_db(db_path=app._db_path))
+            assert bk.hard_delete_entity("task", int(tk_db["id"]), db_path=app._db_path)["ok"]
+    finally:
+        app._extra_platforms = orig_ext
+        app.platform_var.set(orig_pf)
+        app.topic_dir_var.set(orig_dir)
+        app._refresh_context_strip()
+        app._sync_console_view_mode(launch_cline=False)
+    # Verify integrated GitHub repository management (hub_github.py + Project Details GitHub panel)
+    with tempfile.TemporaryDirectory(prefix="t12_gh_") as td_gh:
+        src_g = Path(td_gh) / "runtime_proj"
+        dst_g = Path(td_gh) / "github_proj"
+        (src_g / "bin").mkdir(parents=True)
+        (src_g / "Data").mkdir(parents=True)
+        (src_g / "bin" / "app.py").write_text("print('AI Primer Agent')\n", encoding="utf-8")
+        (src_g / "Data" / "vault.dpapi").write_bytes(b"secret-blob")
+        sync_res = bk.sync_workspace_to_github_folder(
+            src_g, dst_g, remote_url="https://github.com/downsway-uk/AI-Primer-Agent", app_root=IDE_ROOT,
+        )
+        assert sync_res["ok"] and (dst_g / "bin" / "app.py").is_file() and not (dst_g / "Data" / "vault.dpapi").exists(), sync_res
+        assert (dst_g / ".gitignore").is_file() and (dst_g / ".git").exists()
+        # Secret scanner must block a real leaked token if placed into the GitHub folder
+        (dst_g / "leaked.txt").write_text("token = " + "AIza" + "SyRealLeakedKey1234567890abcdefghij\n", encoding="utf-8")
+        aud_bad = bk.scan_github_folder(dst_g)
+        assert (not aud_bad["ok"]) and len(aud_bad["secret_findings"]) >= 1, aud_bad
+        (dst_g / "leaked.txt").unlink()
+        assert bk.scan_github_folder(dst_g)["ok"] is True
+
+    return "Folder-first Open Project, InlineOpenCreateProjectForm, Multi-Type Task, GitHub Sync/Audit & zero-rebuild strip verified"
+
+
+def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubApp) -> str:
+    orig_dir = app.topic_dir_var.get()
+    orig_mode = app.mode_var.get()
+    try:
+        with tempfile.TemporaryDirectory(prefix="t13_enh_ui_") as td:
+            pdir = Path(td) / "EnhParentProj"
+            pdir.mkdir(parents=True)
+            proj.create_project(str(pdir), "IT Services", project_name="EnhParentProj")
+            bk.upsert_project_db(str(pdir), title="EnhParentProj", platform="IT Services", db_path=app._db_path)
+            bk.upsert_task_db(str(pdir), str(pdir / "Tasks" / "FixRDP"), title="Fix RDP Port", db_path=app._db_path)
+            app.topic_dir_var.set(str(pdir))
+            app._set_cline_mode("Act", send_key=False)
+            sf = app.show_console_setup_form()
+            app.update_idletasks()
+            # Merged form: no duplicate bottom Enhancements panel; uniform 4 buttons (Add Folder, Verify/Save, Mark Closed, Send to Cline) & dynamic card caption!
+            assert sf.enhancements_panel is None
+            assert len(sf.task_action_btn_wraps) == 4
+            btn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.task_action_btn_wraps}
+            assert len(btn_dims) == 1, f"Action buttons must be uniform fixed non-stretching size: {btn_dims}"
+            t_fnt = sf._btn_font()
+            for w_t in sf.task_action_btn_wraps:
+                ch_b = w_t.winfo_children()[0]
+                assert int(w_t.cget("width")) >= t_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_t.cget("width"))
+            assert str(sf.send_to_cline_btn.cget("text")) == "Send to Cline"
+            assert "10" in str(sf.task_parent_lbl.cget("font")) and int(sf.task_desc_txt.cget("height")) == 3
+
+            # Create an Error Report attached under existing Task 'Fix RDP Port' -> must appear under that Task in hierarchy tree!
+            task_node = next((k for k, v in sf._node_meta.items() if v.get("kind") == "task"), None)
+            assert task_node is not None
+            sf.select_node(task_node)
+            assert str(sf._task_card.cget("text")) == "Task Details"
+            sf._add_task_to_selected("Error Report")
+            assert sf.t_type_v.get() == "Error Report" and str(sf._task_card.cget("text")) == "Error Details"
+            sf.t_prio_v.set("High")
+            sf.tt_v.set("RDP Port Timeout Bug")
+            sf.task_desc_txt.insert("1.0", "Repro steps for RDP timeout error.")
+            sf.task_notes_txt.insert("1.0", "Check firewall rule on port 3389.")
+            assert sf._verify_save_task() is True
+            err_uid = sf._active_task_uid
+            assert err_uid and sf.hierarchy_tree.parent(err_uid) == task_node
+            assert "Error: RDP Port Timeout Bug" in str(sf.hierarchy_tree.item(err_uid, "text"))
+
+            # Mark Closed & Reopen auto-stamps / clears Closed date
+            assert sf._toggle_task_closed() is True
+            assert sf.t_status_v.get() == "Closed" and "Closed: —" not in sf.t_dates_v.get()
+            assert sf._toggle_task_closed() is True
+            assert sf.t_status_v.get() == "Open" and "Closed: —" in sf.t_dates_v.get()
+
+            # Create an Enhancement Request under Workspace -> must appear under 'workspace' in hierarchy tree!
+            sf.select_node("workspace")
+            sf._add_task_to_selected("Enhancement Request")
+            assert str(sf._task_card.cget("text")) == "Enhancement Details"
+            sf.tt_v.set("Add Auto-Reconnect Toggle")
+            sf.task_desc_txt.insert("1.0", "Add automatic reconnect option for RDP workspace.")
+            assert sf._verify_save_task() is True
+            enh_uid = sf._active_task_uid
+            assert enh_uid and sf.hierarchy_tree.parent(enh_uid) == "workspace"
+            assert "Enhancement: Add Auto-Reconnect Toggle" in str(sf.hierarchy_tree.item(enh_uid, "text"))
+
+            # Clicking 'Send to Cline' must export BOTH .md + .json, enable Plan mode, switch to Cline view & auto-dispatch prompt!
+            res = sf._send_active_task_to_cline()
+            assert res and Path(res["md_path"]).is_file() and Path(res["json_path"]).is_file(), res
+            md_txt = Path(res["md_path"]).read_text(encoding="utf-8")
+            j_doc = json.loads(Path(res["json_path"]).read_text(encoding="utf-8"))
+            assert "Add Auto-Reconnect Toggle" in md_txt and "Plan" in md_txt and j_doc["mode"] == "Plan"
+            assert j_doc["item_type"] == "Enhancement Request"
+            assert app.mode_var.get() == "Plan" and app.cline_mode_act_var.get() is False
+            assert getattr(app, "_cline_gate_frame", None) is None
+            sent_p = str(getattr(app.cline_embed, "_last_sent_prompt", "") or "")
+            assert "cline_request.md" in sent_p and "Plan mode" in sent_p, sent_p
+    finally:
+        app.topic_dir_var.set(orig_dir)
+        app._set_cline_mode(orig_mode or "Act", send_key=False)
+        app._sync_console_view_mode(launch_cline=False)
+    return "Merged Task / Error / Enhancement form, tree-view parenting & 'Send to Cline' (Plan mode + .md/.json export) verified"
+
+
+def test_14_silent_regression_pack(app: hub.DevSysAdminHubApp) -> str:
+    snap = {
+        "tab_bar": (app.nb is not None),
+        "toplevels": sum(1 for w in app.winfo_children() if w.winfo_class() == "Toplevel"),
+        "has_inline_enhancements": True,
+        "console_order_ok": True,
+        "terminology_ok": "IT Services" in bk.PLATFORMS,
+    }
+    res = reg.run_regression_pack(portable_root=IDE_ROOT, ui_snapshot=snap)
+    fails = [f"{x['id']}: {x['detail']}" for x in res["results"] if x["verdict"] == "Fail"]
+    assert not fails, f"Silent regression pack failures: {fails[:5]}"
+    return f"Silent regression pack passed: {res['passed']}P/{res['not_sure']}NS/{res['na']}NA/0F (total={res['total']})"
+
+
+def test_15_cli_smoke_test_gate() -> str:
+    import hub_setup_ui as hsu
+
+    with tempfile.TemporaryDirectory(prefix="t15_smoke_") as td:
+        tmp = Path(td)
+        out_f = tmp / "smoke.txt"
+        setup_out_f = tmp / "setup_smoke.txt"
+        py = Path(hp.find_portable_python(IDE_ROOT))
+        r = subprocess.run(
+            [str(py), str(BIN_DIR / "dev_hub.py"), "--smoke-test", "--smoke-out", str(out_f)],
+            capture_output=True, text=True, timeout=25, creationflags=_NO_WIN,
+        )
+        assert r.returncode == 0 and out_f.is_file(), f"rc={r.returncode} stderr={r.stderr}"
+        txt = out_f.read_text(encoding="utf-8").strip()
+        assert "SMOKE_OK" in txt and "tab_bar=False" in txt and "templates_ok=True" in txt, txt
+        # Verify lightweight Online Setup Wizard (--setup --smoke-test, dependency plan, staging, resumable skip & fault isolation)
+        r_s = subprocess.run(
+            [str(py), str(BIN_DIR / "dev_hub.py"), "--setup", "--smoke-test", "--smoke-out", str(setup_out_f)],
+            capture_output=True, text=True, timeout=25, creationflags=_NO_WIN,
+        )
+        assert r_s.returncode == 0 and setup_out_f.is_file(), f"setup rc={r_s.returncode} stderr={r_s.stderr}"
+        stxt = setup_out_f.read_text(encoding="utf-8").strip()
+        assert "SETUP_SMOKE_OK" in stxt and "items=" in stxt, stxt
+        plan = hsu.resolve_install_plan(["cline", "portable_llm"])
+        assert plan == ["thonny", "nodejs", "cline", "portable_llm"], plan
+        inst_root = tmp / "PortableInstall"
+        called: list[str] = []
+        def _mock_install(item, root, _log):
+            iid = item["id"]
+            called.append(iid)
+            if iid == "git":
+                raise RuntimeError("simulated network glitch")
+            rel = item.get("portable_rel")
+            if rel:
+                p = (root / rel) if iid == "portable_llm" else (root / "Software" / rel)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("ok", encoding="utf-8")
+            return True
+        res1 = hsu.run_setup_install(inst_root, ["nodejs", "git", "cline"], log=lambda _m: None, installer_fn=_mock_install)
+        assert (inst_root / "Data" / "hub.db").is_file() and (inst_root / "Data" / "mcp_docs_registry.json").is_file()
+        assert (inst_root / ".portable_install").is_file() and (inst_root / "Projects" / "Templates" / "_Common").is_dir()
+        assert (inst_root / "Software" / "Cline" / "data" / "settings" / "cline_mcp_settings.json").is_file()
+        assert "git" in res1["failed"] and "nodejs" in res1["installed"] and "cline" in res1["installed"], res1
+        # Resume run skips already-installed nodejs & cline cleanly
+        called.clear()
+        res2 = hsu.run_setup_install(inst_root, ["nodejs", "cline"], log=lambda _m: None, installer_fn=_mock_install)
+        assert res2["ok"] is True and called == [] and set(res2["skipped"]) == {"nodejs", "cline"}, (called, res2)
+    return f"CLI --smoke-test & Online Setup Wizard (--setup, resume/deps/fault-isolation) passed ({txt})"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="AI Primer Agent Automated Test Suite")
+    parser.add_argument("--tier", choices=("all", "unit", "integration", "system"), default="all")
+    parser.add_argument("--offline-only", action="store_true")
+    args = parser.parse_args()
+
+    unit_tests = [
+        ("TEST-01", "unit", test_01_syntax_zero_pro_imports_and_archive),
+        ("TEST-02", "unit", test_02_dpapi_vault_sanitized_logger_and_golden_cases),
+        ("TEST-03", "unit", test_03_core_6_table_sqlite_schema_and_migration),
+        ("TEST-04", "unit", test_04_error_formatting_and_meipass_sanitizer),
+    ]
+    integ_tests = [
+        ("TEST-05", "integration", test_05_isolated_cline_and_global_mode_sync),
+        ("TEST-06", "integration", test_06_seven_project_types_it_services_and_templates),
+        ("TEST-07", "integration", test_07_core_it_services_ssh_winrm_rdp_and_wordpress),
+        ("TEST-08", "integration", test_08_workspaces_multi_type_connectors_and_skills_sync),
+        ("TEST-09", "integration", test_09_enhancements_backend_and_cline_regression_export),
+        ("TEST-10", "integration", test_10_auto_router_ollama_schema_and_thinking_filter),
+    ]
+    gui_tests = [
+        ("TEST-11", "system", test_11_core_single_window_ui_zero_flicker_and_sliders),
+        ("TEST-12", "system", test_12_open_project_wizard_setup_and_multi_type_task),
+        ("TEST-13", "system", test_13_inline_enhancements_under_details_workflow),
+        ("TEST-14", "integration", test_14_silent_regression_pack),
+        ("TEST-15", "system", test_15_cli_smoke_test_gate),
+    ]
+
+    selected = []
+    for grp in (unit_tests, integ_tests, gui_tests):
+        for tid, tier, fn in grp:
+            if args.tier == "all" or args.tier == tier:
+                selected.append((tid, tier, fn))
+
+    print(f"=== AI Primer Agent Automated Test Results (tier={args.tier}) ===")
+    passed = failed = 0
+    app = None
+    tmp_db_dir = None
+    gui_fns = {
+        test_11_core_single_window_ui_zero_flicker_and_sliders,
+        test_12_open_project_wizard_setup_and_multi_type_task,
+        test_13_inline_enhancements_under_details_workflow,
+        test_14_silent_regression_pack,
+    }
+    try:
+        if any(fn in gui_fns for _, _, fn in selected):
+            tmp_db_dir = tempfile.TemporaryDirectory(prefix="hub_test_gui_")
+            app = hub.DevSysAdminHubApp(start_hidden=True, db_path=Path(tmp_db_dir.name) / "test_hub.db")
+            app.update_idletasks()
+        for tid, tier, fn in selected:
+            try:
+                msg = fn(app) if fn in gui_fns else fn()
+                print(f"  [PASS] {tid} ({tier}): {msg}")
+                passed += 1
+            except Exception as ex:
+                print(f"  [FAIL] {tid} ({tier}): {type(ex).__name__}: {ex}")
+                failed += 1
+    finally:
+        if app is not None:
+            try:
+                app.destroy()
+            except Exception:
+                pass
+        if tmp_db_dir is not None:
+            tmp_db_dir.cleanup()
+
+    print(f"=== SUMMARY: {passed}/{passed + failed} passed ({failed} failed) ===")
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

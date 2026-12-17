@@ -1,0 +1,14 @@
+{
+  "title": "Rename Application from AI DevOps Agent to Ai Agent Assistant",
+  "created_date": "2026-12-04",
+  "status": "Completed",
+  "brag": "Blue",
+  "platform": "Python",
+  "agent": "Cline",
+  "summary": "Renamed the application, canonical project folder, launchers, build scripts, templates, bespoke Agent Skills, living docs, and SQLite/state references from AI DevOps Agent to Ai Agent Assistant and verified 35/35 tests PASS.",
+  "verification": {
+    "test_suite": "35/35 PASS (--offline-only)",
+    "ps1_parse_errors": 0,
+    "remaining_active_refs": 0
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "C# / VB.NET",
+  "packs": [
+    {
+      "pack_id": "TP-NET-01",
+      "title": ".NET Zero-Warning Build & Unit Test Gate",
+      "category": "quality",
+      "platform": "C# / VB.NET",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Compile {{PROJECT_NAME}} solution and run Category=Unit tests cleanly.",
+      "steps": [
+        {"seq_no": 1, "title": "Compile solution with dotnet build", "action_type": "command", "command_hint": "dotnet build --no-restore", "expected": "0 errors and 0 new warnings."},
+        {"seq_no": 2, "title": "Execute Category=Unit tests", "action_type": "command", "command_hint": "dotnet test --no-build --filter Category=Unit", "expected": "100% Unit PASS, exit 0."}
+      ]
+    },
+    {
+      "pack_id": "TP-NET-02",
+      "title": ".NET Integration Suite & Config Secret Audit",
+      "category": "testing",
+      "platform": "C# / VB.NET",
+      "safety_mode": "sandbox",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-05",
+      "description": "Run Category=Integration tests with isolated fixtures and confirm zero hardcoded secrets in appsettings*.json.",
+      "steps": [
+        {"seq_no": 1, "title": "Run Category=Integration test suite", "action_type": "command", "command_hint": "dotnet test --filter Category=Integration --verbosity normal", "expected": "100% Integration PASS using isolated fixtures."},
+        {"seq_no": 2, "title": "Audit appsettings*.json for hardcoded secrets", "action_type": "verification", "command_hint": "Confirm connection strings and API keys live in dotnet user-secrets or DPAPI/env vars only.", "expected": "Zero plaintext secrets in repo config files."}
+      ]
+    }
+  ]
+}

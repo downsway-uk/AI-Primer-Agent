@@ -1,0 +1,11 @@
+{
+  "title": "LLMs Tab Custom, Local-LAN Auto-Discovery, Credential Auto-Fill & Cloud Providers",
+  "topic": "SysOps",
+  "status": "Completed",
+  "brag": "Green",
+  "created_date": "2026-11-30",
+  "target_date": "2026-11-30",
+  "actual_date": "2026-11-30",
+  "description": "Added SQLite cloud_llm_providers catalog (12 popular providers), parallel localhost + LAN ARP auto-discovery, automatic DPAPI credential population for registered servers, manual API key prompt for Cloud presets, and Custom dropdown option.",
+  "comments": "Verified 25/25 PASS on both --tier all and --tier all --offline-only."
+}

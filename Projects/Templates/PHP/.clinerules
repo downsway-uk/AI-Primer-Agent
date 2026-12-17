@@ -1,0 +1,7 @@
+# Project Rules: {{PROJECT_NAME}} ({{PLATFORM}})
+- **Fast Startup (Do NOT bulk-read docs):** Read `Project.md` (`## Quick State`) first; open `Specifications.md` or `Testing.md` only when modifying requirements or tests.
+- **Clean, Compact & Succinct Code (Mandatory):** All coding must be clean, compact, and succinct. Use **PowerShell** on Windows and **Bash** on Linux/macOS; cap listing/log outputs (`-Depth 2`, `Select-Object -First 30`).
+- Keep `Project.md`, `Specifications.md`, `Testing.md`, `.clinerules`, `.clineignore`, `.gitignore`, and `.ignore` updated; preserve `<!-- HUB:*:START/END -->` blocks. Store task notes in `Tasks\<Task>\`; edit code in normal project folders.
+- Use strict PHP 8.x typing (`declare(strict_types=1);`), parameterized PDO queries, proper output escaping, and Composer autoloading.
+- Validate syntax with `php -l` and run PHPUnit / Xdebug verification before declaring completion.
+- Never store passwords, tokens, or API keys in source files, Markdown, configs, or logs.

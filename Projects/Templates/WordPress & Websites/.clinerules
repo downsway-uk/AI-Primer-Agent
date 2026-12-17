@@ -1,0 +1,20 @@
+# Project Rules: {{PROJECT_NAME}} (WordPress & Websites)
+
+## Project Scope & Fast Context Startup
+- **Project Folder:** `{{PROJECT_DIR}}`
+- **Platform:** WordPress & Websites
+- **Selected Stack:** Web Server={{WEB_SERVER}}, Database={{DATABASE}}
+- **Fast Startup (Do NOT bulk-read docs):** Read `Project.md` (`## Quick State`) first. Open `Specifications.md`, `Testing.md`, or `task_packs.json` **only** when modifying requirements, tests, or Task Packs.
+- **No Redundant Scans:** Cap directory/log commands (`-Depth 2`, `Select-Object -First 30`); keep one focused phase per Cline session (<40 messages).
+
+## WordPress & Websites Engineering Rules
+- **Clean, Compact & Succinct Code (Mandatory):** All PHP, JS, CSS, and helper scripts must be clean, compact, and succinct. Use **PowerShell** on Windows and **Bash** on Linux/macOS.
+- **Local vs. Live Guardrail:** Never push local dev flags (`WP_ENVIRONMENT_TYPE='local'`, `AIOS_NO_FIREWALL`, debug logs, local tooling, `Tasks/`) to live hosting.
+- **Credential Protection:** Never print, commit, or expose `wp-config.php`, database credentials, salts, FTP/SSH credentials, or API keys.
+- **API & Hook Verification:** Verify WordPress core, PHP, and plugin hooks/APIs before editing; avoid modifying core files directly (prefer child themes / custom plugins).
+- **Syntax & Runtime Verification:** Run `php -l` on modified PHP files and verify rendered pages + browser console errors before finishing.
+
+## Living Project Files (Mandatory)
+- Keep **`Project.md`**, **`Specifications.md`**, **`Testing.md`**, **`.clinerules`**, **`.clineignore`**, **`.gitignore`**, and **`.ignore`** up to date whenever stack, plugins, or requirements change.
+- Store task plans, notes, and logs under **`Tasks\<Task Name>\`** (`task.md` + `task.json`; do not scan unrelated historical Tasks). Edit theme/plugin files in their normal folders.
+- Preserve all `<!-- HUB:...:START -->` / `<!-- HUB:...:END -->` marker blocks inside `Project.md` and `.clinerules`.

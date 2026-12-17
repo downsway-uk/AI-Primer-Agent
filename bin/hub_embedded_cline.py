@@ -1,0 +1,1108 @@
+"""Win32 Embedded Cline CLI TUI Host for the Console Tab.
+
+Embeds a real interactive `conhost.exe -- <node> <cline> --tui` terminal window inside a
+Tkinter container frame using zero-dependency `ctypes.windll.user32` (`SetParent`,
+`SetWindowLongW`, `SetWindowPos`). Falls back cleanly in headless test runs.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import datetime as _dt
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+from typing import Callable
+
+IS_WINDOWS = sys.platform == "win32"
+
+GWL_STYLE = -16
+GWL_EXSTYLE = -20
+GWLP_HWNDPARENT = -8
+GA_ROOT = 2
+
+WS_VISIBLE = 0x10000000
+WS_THICKFRAME = 0x00040000
+WS_POPUP = 0x80000000
+WS_OVERLAPPEDWINDOW = 0x00CF0000
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+
+SW_HIDE = 0
+SW_SHOWNOACTIVATE = 4
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
+WM_COMMAND = 0x0111
+CONHOST_CMD_PASTE = 0xFFF1
+CONHOST_CMD_COPY = 0xFFF2
+WH_KEYBOARD_LL = 13
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+VK_C = 0x43
+VK_V = 0x56
+STD_OUTPUT_HANDLE = -11
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+OPEN_EXISTING = 3
+ENABLE_QUICK_EDIT_MODE = 0x0040
+ENABLE_EXTENDED_FLAGS = 0x0080
+TH32CS_SNAPPROCESS = 0x00000002
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_ulong),
+        ("cntUsage", ctypes.c_ulong),
+        ("th32ProcessID", ctypes.c_ulong),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.c_ulong),
+        ("cntThreads", ctypes.c_ulong),
+        ("th32ParentProcessID", ctypes.c_ulong),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_ulong),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", ctypes.c_ulong),
+        ("scanCode", ctypes.c_ulong),
+        ("flags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _COORD(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+
+class _SMALL_RECT(ctypes.Structure):
+    _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short), ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+
+
+class _CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", _COORD),
+        ("dwCursorPosition", _COORD),
+        ("wAttributes", ctypes.c_ushort),
+        ("srWindow", _SMALL_RECT),
+        ("dwMaximumWindowSize", _COORD),
+    ]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+def _u32():
+    u = ctypes.windll.user32
+    if not getattr(u, "_hub_typed", False):
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        u.GetWindowThreadProcessId.restype = ctypes.c_ulong
+        u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u.GetAncestor.restype = ctypes.c_void_p
+        u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+        u.GetWindowRect.restype = ctypes.c_bool
+        u.IsWindow.argtypes = [ctypes.c_void_p]
+        u.IsWindow.restype = ctypes.c_bool
+        u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        u.IsWindowVisible.restype = ctypes.c_bool
+        u.IsIconic.argtypes = [ctypes.c_void_p]
+        u.IsIconic.restype = ctypes.c_bool
+        u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.ShowWindow.restype = ctypes.c_bool
+        u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u.SetForegroundWindow.restype = ctypes.c_bool
+        u.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        u.SetWindowPos.restype = ctypes.c_bool
+        u.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        u.PostMessageW.restype = ctypes.c_bool
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        u.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+        u.SetWindowsHookExW.restype = ctypes.c_void_p
+        u.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+        u.UnhookWindowsHookEx.restype = ctypes.c_bool
+        u.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t]
+        u.CallNextHookEx.restype = ctypes.c_ssize_t
+        if hasattr(u, "SetWindowLongPtrW"):
+            u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        u._hub_typed = True
+    return u
+
+
+def _redact_screen_text(text: str) -> str:
+    try:
+        import hub_vault as _hv
+        return _hv.redact_secrets(text)
+    except Exception:
+        return text
+
+
+def _find_descendant_pids(root_pid: int) -> list[int]:
+    """Return child/grandchild PIDs spawned under conhost.exe (AttachConsole requires a console client PID, NOT conhost's PID)."""
+    if not IS_WINDOWS or int(root_pid or 0) <= 0:
+        return []
+    k32 = ctypes.windll.kernel32
+    snap = k32.CreateToolhelp32Snapshot(ctypes.c_ulong(TH32CS_SNAPPROCESS), ctypes.c_ulong(0))
+    if not snap or int(snap) == -1:
+        return []
+    pairs: list[tuple[int, int]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe)):
+            while True:
+                pairs.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID)))
+                if not k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe)):
+                    break
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(snap))
+    out: list[int] = []
+    frontier = {int(root_pid)}
+    for _ in range(4):
+        nxt = {pid for pid, ppid in pairs if ppid in frontier and pid not in frontier}
+        if not nxt:
+            break
+        out.extend(sorted(nxt))
+        frontier |= nxt
+    return out
+
+
+def _attach_console_for_tree(k32, pid: int, hwnd: int = 0) -> bool:
+    """Attach to a console owned by pid (trying descendant client PIDs first, since AttachConsole rejects conhost.exe PID)."""
+    cands: list[int] = _find_descendant_pids(pid)
+    if hwnd:
+        try:
+            wpid = ctypes.c_ulong(0)
+            _u32().GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(wpid))
+            if int(wpid.value) > 0 and int(wpid.value) not in cands:
+                cands.append(int(wpid.value))
+        except Exception:
+            pass
+    if int(pid) not in cands:
+        cands.append(int(pid))
+    for cand in cands:
+        try:
+            if k32.AttachConsole(ctypes.c_uint(int(cand))):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def enable_console_quick_edit(pid: int, hwnd: int = 0) -> bool:
+    """Enable QuickEdit mouse selection in the attached conhost.exe window so Ctrl+C / Ctrl+V copy & paste works cleanly."""
+    if not IS_WINDOWS or int(pid or 0) <= 0:
+        return False
+    k32 = ctypes.windll.kernel32
+    if int(k32.GetConsoleWindow() or 0) != 0:
+        return False
+    if not _attach_console_for_tree(k32, pid, hwnd):
+        return False
+    h_in = None
+    try:
+        k32.CreateFileW.restype = ctypes.c_void_p
+        h_in = k32.CreateFileW(
+            "CONIN$", ctypes.c_ulong(GENERIC_READ | GENERIC_WRITE),
+            ctypes.c_ulong(FILE_SHARE_READ | FILE_SHARE_WRITE),
+            None, ctypes.c_ulong(OPEN_EXISTING), ctypes.c_ulong(0), None,
+        )
+        if not h_in or int(h_in) in (-1, 0):
+            return False
+        mode = ctypes.c_ulong(0)
+        if k32.GetConsoleMode(ctypes.c_void_p(h_in), ctypes.byref(mode)):
+            new_mode = int(mode.value) | ENABLE_QUICK_EDIT_MODE | ENABLE_EXTENDED_FLAGS
+            return bool(k32.SetConsoleMode(ctypes.c_void_p(h_in), ctypes.c_ulong(new_mode)))
+        return False
+    except Exception:
+        return False
+    finally:
+        if h_in and int(h_in) not in (-1, 0):
+            try:
+                k32.CloseHandle(ctypes.c_void_p(h_in))
+            except Exception:
+                pass
+        try:
+            k32.FreeConsole()
+        except Exception:
+            pass
+
+
+def capture_console_screen_text(pid: int, hwnd: int = 0) -> str:
+    """Capture the visible + scrollback text from a Windows conhost.exe tree via descendant AttachConsole + CONOUT$."""
+    if not IS_WINDOWS or int(pid or 0) <= 0:
+        return ""
+    k32 = ctypes.windll.kernel32
+    # Skip in-process AttachConsole if current process already has its own console (dev python.exe CLI);
+    # frozen --noconsole EXE / pythonw.exe has GetConsoleWindow() == 0 so direct attach is instant & safe.
+    if int(k32.GetConsoleWindow() or 0) != 0:
+        return ""
+    if not _attach_console_for_tree(k32, pid, hwnd):
+        return ""
+    h_out = None
+    close_out = False
+    try:
+        k32.CreateFileW.restype = ctypes.c_void_p
+        h_out = k32.CreateFileW(
+            "CONOUT$", ctypes.c_ulong(GENERIC_READ),
+            ctypes.c_ulong(FILE_SHARE_READ | FILE_SHARE_WRITE),
+            None, ctypes.c_ulong(OPEN_EXISTING), ctypes.c_ulong(0), None,
+        )
+        if h_out and int(h_out) not in (-1, 0):
+            close_out = True
+        else:
+            h_out = k32.GetStdHandle(ctypes.c_int(STD_OUTPUT_HANDLE))
+            if not h_out or int(h_out) in (-1, 0):
+                return ""
+        csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+        if not k32.GetConsoleScreenBufferInfo(ctypes.c_void_p(h_out), ctypes.byref(csbi)):
+            return ""
+        cols = max(1, int(csbi.dwSize.X))
+        max_row = min(int(csbi.dwSize.Y) - 1, max(int(csbi.dwCursorPosition.Y), int(csbi.srWindow.Bottom)) + 2)
+        start_row = max(0, max_row - 2500)
+        lines: list[str] = []
+        buf = ctypes.create_unicode_buffer(cols + 2)
+        n_read = ctypes.c_ulong(0)
+        for row in range(start_row, max_row + 1):
+            coord_val = (int(row) << 16)
+            ok = k32.ReadConsoleOutputCharacterW(
+                ctypes.c_void_p(h_out), buf, ctypes.c_ulong(cols), ctypes.c_uint(coord_val), ctypes.byref(n_read),
+            )
+            if ok:
+                lines.append(buf.value[: int(n_read.value)].rstrip())
+        while lines and not lines[-1].strip():
+            lines.pop()
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        return "\n".join(lines)
+    except Exception:
+        return ""
+    finally:
+        if close_out and h_out and int(h_out) not in (-1, 0):
+            try:
+                k32.CloseHandle(ctypes.c_void_p(h_out))
+            except Exception:
+                pass
+        try:
+            k32.FreeConsole()
+        except Exception:
+            pass
+
+
+def _get_wlong(hwnd: int, idx: int) -> int:
+    u = _u32()
+    return int(getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)(hwnd, idx))
+
+
+def _set_wlong(hwnd: int, idx: int, val: int) -> int:
+    u = _u32()
+    return int(getattr(u, "SetWindowLongPtrW", u.SetWindowLongW)(hwnd, idx, val))
+
+
+def _find_window_for_pids(target_pids: set[int]) -> int:
+    """Find a ConsoleWindowClass (or owned top-level) window for target_pids, even while still SW_HIDE."""
+    if not IS_WINDOWS or not target_pids:
+        return 0
+    u = _u32()
+    found = [0]
+    buf = ctypes.create_unicode_buffer(128)
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _cb(hwnd, _lp):
+        pid = ctypes.c_ulong(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) in target_pids and u.IsWindow(hwnd):
+            u.GetClassNameW(hwnd, buf, 128)
+            if buf.value == "ConsoleWindowClass" or u.IsWindowVisible(hwnd):
+                found[0] = int(hwnd)
+                return False
+        return True
+
+    u.EnumWindows(_cb, 0)
+    return found[0]
+
+
+def _list_console_hwnds() -> set[int]:
+    """List all ConsoleWindowClass HWNDs (visible OR hidden) so newly spawned SW_HIDE consoles are detected cleanly."""
+    if not IS_WINDOWS:
+        return set()
+    u = _u32()
+    out: set[int] = set()
+    buf = ctypes.create_unicode_buffer(128)
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _cb(hwnd, _lp):
+        if u.IsWindow(hwnd):
+            u.GetClassNameW(hwnd, buf, 128)
+            if buf.value == "ConsoleWindowClass":
+                out.add(int(hwnd))
+        return True
+
+    u.EnumWindows(_cb, 0)
+    return out
+
+
+class EmbeddedClineHost(tk.Frame):
+    """Tkinter frame hosting an embedded interactive Cline TUI window with Pop-Out / Re-Embed / Restart."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        command_builder: Callable[[str, str | None], list[str] | None],
+        on_status: Callable[[str], None] | None = None,
+        hover_binder: Callable[[tk.Misc, str], None] | None = None,
+        logs_dir_provider: Callable[[], Path] | None = None,
+        root_logs_dir_provider: Callable[[], Path] | None = None,
+        context_provider: Callable[[], dict[str, str]] | None = None,
+        headless: bool = False,
+    ) -> None:
+        super().__init__(parent, bg="#1e1e1e")
+        self._cmd_builder = command_builder
+        self._on_status = on_status or (lambda _m: None)
+        self._hover = hover_binder
+        self._logs_dir_provider = logs_dir_provider
+        self._root_logs_dir_provider = root_logs_dir_provider
+        self._context_provider = context_provider
+        self._headless = headless
+        self._proc: subprocess.Popen | None = None
+        self._child_hwnd: int = 0
+        self._orig_style: int = WS_OVERLAPPEDWINDOW
+        self._orig_exstyle: int = WS_EX_APPWINDOW
+        self._is_embedded: bool = False
+        self._last_rect: tuple[int, int, int, int, bool] | None = None
+        self._sync_job: str | None = None
+        self._top_bound: bool = False
+        self._cwd: str = ""
+        self._conv_id: str | None = None
+        self._launch_gen: int = 0
+        self._attach_q: queue.Queue = queue.Queue()
+        self._poll_job: str | None = None
+        self._enter_was_down: bool = False
+        self._capture_gen: int = 0
+        self._active_log_path: Path | None = None
+        self._exchange_records: list[dict] = []
+        self._capture_lock = threading.Lock()
+        self._kbd_hook_handle: int = 0
+        self._kbd_hook_proc: Any = None
+        self.status_var = tk.StringVar(value="Embedded Cline Console (ready)")
+
+        self.host_frame = tk.Frame(self, bg="#111111", takefocus=1)
+        self.host_frame.pack(fill="both", expand=True)
+        self.placeholder_lbl = tk.Label(
+            self.host_frame,
+            text="Embedded Cline interactive terminal will attach here when Cline is started.",
+            bg="#111111", fg="#d0d0d0", font=("Consolas", 9),
+        )
+        self.placeholder_lbl.place(relx=0.5, rely=0.5, anchor="center")
+
+        self.host_frame.bind("<Configure>", lambda _e: self._sync_overlay())
+        self.host_frame.bind("<Map>", lambda _e: self._sync_overlay())
+        self.host_frame.bind("<Unmap>", lambda _e: self._sync_overlay())
+        self.host_frame.bind("<Button-1>", lambda _e: self.focus_child())
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self, cwd: str, conv_id: str | None = None, *, force_restart: bool = False) -> bool:
+        self._cwd, self._conv_id = cwd, conv_id
+        if self._headless or not IS_WINDOWS:
+            self.status_var.set(f"Embedded Cline ready (cwd: {Path(cwd).name if cwd else 'default'})")
+            return False
+        if self.is_running and not force_restart:
+            self._sync_child_size()
+            return True
+        self.stop()
+        args = self._cmd_builder(cwd, conv_id)
+        if not args:
+            self.status_var.set("Cline CLI not installed — install Cline in System Admin -> Software.")
+            return False
+        conhost = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "conhost.exe"
+        launch_cmd = ([str(conhost)] + args) if conhost.is_file() else args
+        work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(Path.home())
+        before_hwnds = _list_console_hwnds()
+        self._launch_gen += 1
+        gen = self._launch_gen
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = SW_HIDE
+        try:
+            import hub_paths as _hp
+            cline_home = _hp.ensure_portable_cline_home()
+            env = _hp.clean_subprocess_env({"CLINE_DIR": str(cline_home)})
+            dll_ctx = _hp.isolated_child_dll_dir()
+        except Exception:
+            from contextlib import nullcontext
+            env = os.environ.copy()
+            dll_ctx = nullcontext()
+        try:
+            with dll_ctx:
+                self._proc = subprocess.Popen(
+                    launch_cmd, cwd=work_dir, env=env, startupinfo=si,
+                    close_fds=True,
+                    creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10),
+                )
+        except Exception as ex:
+            self.status_var.set(f"Failed to launch Cline: {ex}")
+            self._on_status(f"Embedded Cline launch error: {ex}")
+            return False
+        self.status_var.set("Starting embedded Cline TUI...")
+        pid = int(self._proc.pid)
+
+        def _watcher():
+            deadline = time.time() + 8.0
+            hwnd = 0
+            while time.time() < deadline and gen == self._launch_gen:
+                hwnd = _find_window_for_pids({pid})
+                if not hwnd:
+                    diff = _list_console_hwnds() - before_hwnds
+                    if diff:
+                        hwnd = next(iter(diff))
+                if hwnd:
+                    break
+                time.sleep(0.08)
+            if hwnd and gen == self._launch_gen:
+                self._attach_q.put((gen, "attach", hwnd))
+            elif gen == self._launch_gen:
+                self._attach_q.put((gen, "timeout", 0))
+
+        threading.Thread(target=_watcher, daemon=True).start()
+        self._schedule_attach_poll()
+        return True
+
+    def _schedule_attach_poll(self) -> None:
+        if self._poll_job is not None:
+            return
+
+        def _poll():
+            self._poll_job = None
+            keep = False
+            while True:
+                try:
+                    gen, kind, hwnd = self._attach_q.get_nowait()
+                except queue.Empty:
+                    break
+                if gen != self._launch_gen:
+                    continue
+                if kind == "attach" and hwnd:
+                    self._attach_hwnd(hwnd)
+                    return
+                if kind == "timeout":
+                    self.status_var.set("Cline launched (click Re-Embed if floating)")
+                    return
+            if self.is_running and not self._is_embedded:
+                keep = True
+            if keep:
+                try:
+                    self._poll_job = self.after(60, _poll)
+                except tk.TclError:
+                    pass
+
+        try:
+            self._poll_job = self.after(60, _poll)
+        except tk.TclError:
+            pass
+
+
+    def _bind_toplevel_hooks(self) -> None:
+        if self._top_bound:
+            return
+        try:
+            top = self.winfo_toplevel()
+            top.bind("<Configure>", lambda _e: self._sync_overlay(), add="+")
+            top.bind("<Unmap>", lambda _e: self._sync_overlay(), add="+")
+            top.bind("<Map>", lambda _e: self._sync_overlay(), add="+")
+            self._top_bound = True
+        except Exception:
+            pass
+
+    def _start_sync_loop(self) -> None:
+        if self._sync_job is not None:
+            return
+
+        def _tick():
+            self._sync_job = None
+            if not self._is_embedded or not self._child_hwnd:
+                return
+            self._sync_overlay()
+            self._poll_enter_key()
+            try:
+                self._sync_job = self.after(80, _tick)
+            except tk.TclError:
+                pass
+
+        try:
+            self._sync_job = self.after(80, _tick)
+        except tk.TclError:
+            pass
+
+    def _install_clipboard_key_hook(self) -> None:
+        """Install foreground-only WH_KEYBOARD_LL hook so Ctrl+C copies (never kills Cline) and Ctrl+V pastes."""
+        if not IS_WINDOWS or self._headless or self._kbd_hook_handle:
+            return
+        u = _u32()
+        HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t)
+
+        def _proc(n_code: int, w_param: int, l_param: int) -> int:
+            if n_code == 0 and self._is_embedded and self._child_hwnd:
+                try:
+                    fg = int(u.GetForegroundWindow() or 0)
+                    if fg == int(self._child_hwnd):
+                        kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                        vk = int(kb.vkCode)
+                        if vk in (VK_C, VK_V):
+                            ctrl = bool(int(u.GetAsyncKeyState(VK_CONTROL)) & 0x8000)
+                            alt = bool(int(u.GetAsyncKeyState(VK_MENU)) & 0x8000)
+                            shift = bool(int(u.GetAsyncKeyState(VK_SHIFT)) & 0x8000)
+                            if ctrl and (not alt) and (not shift):
+                                if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                                    cmd_id = CONHOST_CMD_COPY if vk == VK_C else CONHOST_CMD_PASTE
+                                    u.PostMessageW(self._child_hwnd, WM_COMMAND, cmd_id, 0)
+                                    return 1
+                                if w_param in (WM_KEYUP, WM_SYSKEYUP):
+                                    return 1
+                except Exception:
+                    pass
+            return int(u.CallNextHookEx(self._kbd_hook_handle, n_code, w_param, l_param))
+
+        try:
+            self._kbd_hook_proc = HOOKPROC(_proc)
+            h_hook = u.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_hook_proc, None, 0)
+            self._kbd_hook_handle = int(h_hook or 0)
+        except Exception:
+            self._kbd_hook_handle = 0
+            self._kbd_hook_proc = None
+
+    def _uninstall_clipboard_key_hook(self) -> None:
+        if IS_WINDOWS and self._kbd_hook_handle:
+            try:
+                _u32().UnhookWindowsHookEx(ctypes.c_void_p(self._kbd_hook_handle))
+            except Exception:
+                pass
+        self._kbd_hook_handle = 0
+        self._kbd_hook_proc = None
+
+    def copy_selection(self) -> bool:
+        """Send native Edit -> Copy to the embedded Cline console (never kills Cline)."""
+        if not IS_WINDOWS or self._headless or not self._is_embedded or not self._child_hwnd:
+            return False
+        try:
+            return bool(_u32().PostMessageW(self._child_hwnd, WM_COMMAND, CONHOST_CMD_COPY, 0))
+        except Exception:
+            return False
+
+    def paste_clipboard(self) -> bool:
+        """Send native Edit -> Paste to the embedded Cline console prompt."""
+        if not IS_WINDOWS or self._headless or not self._is_embedded or not self._child_hwnd:
+            return False
+        try:
+            return bool(_u32().PostMessageW(self._child_hwnd, WM_COMMAND, CONHOST_CMD_PASTE, 0))
+        except Exception:
+            return False
+
+    def _attach_hwnd(self, hwnd: int) -> None:
+        """Dock conhost.exe as an owned borderless window (100% native keyboard input on Windows 11)."""
+        if not IS_WINDOWS or not hwnd:
+            return
+        u = _u32()
+        if not u.IsWindow(hwnd):
+            return
+        self.update_idletasks()
+        self._bind_toplevel_hooks()
+        top_hwnd = int(u.GetAncestor(int(self.winfo_toplevel().winfo_id()), GA_ROOT) or self.winfo_toplevel().winfo_id())
+        self._child_hwnd = int(hwnd)
+        self._orig_style = _get_wlong(hwnd, GWL_STYLE)
+        self._orig_exstyle = _get_wlong(hwnd, GWL_EXSTYLE)
+        _set_wlong(hwnd, GWL_STYLE, WS_POPUP | WS_THICKFRAME)
+        _set_wlong(hwnd, GWL_EXSTYLE, (self._orig_exstyle & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW)
+        _set_wlong(hwnd, GWLP_HWNDPARENT, top_hwnd)
+        self._is_embedded = True
+        self._last_rect = None
+        self.placeholder_lbl.place_forget()
+        self.status_var.set(f"Cline Embedded (Interactive) — {Path(self._cwd).name if self._cwd else 'Workspace'}")
+        self._install_clipboard_key_hook()
+        if self._proc is not None and self._proc.poll() is None:
+            pid_now = int(self._proc.pid)
+            threading.Thread(
+                target=lambda p=pid_now, h=int(hwnd): (time.sleep(0.8), enable_console_quick_edit(p, h)),
+                daemon=True,
+            ).start()
+        self._sync_overlay(force=True)
+        try:
+            self.after(180, lambda: self._sync_overlay(force=True))
+            self.after(500, lambda: self._sync_overlay(force=True))
+            self.after(1100, lambda: self._sync_overlay(force=True))
+        except tk.TclError:
+            pass
+        self._start_sync_loop()
+        self._on_status("Cline TUI embedded in Console (interactive).")
+
+    def _sync_overlay(self, force: bool = False) -> None:
+        if not IS_WINDOWS or not self._is_embedded or not self._child_hwnd:
+            return
+        u = _u32()
+        if not u.IsWindow(self._child_hwnd):
+            self._is_embedded = False
+            self._child_hwnd = 0
+            return
+        try:
+            top = self.winfo_toplevel()
+            top_hwnd = int(u.GetAncestor(int(top.winfo_id()), GA_ROOT) or top.winfo_id())
+            visible = bool(self.host_frame.winfo_ismapped()) and bool(top.winfo_viewable()) and (not bool(u.IsIconic(top_hwnd)))
+            rx = int(self.host_frame.winfo_rootx())
+            ry = int(self.host_frame.winfo_rooty())
+            rw = max(120, int(self.host_frame.winfo_width()))
+            rh = max(80, int(self.host_frame.winfo_height()))
+        except tk.TclError:
+            return
+        drifted = False
+        if visible:
+            rc = _RECT()
+            if u.GetWindowRect(self._child_hwnd, ctypes.byref(rc)):
+                aw, ah = rc.right - rc.left, rc.bottom - rc.top
+                if abs(rc.left - rx) > 2 or abs(rc.top - ry) > 2 or abs(aw - rw) > 4 or abs(ah - rh) > 4:
+                    drifted = True
+            if not u.IsWindowVisible(self._child_hwnd):
+                drifted = True
+        state = (rx, ry, rw, rh, visible)
+        if not force and not drifted and state == self._last_rect:
+            return
+        size_changed = (self._last_rect is None) or (self._last_rect[2] != rw) or (self._last_rect[3] != rh) or drifted
+        self._last_rect = state
+        if not visible:
+            u.ShowWindow(self._child_hwnd, SW_HIDE)
+            return
+        flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | (SWP_FRAMECHANGED if (force or size_changed) else 0)
+        u.SetWindowPos(self._child_hwnd, 0, rx, ry, rw, rh, flags)
+        if not u.IsWindowVisible(self._child_hwnd):
+            u.ShowWindow(self._child_hwnd, SW_SHOWNOACTIVATE)
+
+    def _sync_child_size(self) -> None:
+        self._sync_overlay(force=True)
+
+    def focus_child(self) -> None:
+        if IS_WINDOWS and self._child_hwnd and _u32().IsWindow(self._child_hwnd):
+            _u32().SetForegroundWindow(self._child_hwnd)
+
+    def send_toggle_mode_key(self) -> bool:
+        """Send Tab to the embedded Cline TUI console window to toggle Plan/Act mode live without restarting."""
+        if not IS_WINDOWS or self._headless or not self._is_embedded or not self._child_hwnd:
+            return False
+        u = _u32()
+        if not u.IsWindow(self._child_hwnd):
+            return False
+        try:
+            u.PostMessageW(self._child_hwnd, WM_KEYDOWN, VK_TAB, 0x000F0001)
+            u.PostMessageW(self._child_hwnd, WM_KEYUP, VK_TAB, 0xC00F0001)
+            return True
+        except Exception:
+            return False
+
+    def send_prompt_text(
+        self,
+        prompt: str,
+        *,
+        auto_submit: bool = True,
+        settle_ms: int = 450,
+        max_wait_ms: int = 12000,
+    ) -> bool:
+        """Paste a single-line prompt into the embedded Cline TUI and press Enter to start processing automatically."""
+        clean = " ".join((prompt or "").replace("\r", " ").replace("\n", " ").split()).strip()
+        if not clean:
+            return False
+        self._last_sent_prompt = clean
+        if not IS_WINDOWS or self._headless:
+            return True
+
+        deadline = time.monotonic() + (max(1000, int(max_wait_ms)) / 1000.0)
+
+        def _put_clipboard(text: str) -> None:
+            try:
+                top = self.winfo_toplevel()
+                top.clipboard_clear()
+                top.clipboard_append(text)
+            except Exception:
+                pass
+
+        def _dispatch() -> None:
+            if not self.winfo_exists():
+                return
+            if not (self._is_embedded and self._child_hwnd and _u32().IsWindow(self._child_hwnd)):
+                if time.monotonic() < deadline and self.is_running:
+                    try:
+                        self.after(200, _dispatch)
+                    except tk.TclError:
+                        pass
+                return
+            _put_clipboard(clean)
+            u = _u32()
+            hwnd = int(self._child_hwnd)
+            try:
+                self._sync_overlay(force=True)
+                u.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+            try:
+                u.PostMessageW(hwnd, WM_COMMAND, CONHOST_CMD_PASTE, 0)
+            except Exception:
+                return
+            if auto_submit:
+                def _submit() -> None:
+                    if not self.winfo_exists() or not self._child_hwnd:
+                        return
+                    try:
+                        u.SetForegroundWindow(hwnd)
+                        u.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001)
+                        u.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0xC01C0001)
+                        self.trigger_capture_session(reason="send_to_cline")
+                    except Exception:
+                        pass
+
+                try:
+                    self.after(320, _submit)
+                except tk.TclError:
+                    pass
+
+        try:
+            self.after(max(120, int(settle_ms)), _dispatch)
+            return True
+        except tk.TclError:
+            return False
+
+    def _resolve_logs_dir(self) -> Path:
+        if callable(self._logs_dir_provider):
+            try:
+                p = Path(self._logs_dir_provider())
+                p.mkdir(parents=True, exist_ok=True)
+                return p
+            except Exception:
+                pass
+        base = Path(self._cwd) if (self._cwd and Path(self._cwd).is_dir()) else Path.cwd()
+        logs_dir = base / "Logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        return logs_dir
+
+    def _poll_enter_key(self) -> None:
+        if not IS_WINDOWS or self._headless or not self._is_embedded or not self._child_hwnd:
+            return
+        try:
+            u = _u32()
+            fg = int(u.GetForegroundWindow() or 0)
+            if fg == int(self._child_hwnd):
+                down = bool(int(u.GetAsyncKeyState(VK_RETURN)) & 0x8000)
+                if down and not self._enter_was_down:
+                    self.trigger_capture_session(reason="enter")
+                self._enter_was_down = down
+            else:
+                self._enter_was_down = False
+        except Exception:
+            pass
+
+    def _resolve_root_logs_dir(self) -> Path | None:
+        if callable(self._root_logs_dir_provider):
+            try:
+                p = Path(self._root_logs_dir_provider())
+                p.mkdir(parents=True, exist_ok=True)
+                return p
+            except Exception:
+                return None
+        try:
+            import hub_paths as _hp
+            p = _hp.get_app_root() / "Logs"
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        except Exception:
+            return None
+
+    def _mirror_log_to_root(self, target: Path, content: str) -> Path | None:
+        """Ensure an identical copy of every Cline log is stored in the root Logs\\ folder as well as the project Logs\\ folder."""
+        root_dir = self._resolve_root_logs_dir()
+        if root_dir is None:
+            return None
+        try:
+            if root_dir.resolve() == target.parent.resolve():
+                return target
+            mirror = root_dir / target.name
+            mirror.write_text(content, encoding="utf-8")
+            return mirror
+        except Exception:
+            return None
+
+    def _format_exchanges_section(self) -> str:
+        """Render complete chronological Cline <-> LLM HTTP exchanges & error payloads (secret-redacted)."""
+        if not self._exchange_records:
+            return ""
+        import json as _json
+        parts = [
+            "",
+            "================================================================================",
+            f"Cline <-> LLM Exchange & Debug Log ({len(self._exchange_records)} request(s))",
+            "================================================================================",
+        ]
+        for idx, rec in enumerate(self._exchange_records, start=1):
+            st_lbl = f"HTTP {rec.get('status')}" if rec.get("status") else "ERROR/TIMEOUT"
+            ok_lbl = "OK" if rec.get("ok") else "FAIL"
+            req = rec.get("request") or {}
+            parts.append(
+                f"\n--- Exchange #{idx} | {rec.get('ts', '')} | [{ok_lbl}] {st_lbl} | "
+                f"LLM {rec.get('slot', '?')}: {rec.get('name', '')} ({rec.get('model', '')}) | "
+                f"{rec.get('elapsed_ms', 0)}ms | ~{req.get('est_tokens', 0)} tok ---"
+            )
+            parts.append(
+                f"Route   : provider={rec.get('provider', '')} | base_url={rec.get('base_url', '')} | reason={rec.get('reason', '')}"
+            )
+            parts.append(
+                f"Request : msgs={req.get('message_count', 0)} roles={req.get('roles', {})} "
+                f"tools={req.get('tool_count', 0)} stream={req.get('stream', False)} keys={req.get('top_keys', [])}"
+            )
+            if req.get("last_user_preview"):
+                parts.append(f"Prompt  : {req['last_user_preview']}")
+            if rec.get("response_preview"):
+                parts.append(f"Response: {rec['response_preview']}")
+            if rec.get("think_chars"):
+                parts.append(f"Thinking: {rec['think_chars']} chars streamed")
+            if not rec.get("ok"):
+                if rec.get("error_body"):
+                    parts.append(f"ERROR BODY:\n{rec['error_body']}")
+                diag_payload = {
+                    k: req[k] for k in ("non_message_params", "tool_names", "tail_messages")
+                    if k in req
+                }
+                if diag_payload:
+                    parts.append("REQUEST PAYLOAD DIAGNOSTIC (redacted):\n" + _json.dumps(diag_payload, indent=2, ensure_ascii=False))
+        return _redact_screen_text("\n".join(parts)) + "\n"
+
+    def record_llm_exchange(self, record: dict) -> Path | None:
+        """Record a Cline <-> LLM HTTP exchange (request/response/error) and immediately update the active log files."""
+        with self._capture_lock:
+            self._exchange_records.append(dict(record or {}))
+            if len(self._exchange_records) > 100:
+                self._exchange_records = self._exchange_records[-100:]
+            target = self._active_log_path
+        if target is None:
+            return self.trigger_capture_session(reason="exchange")
+        try:
+            return self.capture_to_log_file(target.parent, log_path=target, reason=("error" if not record.get("ok") else "exchange"))
+        except Exception:
+            return target
+
+    def capture_to_log_file(
+        self,
+        logs_dir: str | Path | None = None,
+        *,
+        log_path: Path | None = None,
+        reason: str = "enter",
+        fallback_text: str = "",
+    ) -> Path:
+        """Write current redacted Cline console screen contents + full LLM exchange log to Project Logs\\ AND Root Logs\\."""
+        out_dir = Path(logs_dir) if logs_dir is not None else self._resolve_logs_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        now = _dt.datetime.now()
+        target = log_path or (out_dir / f"cline_{now.strftime('%Y%m%d_%H%M%S')}.log")
+        pid = int(self._proc.pid) if (self._proc is not None and self._proc.poll() is None) else 0
+        screen_txt = capture_console_screen_text(pid, hwnd=self._child_hwnd) if pid else ""
+        if not screen_txt and fallback_text:
+            screen_txt = fallback_text
+        ctx = {}
+        if callable(self._context_provider):
+            try:
+                ctx = dict(self._context_provider() or {})
+            except Exception:
+                ctx = {}
+        header_lines = [
+            "================================================================================",
+            f"Cline Screen Capture Log | Started: {now.isoformat(timespec='seconds')} | Trigger: {reason}",
+            f"Project   : {ctx.get('project') or self._cwd or '(None)'}",
+            f"Workspace : {ctx.get('workspace') or 'localhost (127.0.0.1)'}",
+            f"Active LLM: {ctx.get('llm') or '(Unknown)'}",
+            f"Mode      : {ctx.get('mode') or 'Act'}",
+            "================================================================================",
+            "",
+        ]
+        body = _redact_screen_text(screen_txt or "(Cline screen buffer initializing — awaiting output)")
+        exchanges_block = self._format_exchanges_section()
+        content = "\n".join(header_lines) + body + "\n" + exchanges_block
+        with self._capture_lock:
+            target.write_text(content, encoding="utf-8")
+            self._mirror_log_to_root(target, content)
+            self._active_log_path = target
+        return target
+
+    def trigger_capture_session(self, *, reason: str = "enter", fallback_text: str = "") -> Path | None:
+        """Start (or refresh) a datetime-stamped Cline screen capture log after the user presses Enter."""
+        try:
+            logs_dir = self._resolve_logs_dir()
+        except Exception:
+            return None
+        now = _dt.datetime.now()
+        # Reuse active log file on subsequent turns/exchanges of the same session; start fresh only on Enter after idle
+        with self._capture_lock:
+            existing = self._active_log_path
+            if existing is not None and existing.is_file():
+                try:
+                    age = time.time() - existing.stat().st_mtime
+                    if reason != "enter" or age < 2.0:
+                        log_path = existing
+                        self._capture_gen += 1
+                        gen = self._capture_gen
+                    else:
+                        self._exchange_records.clear()
+                        log_path = logs_dir / f"cline_{now.strftime('%Y%m%d_%H%M%S')}.log"
+                        self._capture_gen += 1
+                        gen = self._capture_gen
+                        self._active_log_path = log_path
+                except OSError:
+                    log_path = logs_dir / f"cline_{now.strftime('%Y%m%d_%H%M%S')}.log"
+                    self._capture_gen += 1
+                    gen = self._capture_gen
+                    self._active_log_path = log_path
+            else:
+                self._exchange_records.clear()
+                log_path = logs_dir / f"cline_{now.strftime('%Y%m%d_%H%M%S')}.log"
+                self._capture_gen += 1
+                gen = self._capture_gen
+                self._active_log_path = log_path
+
+        self.capture_to_log_file(logs_dir, log_path=log_path, reason=reason, fallback_text=fallback_text)
+        if self._headless or not self.is_running:
+            return log_path
+
+        def _watch():
+            last_text = ""
+            stable_ticks = 0
+            deadline = time.time() + 900.0
+            while time.time() < deadline and gen == self._capture_gen and self.is_running:
+                time.sleep(1.2)
+                if gen != self._capture_gen:
+                    break
+                pid = int(self._proc.pid) if (self._proc is not None and self._proc.poll() is None) else 0
+                if not pid:
+                    break
+                txt = capture_console_screen_text(pid, hwnd=self._child_hwnd)
+                if txt and txt != last_text:
+                    last_text = txt
+                    stable_ticks = 0
+                    try:
+                        self.capture_to_log_file(logs_dir, log_path=log_path, reason=reason, fallback_text=txt)
+                    except Exception:
+                        pass
+                else:
+                    stable_ticks += 1
+                    if stable_ticks >= 25 and last_text:
+                        break
+
+        threading.Thread(target=_watch, daemon=True).start()
+        return log_path
+
+    def flush_active_screen_log(self, *, delay_sec: float = 0.65) -> Path | None:
+        """Capture one final screen snapshot (after brief TUI paint settle) + full exchange log into active Cline log."""
+        with self._capture_lock:
+            target = self._active_log_path
+        if target is None:
+            return None
+        if self._headless or delay_sec <= 0:
+            try:
+                return self.capture_to_log_file(target.parent, log_path=target, reason="completed")
+            except Exception:
+                return target
+
+        def _delayed_flush():
+            time.sleep(float(delay_sec))
+            try:
+                self.capture_to_log_file(target.parent, log_path=target, reason="completed")
+            except Exception:
+                pass
+
+        threading.Thread(target=_delayed_flush, daemon=True).start()
+        return target
+
+    def get_last_screen_log_path(self) -> Path | None:
+        with self._capture_lock:
+            return self._active_log_path
+
+    def restart(self) -> None:
+        if self._cwd:
+            self.start(self._cwd, self._conv_id, force_restart=True)
+
+    def stop(self) -> None:
+        self._launch_gen += 1
+        self._is_embedded = False
+        self._last_rect = None
+        self._uninstall_clipboard_key_hook()
+        if self._sync_job is not None:
+            try:
+                self.after_cancel(self._sync_job)
+            except Exception:
+                pass
+            self._sync_job = None
+        if IS_WINDOWS and self._child_hwnd and _u32().IsWindow(self._child_hwnd):
+            try:
+                _u32().ShowWindow(self._child_hwnd, SW_HIDE)
+            except Exception:
+                pass
+        self._child_hwnd = 0
+        if self._proc is not None:
+            pid = int(self._proc.pid)
+            try:
+                if IS_WINDOWS:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    try:
+                        self._proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                elif self._proc.poll() is None:
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        self._proc.kill()
+                        try:
+                            self._proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            self._proc = None
+        try:
+            self.placeholder_lbl.configure(text="Embedded Cline interactive terminal will attach here when Cline is started.")
+            self.placeholder_lbl.place(relx=0.5, rely=0.5, anchor="center")
+        except tk.TclError:
+            pass
+
+
+    @property
+    def is_embedded(self) -> bool:
+        return self._is_embedded and bool(self._child_hwnd)

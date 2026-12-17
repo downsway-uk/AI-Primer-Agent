@@ -1,0 +1,31 @@
+# .clineignore (Excel VBA)
+# Excel workbook backups, Office lock files & temporary artifacts
+Backups/
+~$*.xls*
+*.tmp
+*.bak
+Logs/
+History/
+Releases/
+**/*.log
+**/*.jsonl
+Cline_History*.txt
+**/*.exe
+**/*.lnk
+**/*.docx
+**/*.pdf
+**/*.pptx
+
+# Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*

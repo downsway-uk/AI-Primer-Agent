@@ -1,0 +1,11 @@
+{
+  "name": "System Admin Tab, Sanitized Logging and 3-Tier Testing",
+  "status": "Completed",
+  "brag": "Green",
+  "agent": "Cline",
+  "created_date": "2026-11-29",
+  "updated_date": "2026-11-29",
+  "description": "Added System Admin 6th tab, sanitized rotating JSONL logger (hub_logger.py), regression_cases.json replay, and 3-tier test runner (--tier unit|integration|system|all).",
+  "turns": [],
+  "topic": "Python"
+}

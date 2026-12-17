@@ -1,0 +1,9 @@
+{
+  "title": "Shared 4-Panel Console Setup & AI Templates",
+  "date": "2026-12-06",
+  "status": "Completed",
+  "brag": "Blue",
+  "project_type": "Python",
+  "spec_ids": ["SPEC-42"],
+  "test_ids": ["TEST-11", "TEST-40"]
+}

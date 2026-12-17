@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "reg_auto_select_simple_local",
+      "kind": "auto_select",
+      "prompt": "Summarize this short paragraph.",
+      "slot_states": {"1": "green", "2": "green", "3": "green"},
+      "expected_slot": 1
+    },
+    {
+      "id": "reg_auto_select_coding_lan",
+      "kind": "auto_select",
+      "prompt": "Debug this Python script and fix bug in the SQL query.",
+      "slot_states": {"1": "green", "2": "green", "3": "green"},
+      "expected_slot": 2
+    },
+    {
+      "id": "reg_auto_select_complex_cloud",
+      "kind": "auto_select",
+      "prompt": "Redesign the full multi-file architecture from scratch with migration notes.",
+      "slot_states": {"1": "green", "2": "green", "3": "green"},
+      "expected_slot": 3
+    },
+    {
+      "id": "reg_auto_select_privacy_blocks_cloud",
+      "kind": "auto_select",
+      "prompt": "Inspect the password and credential vault settings.",
+      "slot_states": {"1": "red", "2": "red", "3": "green"},
+      "expected_slot": null
+    },
+    {
+      "id": "reg_auto_select_fallback_to_lan",
+      "kind": "auto_select",
+      "prompt": "Hello",
+      "slot_states": {"1": "red", "2": "green", "3": "green"},
+      "expected_slot": 2
+    },
+    {
+      "id": "reg_alias_no_10char_truncation",
+      "kind": "sanitize_alias",
+      "input": "PI-PLEX-MEDIA-SERVER",
+      "expected": "pi-plex-media-server"
+    },
+    {
+      "id": "reg_error_format_strips_bun_stack",
+      "kind": "format_cli_error",
+      "raw": "TypeError: fetch failed (ECONNREFUSED)\n    at execute (B:/~BUN/root/x.js:1:1)",
+      "must_contain": "Dell-XEON",
+      "must_not_contain": "B:/~BUN"
+    },
+    {
+      "id": "reg_log_redacts_secrets_and_user_paths",
+      "kind": "sanitize_text",
+      "input": "Error for C:\\Users\\sampleuser\\app.py key=AIzaSyFakeKey123456789012345678 password=MySecret99",
+      "must_not_contain": ["sampleuser", "AIzaSyFakeKey", "MySecret99"],
+      "must_contain": ["[USER]", "[REDACTED"]
+    },
+    {
+      "id": "reg_error_format_context_overflow_8k",
+      "kind": "format_cli_error",
+      "raw": "request (14979 tokens) exceeds the available context size (8192 tokens), try increasing it",
+      "must_contain": "Direct Chat",
+      "must_not_contain": "B:/~BUN"
+    },
+    {
+      "id": "reg_error_format_context_overflow_1_8m",
+      "kind": "format_cli_error",
+      "raw": "request (1897064 tokens) exceeds the available context size (8192 tokens), try increasing it",
+      "must_contain": "1,897,064",
+      "must_not_contain": "B:/~BUN"
+    },
+    {
+      "id": "reg_error_format_cline_json_prompt_missing",
+      "kind": "format_cli_error",
+      "raw": "{\"type\":\"error\",\"message\":\"JSON output mode requires a prompt argument or piped stdin (interactive mode is unsupported)\"}",
+      "must_contain": "Direct Chat",
+      "must_not_contain": "interactive mode is unsupported"
+    },
+    {
+      "id": "reg_route_hi_uses_llm1_on_8k_cline",
+      "kind": "auto_select",
+      "prompt": "Hi",
+      "is_cline": true,
+      "live_ctx_map": {"1": 8192, "2": 32768, "3": 1000000},
+      "slot_states": {"1": "green", "2": "green", "3": "green"},
+      "expected_slot": 1
+    },
+    {
+      "id": "reg_route_oversize_8k_escalates_llm2",
+      "kind": "auto_select",
+      "prompt_repeat": ["Simple text line. ", 1100],
+      "is_cline": true,
+      "live_ctx_map": {"1": 8192, "2": 32768, "3": 1000000},
+      "slot_states": {"1": "green", "2": "green", "3": "green"},
+      "expected_slot": 2
+    },
+    {
+      "id": "reg_route_oversize_32k_escalates_llm3",
+      "kind": "auto_select",
+      "prompt_repeat": ["Simple text line. ", 6500],
+      "is_cline": true,
+      "live_ctx_map": {"1": 8192, "2": 32768, "3": 1000000},
+      "slot_states": {"1": "green", "2": "green", "3": "green"},
+      "expected_slot": 3
+    },
+    {
+      "id": "reg_route_hi_llm1_offline_escalates_llm2",
+      "kind": "auto_select",
+      "prompt": "Hi",
+      "is_cline": true,
+      "live_ctx_map": {"1": 8192, "2": 32768, "3": 1000000},
+      "slot_states": {"1": "red", "2": "green", "3": "green"},
+      "expected_slot": 2
+    },
+    {
+      "id": "reg_route_hi_llm1_and_llm2_offline_escalates_llm3",
+      "kind": "auto_select",
+      "prompt": "Hi",
+      "is_cline": true,
+      "live_ctx_map": {"1": 8192, "2": 32768, "3": 1000000},
+      "slot_states": {"1": "red", "2": "red", "3": "green"},
+      "expected_slot": 3
+    },
+    {
+      "id": "reg_intent_non_actionable_greeting_shows_llm_caption",
+      "kind": "prompt_intent",
+      "prompt": "Hi",
+      "expected_actionable": false,
+      "expect_caption_contains": ["Response from LLM 1", "Local Workstation"]
+    },
+    {
+      "id": "reg_intent_non_actionable_conceptual_question_shows_llm_caption",
+      "kind": "prompt_intent",
+      "prompt": "Explain what pwd does in Linux",
+      "expected_actionable": false,
+      "expect_caption_contains": ["Response from LLM 1"]
+    },
+    {
+      "id": "reg_intent_actionable_nondestructive_pwd",
+      "kind": "prompt_intent",
+      "prompt": "pwd",
+      "expected_actionable": true,
+      "expect_caption_contains": ["Cline", "LLM 1"]
+    },
+    {
+      "id": "reg_intent_actionable_nondestructive_ls",
+      "kind": "prompt_intent",
+      "prompt": "Run ls in the current directory",
+      "expected_actionable": true,
+      "expect_caption_contains": ["Cline", "LLM 1"]
+    },
+    {
+      "id": "reg_intent_actionable_nondestructive_login_prompt",
+      "kind": "prompt_intent",
+      "prompt": "Trigger login prompt for target1",
+      "expected_actionable": true,
+      "expect_caption_contains": ["Cline", "LLM 1"]
+    }
+  ]
+}

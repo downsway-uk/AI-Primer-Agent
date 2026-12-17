@@ -1,0 +1,9 @@
+{
+  "name": "SPEC-32 Simplified Portable-Only Software Tab",
+  "status": "Completed",
+  "brag": "Blue",
+  "platform": "Python",
+  "created": "2026-12-01",
+  "updated": "2026-12-01",
+  "summary": "Simplified the Software tab and hub_installer.py to an 8-item portable-only sub-folder architecture (Core Components, Portable LLM + DDG Search, Thonny, VSCodium + Cline) with per-item Install visibility and Install All enable/disable toggling."
+}

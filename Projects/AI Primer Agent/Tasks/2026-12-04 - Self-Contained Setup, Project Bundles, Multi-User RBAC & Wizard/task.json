@@ -1,0 +1,9 @@
+{
+  "title": "Self-Contained Setup, Project Bundles, Multi-User RBAC & Wizard",
+  "date": "2026-12-04",
+  "platform": "Python",
+  "status": "Completed",
+  "brag": "Blue",
+  "summary": "Renamed setup to Ai_Agent_Assistant_Setup.exe with self-contained empty Data/hub.db + auto-detected localhost OS, added checksummed Project Bundles with Move/Copy detection, standards-aligned Multi-User RBAC (default OFF) + User Management tab + inline Login, and 3-step inline Project & Target Wizard.",
+  "agent": "Cline"
+}

@@ -1,0 +1,18 @@
+# Template Rules: Remote macOS SysAdmin (SSH + Zsh/Bash)
+
+## Connection & Discovery
+- Read `../inventory.md` first to verify the macOS target SSH alias and risk tier.
+- Connect via native OpenSSH (`ssh <alias> "<cmd>"`). Never launch interactive tools (`top`, `less`, `vim`, `nano`).
+
+## Strict Safety & Two-Phase Repair
+- Start with read-only diagnostics (`sw_vers`, `uptime`, `df -h`, `pmset -g`, `scutil --nc list`, `log show --last 15m | tail -n 60`).
+- Summarize the root cause, proposed repair command, and rollback step before requesting approval for any mutating command or `sudo` operation.
+- Targets keep Remote Login off when idle; if SSH fails within 10s, ask the user to toggle Remote Login ON (and verify Firewall Stealth Mode is OFF if ping/SSH times out).
+
+## Token & Context Discipline
+- Truncate all remote output before it crosses SSH (`| tail -n 60`, `| head -n 50`).
+
+## Task Documentation & Logging (Mandatory)
+- Log every session under `Tasks/<Meaningful Task Name>/YYYY-MM-DD - <Meaningful Task Name>.md`.
+- Include: 1) Target & Symptom, 2) Diagnostic Findings, 3) Repair & Rollback Plan, 4) Verification.
+- Only read or write files inside the current task subfolder.

@@ -1,0 +1,15 @@
+# Docker Web Edition — Context Ignore Rules
+node_modules/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+data/
+logs/
+*.db
+*.dpapi
+*.enc
+*.key
+*.pem
+dist/
+build/

@@ -1,0 +1,21 @@
+{
+  "name": "Fix Software Tab AV-Safe Downloads & Resolvers",
+  "platform": "Python",
+  "session_id": "",
+  "agent": "Cline",
+  "llm_provider": "",
+  "llm_model": "",
+  "llm_base_url": "",
+  "draft_prompt": "",
+  "updated_at": "2026-12-02T00:00:00",
+  "turns": [
+    {
+      "role": "user",
+      "text": "On the Software tab, the 'install' I have tried had each failed (Portable LLM WinError 10054, XAMPP WinError 10054, Thonny no release asset matching)"
+    },
+    {
+      "role": "assistant",
+      "text": "Fixed Kaspersky WinError 10054 TLS resets across SysOps\\bin\\sysops_installer.py, bin\\hub_installer.py, and bin\\hub_portable_llm.py using Windows System32 curl.exe --ssl-no-revoke (plus a loopback PEP 503 PyPI relay for pip), fixed XAMPP's direct downloads.sourceforge.net mirror URL and native curl UA, preserved real GitHub network errors in resolve_github_release_asset(), added TEST-24 coverage, and verified all 8 resolvers live plus 100% PASS across unit/integration/system test tiers."
+    }
+  ]
+}

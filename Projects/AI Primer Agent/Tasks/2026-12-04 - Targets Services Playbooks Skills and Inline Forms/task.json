@@ -1,0 +1,14 @@
+{
+  "title": "Normalized Targets/Services/Folders (@short_name), Platform+Service Skills, Guided Playbooks & Zero Floating Forms",
+  "created_date": "2026-12-04",
+  "status": "Completed",
+  "brag": "Blue",
+  "platform": "Python",
+  "agent": "Cline",
+  "summary": "Implemented application-level normalized Targets->Child Services/Folders with unique @short_name aliases, moved Targets management out of System Administration into an on-demand inline Console panel, expanded Platforms to 7 (adding PHP and C / C++), added Platform+Service open-standard Agent Skills auto-loading, built inline Guided Playbooks forms with Captions/Placeholders/Dropdowns/Service Overlays and LLM-optimal brief compilation, and converted remaining floating forms to parent-panel inline views.",
+  "verification": {
+    "test_suite": "35/35 PASS (--offline-only)",
+    "platforms": 7,
+    "floating_dialogs_opened": 0
+  }
+}

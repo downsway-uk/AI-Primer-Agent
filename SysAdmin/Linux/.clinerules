@@ -1,0 +1,17 @@
+# Template Rules: Remote Linux SysAdmin (SSH + Bash)
+
+## Connection & Discovery
+- Read `../inventory.md` first to verify the Linux target SSH alias, distro, and risk tier.
+- Connect via native OpenSSH (`ssh <alias> "<cmd>"`). Never launch interactive tools (`top`, `htop`, `tail -f`, `less`, `vim`, `nano`).
+
+## Strict Safety & Two-Phase Repair
+- Start with read-only diagnostics (`uname -a`, `uptime`, `df -h`, `free -h`, `systemctl --failed`, `journalctl -p err -n 50 --no-pager`, `docker ps`).
+- Summarize the root cause, proposed repair command, and rollback step before requesting approval for any mutating command (editing `/etc/`, restarting services, Docker changes, firewall rules).
+
+## Token & Context Discipline
+- Cap every remote command output at the source (`--no-pager`, `-n 50`, `| tail -n 60`, `| head -n 50`).
+
+## Task Documentation & Logging (Mandatory)
+- Log every session under `Tasks/<Meaningful Task Name>/YYYY-MM-DD - <Meaningful Task Name>.md`.
+- Include: 1) Target & Symptom, 2) Diagnostic Findings, 3) Repair & Rollback Plan, 4) Verification.
+- Only read or write files inside the current task subfolder.

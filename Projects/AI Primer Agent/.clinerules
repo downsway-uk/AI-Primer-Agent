@@ -1,0 +1,39 @@
+# Project Rules: AI Primer Agent (C:\Development\AI\AI Agents\AI Primer Agent)
+
+## Project Scope
+- **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\Projects\AI Primer Agent`
+- **Source Root:** `C:\Development\AI\AI Agents\AI Primer Agent` (35 active Python modules under `bin\` & `SysAdmin\bin\`, including `bin\dev_hub.py`, `bin\hub_github.py`, `bin\hub_enhancements_ui.py`, `bin\hub_backend.py`, `bin\hub_auto_router.py`, `bin\hub_router_guards.py`, `bin\hub_web_search.py`, `bin\hub_docs_mcp.py`, `bin\verify_docs_mcp.py`, `bin\hub_mcp_schema_proxy.py`, `bin\hub_console_setup_ui.py`, `bin\hub_setup_ui.py`, `bin\hub_template_engine.py`, `bin\hub_projects.py`, `bin\hub_project_wizard_ui.py`, `bin\hub_playbooks.py`, `bin\hub_playbook_ui.py`, `bin\hub_skills.py`, `bin\hub_vault.py`, `bin\hub_db.py`, `bin\hub_db_v3.py`, `bin\hub_db_targets.py`, `bin\hub_embedded_cline.py`, `bin\hub_debug_tools.py`, `bin\hub_logger.py`, `bin\hub_installer.py`, `bin\hub_portable_llm.py`, `bin\hub_paths.py`, `bin\gemini_relay.py`, `bin\gemini_relay_node.cjs`, `bin\test_dev_hub.py`, `bin\hub_regression_runner.py`, `bin\hub_regression_llm_matrix.py`, `bin\regression_cases.json`). Archived Pro modules live in `Archive\Pro_Edition_Deprecated\` and must never be imported by Core modules.
+- **Portable Releases:** `C:\Development\AI\AI Agents\AI Primer Agent\Releases\` (`AI_Primer_Agent.exe` + lightweight Online `AI_Primer_Agent_Setup.exe`, built together via `build_exe.ps1` -> `build_full_bundle.ps1`)
+- **GitHub Repository:** `C:\Development\GitHub\AI-Primer-Agent` (`https://github.com/downsway-uk/AI-Primer-Agent.git`, MIT License in `LICENSE`)
+- **IT Services Scripts:** `C:\Development\AI\AI Agents\AI Primer Agent\SysAdmin` (native Windows OpenSSH DPAPI, WinRM, and RDP `:3389` via `connect_rdp.ps1` exclusively; PuTTY/Plink & VSCodium retired)
+- **Project Type:** Python
+- Read `Project.md`, `Specifications.md`, and `Testing.md` first at the start of every task to restore full architecture context, specifications (`SPEC-01`–`SPEC-50`), and automated test coverage (`TEST-01`–`TEST-15` Core Suite + 66-test silent Regression Pack).
+
+## Engineering & Security Standards (Mandatory)
+- **Zero External Python Dependencies:** Use Python 3 stdlib (`tkinter`, `sqlite3`, `urllib`, `ctypes` DPAPI) compatible with portable `Software\Thonny\python.exe` / `pythonw.exe` and frozen PyInstaller builds.
+- **6-Table Core SQLite 3.7+ Store (`Data\hub.db`):** Strictly 6 standard tables (`projects`, `workspaces`, `tasks`, `llms`, `settings`, `enhancements`) with zero views/triggers, `PRAGMA foreign_keys = ON`, and recoverable soft-delete (`is_deleted` / `deleted_at`) on `projects`, `workspaces`, and `tasks`.
+- **PowerShell 5.1 Compatibility:** Keep `.ps1` scripts ASCII-safe, UTF-8 without BOM, and verify syntax via `[System.Management.Automation.Language.Parser]::ParseFile(...)`.
+- **Strict Secret Isolation:** All usernames, passwords, and API keys stay strictly in per-user Windows DPAPI (`Data\vault.dpapi` + temporary DPAPI XMLs) and never enter `Project.md`, `Testing.md`, `.clinerules`, `.clineignore`, `Tasks\`, `hub.db`, `hub_events.jsonl`, or CLI arguments.
+- **Antivirus-Safe Design:** Must operate reliably alongside installed antivirus/security software (e.g. Kaspersky) without asking the user to alter AV settings (uses `System32\curl.exe --ssl-no-revoke`, loopback relays, Node.js Gemini relay, and LocalLLM port `11438`).
+- **Paired Release Build Rule:** Whenever `Releases\AI_Primer_Agent.exe` is built (`build_exe.ps1`), `Releases\AI_Primer_Agent_Setup.exe` MUST also be rebuilt automatically (`build_full_bundle.ps1`).
+- **Pre-Release Test Gate:** Before handoff, update `Specifications.md`, `Testing.md`, `Project.md`, `README.md`, and `bin\test_dev_hub.py` as needed and verify **100% PASS** (`Software\Thonny\python.exe -u bin\test_dev_hub.py --offline-only`).
+- **Task Documentation:** Log work under `Projects\AI Primer Agent\Tasks\<YYYY-MM-DD - Task Name>\` (`task.md` + `task.json`) with Goal, Findings, Exact Files Changed, and Verification Results.
+
+<!-- HUB:CROSS_OS_OPS:START -->
+## Default Cross-OS Target Administration Rules (Windows, macOS, Linux & Localhost)
+- **Clean, Compact & Succinct Coding (Mandatory):** All coding must be **clean, compact, and succinct** — write clear, idiomatic, minimal code without dead code, redundant wrappers, or unnecessary boilerplate.
+- **Default OS Scripting Skill/Tool:**
+  - **Windows hosts/targets:** Use **PowerShell** (`powershell-scripting` skill; `pwsh` / `powershell.exe`) as the default scripting skill/tool.
+  - **Non-Windows hosts/targets (Linux, macOS, Unix, containers):** Use **Bash scripting** (`bash-scripting` skill; `bash` / POSIX `sh`) as the default scripting skill/tool.
+- **Target Connectivity & Shells:** Provided the user supplies appropriate login/admin credentials for the target, you may connect to **localhost** or any **Windows**, **macOS**, or **Linux** target and run **PowerShell** (Windows) or **Bash** (macOS/Linux):
+  - **Localhost:** Run local PowerShell (`powershell.exe` / `pwsh`) on Windows or Bash directly on non-Windows hosts.
+  - **Remote Windows (WinRM / PowerShell):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<ps>"` or `SysAdmin\Windows\connect_winrm.ps1` / `win-rm.ps1` (Kerberos SSO or temporary DPAPI credentials).
+  - **Remote macOS / Linux (OpenSSH / Bash):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<bash>"` or `SysAdmin\MacOS\connect_macos_ssh.ps1` / `SysAdmin\Linux\connect_linux_ssh.ps1` (`SysAdmin\bin\ssh-dpapi.ps1` + `SSH_ASKPASS`; leave zero SSH keys on temporary client hosts).
+- **Default Operational Capabilities (Read-Only First & Output Truncated at Source):**
+  1. **System & Application Logs:** Interrogate Windows Event Logs (`Get-WinEvent`), IIS/Apache/PHP/app logs, Linux `journalctl` / `/var/log/*`, and macOS `log show` / `/var/log`.
+  2. **Target Configuration & Networking:** Inspect NICs, IPs, routes, DNS, listening ports, firewalls, services/daemons, and scheduled tasks/cron.
+  3. **Debugging Scripts & Program Code:** Validate syntax (`Parser::ParseFile`, `bash -n`, `py_compile`, `php -l`, `dotnet build`), trace execution, and use portable MCP debuggers (`mcp-debugger`, `xdebug` :9003, `chrome-devtools`).
+  4. **Deploying Config Changes & Installing Software:** Always present root cause, backup step, exact change/install command (`winget`/MSI/PowerShell, `brew`/`softwareupdate`, `apt`/`dnf`/`systemctl`), and rollback step before mutating a target, then verify post-change health.
+- **Authoritative Documentation First (`docs-hub` MCP):** Proactively query the matching `docs-hub` tool (`docs_ms_learn`, `docs_ietf_rfc`, `docs_apple`, `docs_context7`, `docs_tldr`, `docs_linux_wiki`, `docs_cve_intel`, `docs_wordpress`, `docs_python`, `docs_php`, `docs_mdn`) before guessing OS/protocol/CVE/API specifics.
+- **Strict Security:** Never print, log, or commit passwords, API keys, private keys, or DPAPI blobs; never send credentials to Cloud LLMs.
+<!-- HUB:CROSS_OS_OPS:END -->

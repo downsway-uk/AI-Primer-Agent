@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "Python",
+  "packs": [
+    {
+      "pack_id": "TP-PY-01",
+      "title": "Python Syntax, Import & Dependency Hygiene Check",
+      "category": "quality",
+      "platform": "Python",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Compile all Python modules in {{PROJECT_NAME}} via py_compile and verify clean imports and dependency manifests.",
+      "steps": [
+        {"seq_no": 1, "title": "Compile all Python modules", "action_type": "command", "command_hint": "python -m py_compile <modified_modules.py>", "expected": "Exit 0 with zero syntax errors."},
+        {"seq_no": 2, "title": "Verify minimal dependencies & clean imports", "action_type": "verification", "command_hint": "Check imports and requirements.txt / pyproject.toml for undeclared packages.", "expected": "All runtime imports resolve cleanly."}
+      ]
+    },
+    {
+      "pack_id": "TP-PY-02",
+      "title": "Python Isolated Sandbox Unit & Integration Test Run",
+      "category": "testing",
+      "platform": "Python",
+      "safety_mode": "sandbox",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-05",
+      "description": "Run unit and integration suites inside isolated temp directories and verify zero side effects on {{PROJECT_DIR}}.",
+      "steps": [
+        {"seq_no": 1, "title": "Run Tier 1 Unit tests (<2s)", "action_type": "command", "command_hint": "python -m unittest discover -s tests/unit", "expected": "100% PASS, exit 0."},
+        {"seq_no": 2, "title": "Run Tier 2 Integration tests (temp sandbox)", "action_type": "command", "command_hint": "python -m unittest discover -s tests/integration", "expected": "100% PASS, zero files left behind in workspace."}
+      ]
+    }
+  ]
+}

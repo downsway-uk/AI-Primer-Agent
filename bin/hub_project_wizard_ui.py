@@ -1,0 +1,713 @@
+"""User-Friendly 3-Step Inline Project & Target Wizard (Zero Floating Toplevel Dialogs).
+
+Replaces separate technical Project + Target creation flows for everyday users:
+  Step 1 — Project Basics (Name, Platform, Folder, Description, Auto-Skills Preview)
+  Step 2 — Where Does It Run? (This Computer localhost vs Remote vs Existing Target + Platform-Adaptive Fields)
+  Step 3 — Source Folders & Review (Optional additional folders + Summary -> Create / Save)
+"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, ttk
+from typing import Any, Callable
+
+import hub_backend as bk
+
+UI_BG = "#f2f2f2"
+UI_CARD_BG = "#ffffff"
+UI_HDR_BG = "#e6e6e6"
+
+
+class InlineProjectTargetWizard(ttk.Frame):
+    """3-step inline guided wizard for creating or editing a Project together with its Target & Folders."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        initial_dir: str,
+        initial_platform: str = "WordPress & Websites",
+        initial_name: str = "",
+        initial_desc: str = "",
+        web_server: str = "",
+        database: str = "",
+        parent_projects: list[dict] | None = None,
+        initial_parent_id: int | None = None,
+        existing_targets: list[dict] | None = None,
+        edit_mode: bool = False,
+        on_confirm: Callable[[dict[str, Any]], None],
+        on_cancel: Callable[[], None],
+    ):
+        super().__init__(parent, padding=8)
+        self._on_confirm = on_confirm
+        self._on_cancel = on_cancel
+        self._edit_mode = bool(edit_mode)
+        self._step = 0
+        self._extra_folders: list[str] = []
+
+        self._parent_map: dict[str, int | None] = {"(None — Top-Level Project)": None}
+        init_par = "(None — Top-Level Project)"
+        for pp in (parent_projects or []):
+            lbl = f"{pp.get('title', 'Project')} [#{pp.get('id')}]"
+            self._parent_map[lbl] = int(pp["id"])
+            if initial_parent_id is not None and int(pp["id"]) == int(initial_parent_id):
+                init_par = lbl
+
+        self._existing_targets = [t for t in (existing_targets or []) if t.get("target_type") == "computer"]
+        self._existing_map: dict[str, dict[str, Any]] = {}
+        for t in self._existing_targets:
+            lbl = f"@{t.get('short_name') or t.get('name')} — {t.get('name')} ({t.get('host') or '127.0.0.1'})"
+            self._existing_map[lbl] = t
+
+        # Header
+        hdr = tk.Frame(self, bg=UI_HDR_BG, bd=1, relief="groove")
+        hdr.pack(fill="x", pady=(0, 6))
+        self._hdr_lbl = tk.Label(
+            hdr, text="Project & Workspace Setup Wizard", bg=UI_HDR_BG, fg="#000000",
+            font=("Segoe UI", 9, "bold"), anchor="w", padx=8, pady=4,
+        )
+        self._hdr_lbl.pack(side="left", fill="x", expand=True)
+        ttk.Button(hdr, text="Back / Close", command=on_cancel).pack(side="right", padx=4, pady=2)
+
+        # Step indicator bar
+        self._step_lbl = tk.Label(
+            self, text="", bg=UI_BG, fg="#1d4ed8", font=("Segoe UI", 9, "bold"), anchor="w",
+        )
+        self._step_lbl.pack(fill="x", pady=(0, 4))
+
+        # Shared state variables
+        self.name_var = tk.StringVar(value=initial_name or (Path(initial_dir).name if initial_dir else ""))
+        self.dir_var = tk.StringVar(value=initial_dir)
+        self.platform_var = tk.StringVar(value=initial_platform if initial_platform in bk.PLATFORMS else "WordPress & Websites")
+        self.parent_var = tk.StringVar(value=init_par)
+        self.desc_var = tk.StringVar(value=initial_desc)
+        self.skills_var = tk.StringVar()
+
+        # Step 2 Target vars
+        self.target_mode_var = tk.StringVar(value="local")  # local | remote | existing
+        self.existing_target_var = tk.StringVar(value=next(iter(self._existing_map), ""))
+        self.host_var = tk.StringVar(value="127.0.0.1")
+        self.os_var = tk.StringVar(value=bk.detect_host_os_label())
+        self.proto_var = tk.StringVar(value="ssh-dpapi")
+        self.port_var = tk.StringVar(value="443")
+        self.url_var = tk.StringVar(value="http://localhost/")
+        self.web_srv_var = tk.StringVar(value=web_server or bk.WEB_SERVERS[0])
+        self.db_var = tk.StringVar(value=database or bk.DATABASES[0])
+        self.xdebug_port_var = tk.StringVar(value="9003")
+        self.inc_targets_var = tk.BooleanVar(value=True)
+        self.err_var = tk.StringVar()
+
+        # Container for current step page
+        self._pages_host = ttk.Frame(self, padding=4)
+        self._pages_host.pack(fill="both", expand=True)
+        self._pages: list[ttk.Frame] = [self._build_step1(), self._build_step2(), self._build_step3()]
+
+        # Validation + Footer buttons
+        tk.Label(self, textvariable=self.err_var, fg="#c62828", bg=UI_BG, font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", pady=(4, 2))
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", pady=(4, 0))
+        self.back_btn = ttk.Button(bar, text="< Back", command=self._prev_step)
+        self.back_btn.pack(side="left")
+        ttk.Button(bar, text="Cancel", command=on_cancel).pack(side="right")
+        self.next_btn = ttk.Button(bar, text="Next >", command=self._next_step)
+        self.next_btn.pack(side="right", padx=(0, 6))
+
+        self.name_var.trace_add("write", lambda *_: self._sync_folder_from_name())
+        self._sync_platform()
+        self._show_step(0)
+
+    def _build_step1(self) -> ttk.Frame:
+        f = ttk.Frame(self._pages_host)
+        ttk.Label(f, text="Project Name *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(f, textvariable=self.name_var, width=48).grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(f, text="Project Type *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=4)
+        cb = ttk.Combobox(f, textvariable=self.platform_var, values=list(bk.PLATFORMS), state="readonly", width=32)
+        cb.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=4)
+        cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_platform())
+        ttk.Label(f, text="Project Folder *:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", pady=4)
+        drow = ttk.Frame(f)
+        drow.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Entry(drow, textvariable=self.dir_var, width=42).pack(side="left", fill="x", expand=True)
+        ttk.Button(drow, text="Browse...", command=self._browse_project_dir).pack(side="left", padx=(6, 0))
+        ttk.Label(f, text="Parent Project:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Combobox(f, textvariable=self.parent_var, values=list(self._parent_map), state="readonly", width=40).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(f, text="Description:", font=("Segoe UI", 9, "bold")).grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(f, textvariable=self.desc_var, width=48).grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(
+            f, text="Matching Workspace Services, templates, and Agent Skills are attached automatically for this Project Type.",
+            foreground="#444444", font=("Segoe UI", 8),
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        f.columnconfigure(1, weight=1)
+        return f
+
+    def _build_step2(self) -> ttk.Frame:
+        f = ttk.Frame(self._pages_host)
+        mrow = ttk.Frame(f)
+        mrow.pack(fill="x", pady=(0, 6))
+        ttk.Label(mrow, text="Where does this project run?", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="This Computer (localhost)", variable=self.target_mode_var, value="local", command=self._sync_target_mode).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="Remote Computer / Server", variable=self.target_mode_var, value="remote", command=self._sync_target_mode).pack(side="left", padx=(0, 10))
+        if self._existing_map:
+            ttk.Radiobutton(mrow, text="Existing Workspace", variable=self.target_mode_var, value="existing", command=self._sync_target_mode).pack(side="left")
+
+        self._exist_row = ttk.Frame(f)
+        ttk.Label(self._exist_row, text="Select Workspace:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Combobox(self._exist_row, textvariable=self.existing_target_var, values=list(self._existing_map), state="readonly", width=48).pack(side="left", padx=(8, 0))
+
+        self._host_box = ttk.LabelFrame(f, text="Host / Connection Details", padding=6)
+        self._host_box.pack(fill="x", pady=(0, 6))
+        ttk.Label(self._host_box, text="Host / IP:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=3)
+        self._host_ent = ttk.Entry(self._host_box, textvariable=self.host_var, width=28)
+        self._host_ent.grid(row=0, column=1, sticky="ew", padx=(6, 12), pady=3)
+        ttk.Label(self._host_box, text="OS:", font=("Segoe UI", 9, "bold")).grid(row=0, column=2, sticky="w", pady=3)
+        ttk.Combobox(self._host_box, textvariable=self.os_var, values=("Windows 11", "Windows 10", "Windows Server", "Linux", "macOS"), width=16).grid(row=0, column=3, sticky="w", padx=(6, 0), pady=3)
+        ttk.Label(self._host_box, text="Protocol:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Combobox(self._host_box, textvariable=self.proto_var, values=("local", "ssh-dpapi", "winrm", "rdp", "https", "http"), state="readonly", width=16).grid(row=1, column=1, sticky="w", padx=(6, 12), pady=3)
+        ttk.Label(self._host_box, text="Port:", font=("Segoe UI", 9, "bold")).grid(row=1, column=2, sticky="w", pady=3)
+        ttk.Entry(self._host_box, textvariable=self.port_var, width=10).grid(row=1, column=3, sticky="w", padx=(6, 0), pady=3)
+        self._host_box.columnconfigure(1, weight=1)
+
+        self._plat_box = ttk.LabelFrame(f, text="Platform-Specific Settings", padding=6)
+        self._plat_box.pack(fill="x", pady=(0, 6))
+        ttk.Label(self._plat_box, text="Site / App URL:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(self._plat_box, textvariable=self.url_var, width=44).grid(row=0, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=3)
+        self._wp_lbl1 = ttk.Label(self._plat_box, text="Web Server:", font=("Segoe UI", 9, "bold"))
+        self._wp_cb1 = ttk.Combobox(self._plat_box, textvariable=self.web_srv_var, values=bk.WEB_SERVERS, state="readonly", width=22)
+        self._wp_lbl2 = ttk.Label(self._plat_box, text="Database:", font=("Segoe UI", 9, "bold"))
+        self._wp_cb2 = ttk.Combobox(self._plat_box, textvariable=self.db_var, values=bk.DATABASES, state="readonly", width=22)
+        self._plat_box.columnconfigure(1, weight=1)
+        return f
+
+    def _build_step3(self) -> ttk.Frame:
+        f = ttk.Frame(self._pages_host)
+        fbox = ttk.LabelFrame(f, text="Additional Source / Working Folders (Optional)", padding=6)
+        fbox.pack(fill="x", pady=(0, 6))
+        self.fld_list = tk.Listbox(fbox, height=4, bg=UI_CARD_BG, fg="#000000")
+        self.fld_list.pack(side="left", fill="x", expand=True)
+        fb = ttk.Frame(fbox)
+        fb.pack(side="left", fill="y", padx=(6, 0))
+        ttk.Button(fb, text="+ Add Folder...", command=self._add_extra_folder).pack(fill="x", pady=(0, 4))
+        ttk.Button(fb, text="Remove", command=self._remove_extra_folder).pack(fill="x")
+        sbox = ttk.LabelFrame(f, text="Review Summary", padding=6)
+        sbox.pack(fill="both", expand=True)
+        self.summary_var = tk.StringVar()
+        ttk.Label(sbox, textvariable=self.summary_var, justify="left", font=("Consolas", 9)).pack(anchor="w", fill="x")
+        return f
+
+    def _sync_folder_from_name(self) -> None:
+        if self._edit_mode:
+            return
+        nm = self.name_var.get().strip()
+        if not nm:
+            return
+        cur = self.dir_var.get().strip()
+        if not cur or cur.startswith(str(bk.PROJECTS_ROOT)):
+            safe = "".join(c for c in nm if c not in r'\/:*?"<>|').strip()
+            if safe:
+                self.dir_var.set(str(bk.PROJECTS_ROOT / safe))
+
+    def _browse_project_dir(self) -> None:
+        bk.PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
+        d = filedialog.askdirectory(parent=self.winfo_toplevel(), title="Select Project Folder", initialdir=self.dir_var.get() or str(bk.PROJECTS_ROOT))
+        if d:
+            self.dir_var.set(d)
+            if not self.name_var.get().strip():
+                self.name_var.set(Path(d).name)
+
+    def _add_extra_folder(self) -> None:
+        d = filedialog.askdirectory(parent=self.winfo_toplevel(), title="Add Additional Source / Working Folder")
+        if d and d not in self._extra_folders:
+            self._extra_folders.append(d)
+            self.fld_list.insert("end", d)
+            self._update_summary()
+
+    def _remove_extra_folder(self) -> None:
+        sel = self.fld_list.curselection()
+        if sel:
+            idx = int(sel[0])
+            self.fld_list.delete(idx)
+            del self._extra_folders[idx]
+            self._update_summary()
+
+    def _sync_platform(self) -> None:
+        pf = self.platform_var.get()
+        sks = bk.resolve_skills_for_context(pf)
+        self.skills_var.set(", ".join(f"/{s['name']}" for s in sks) or "(default)")
+        is_web = pf in ("WordPress & Websites", "PHP")
+        for w in (self._wp_lbl1, self._wp_cb1, self._wp_lbl2, self._wp_cb2):
+            w.grid_forget()
+        if is_web:
+            self._wp_lbl1.grid(row=1, column=0, sticky="w", pady=3)
+            self._wp_cb1.grid(row=1, column=1, sticky="w", padx=(6, 12), pady=3)
+            self._wp_lbl2.grid(row=1, column=2, sticky="w", pady=3)
+            self._wp_cb2.grid(row=1, column=3, sticky="w", padx=(6, 0), pady=3)
+            self._plat_box.pack(fill="x", pady=(0, 6))
+        elif pf == "IT Services":
+            self._plat_box.pack_forget()
+        else:
+            self._plat_box.pack(fill="x", pady=(0, 6))
+        self._sync_target_mode()
+
+    def _sync_target_mode(self) -> None:
+        mode = self.target_mode_var.get()
+        self._exist_row.pack_forget()
+        if mode == "existing":
+            self._exist_row.pack(fill="x", pady=(0, 6), before=self._host_box)
+            self._host_box.pack_forget()
+        else:
+            if not self._host_box.winfo_manager():
+                self._host_box.pack(fill="x", pady=(0, 6), before=self._plat_box if self._plat_box.winfo_manager() else None)
+            if mode == "local":
+                self.host_var.set("127.0.0.1")
+                self.proto_var.set("local")
+                self.os_var.set(bk.detect_host_os_label())
+                self.port_var.set("80" if self.platform_var.get() in ("WordPress & Websites", "PHP") else "0")
+            else:
+                if self.host_var.get() == "127.0.0.1":
+                    self.host_var.set("")
+                if self.proto_var.get() == "local":
+                    self.proto_var.set("ssh-dpapi" if self.os_var.get() in ("Linux", "macOS") else "winrm")
+                if self.port_var.get() in ("0", ""):
+                    self.port_var.set("22" if self.proto_var.get() == "ssh-dpapi" else "443")
+
+    def _show_step(self, idx: int) -> None:
+        self._step = max(0, min(2, idx))
+        for p in self._pages:
+            p.pack_forget()
+        self._pages[self._step].pack(fill="both", expand=True)
+        titles = [
+            "Step 1 of 3 — Project Basics & Type",
+            "Step 2 of 3 — Workspace Computer & Services",
+            "Step 3 of 3 — Workspace Folders & Review",
+        ]
+        self._step_lbl.configure(text=titles[self._step])
+        self.back_btn.configure(state=("disabled" if self._step == 0 else "normal"))
+        self.next_btn.configure(text=("Create Project" if not self._edit_mode else "Save Project") if self._step == 2 else "Next >")
+        if self._step == 2:
+            self._update_summary()
+
+    def _prev_step(self) -> None:
+        self.err_var.set("")
+        self._show_step(self._step - 1)
+
+    def _next_step(self) -> None:
+        self.err_var.set("")
+        if self._step == 0:
+            if not self.name_var.get().strip() or not self.dir_var.get().strip():
+                self.err_var.set("Project Name and Project Folder are required.")
+                return
+            self._show_step(1)
+        elif self._step == 1:
+            if self.target_mode_var.get() == "remote" and not self.host_var.get().strip():
+                self.err_var.set("Enter the Remote Host or IP address (or switch to 'This Computer').")
+                return
+            self._show_step(2)
+        else:
+            self._confirm()
+
+    def _update_summary(self) -> None:
+        mode = self.target_mode_var.get()
+        tgt = self.existing_target_var.get() if mode == "existing" else f"{self.host_var.get()} ({self.os_var.get()}, {self.proto_var.get()}:{self.port_var.get()})"
+        lines = [
+            f"Project   : {self.name_var.get().strip()}  [{self.platform_var.get()}]",
+            f"Folder    : {self.dir_var.get().strip()}",
+            f"Workspace : {tgt}",
+        ]
+        if self.platform_var.get() in ("WordPress & Websites", "PHP") and self.url_var.get().strip():
+            lines.append(f"URL/Stack : {self.url_var.get().strip()} ({self.web_srv_var.get()} / {self.db_var.get()})")
+        if self._extra_folders:
+            lines.append(f"Folders   : {len(self._extra_folders)} additional folder(s)")
+        self.summary_var.set("\n".join(lines))
+
+    def _confirm(self) -> None:
+        mode = self.target_mode_var.get()
+        ex_t = self._existing_map.get(self.existing_target_var.get()) if mode == "existing" else None
+        try:
+            port_i = int((self.port_var.get() or "0").strip())
+        except ValueError:
+            port_i = 0
+        pf = self.platform_var.get()
+        target_spec = {
+            "mode": mode,
+            "existing_target_id": int(ex_t["id"]) if ex_t else None,
+            "host": self.host_var.get().strip() or "127.0.0.1",
+            "os_type": self.os_var.get().strip() or bk.detect_host_os_label(),
+            "protocol": self.proto_var.get().strip() or "local",
+            "port": port_i,
+            "url": self.url_var.get().strip() if pf in ("WordPress & Websites", "PHP") else "",
+            "service_app": ("WordPress" if pf == "WordPress & Websites" else ("PHP / Xdebug" if pf == "PHP" else "")),
+        }
+        self._on_confirm({
+            "project_dir": self.dir_var.get().strip(),
+            "name": self.name_var.get().strip(),
+            "platform": pf,
+            "description": self.desc_var.get().strip(),
+            "parent_project_id": self._parent_map.get(self.parent_var.get()),
+            "web_server": self.web_srv_var.get() if pf == "WordPress & Websites" else "",
+            "database": self.db_var.get() if pf == "WordPress & Websites" else "",
+            "include_targets": bool(self.inc_targets_var.get()),
+            "target_spec": target_spec,
+            "extra_folders": list(self._extra_folders),
+        })
+
+
+class InlineOpenCreateProjectForm(ttk.Frame):
+    """Concise single-page inline Project + Workspace creation form triggered by Open Project
+    when the selected folder does not yet contain valid Cline project files (Project.md, .clinerules, .clineignore)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        initial_dir: str,
+        missing_files: list[str] | None = None,
+        initial_platform: str = "IT Services",
+        web_server: str = "",
+        database: str = "",
+        existing_targets: list[dict] | None = None,
+        on_confirm: Callable[[dict[str, Any]], None],
+        on_cancel: Callable[[], None],
+    ):
+        super().__init__(parent, padding=6)
+        self._on_confirm = on_confirm
+        self._on_cancel = on_cancel
+        self._existing_targets = [t for t in (existing_targets or []) if t.get("target_type") == "computer"]
+        self._existing_map: dict[str, dict[str, Any]] = {
+            f"@{t.get('short_name') or t.get('name')} — {t.get('name')} ({t.get('host') or '127.0.0.1'})": t
+            for t in self._existing_targets
+        }
+
+        hdr = tk.Frame(self, bg=UI_HDR_BG, bd=1, relief="groove")
+        hdr.pack(fill="x", pady=(0, 4))
+        miss_txt = f"  (Missing: {', '.join(missing_files)})" if missing_files else ""
+        tk.Label(
+            hdr,
+            text=f"Initialize New Project & Workspace{miss_txt}",
+            bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 9, "bold"), anchor="w", padx=8, pady=4,
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(hdr, text="Cancel", command=on_cancel).pack(side="right", padx=4, pady=2)
+
+        cv = tk.Canvas(self, bg=UI_BG, highlightthickness=0)
+        sb = ttk.Scrollbar(self, orient="vertical", command=cv.yview)
+        body = ttk.Frame(cv, padding=4)
+        wid = cv.create_window((0, 0), window=body, anchor="nw")
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        body.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(wid, width=e.width))
+
+        init_path = Path(initial_dir) if initial_dir else bk.PROJECTS_ROOT
+        self.dir_var = tk.StringVar(value=str(init_path))
+        self.name_var = tk.StringVar(value=init_path.name if initial_dir else "")
+        self.platform_var = tk.StringVar(value=initial_platform if initial_platform in bk.PLATFORMS else "IT Services")
+        self.extra_type_vars: dict[str, tk.BooleanVar] = {pf: tk.BooleanVar(value=False) for pf in bk.PLATFORMS}
+        self.target_mode_var = tk.StringVar(value="local")
+        self.existing_target_var = tk.StringVar(value=next(iter(self._existing_map), ""))
+        self.ws_alias_var = tk.StringVar(value="localhost")
+        self.host_var = tk.StringVar(value="127.0.0.1")
+        self.os_var = tk.StringVar(value=bk.detect_host_os_label())
+        self.proto_var = tk.StringVar(value="local")
+        self.port_var = tk.StringVar(value="0")
+        self.url_var = tk.StringVar(value="http://localhost/")
+        self.web_srv_var = tk.StringVar(value=web_server or bk.WEB_SERVERS[0])
+        self.db_var = tk.StringVar(value=database or bk.DATABASES[0])
+        self.extra_folders_var = tk.StringVar(value="")
+        self.connectors_var = tk.StringVar(value="")
+        self.err_var = tk.StringVar(value="")
+        self._spurious_vars: dict[str, tk.BooleanVar] = {}
+        self._spurious_items: list[dict[str, Any]] = []
+        self.move_refs_var = tk.BooleanVar(value=False)
+
+        self._build_sections(body, on_cancel)
+        self._refresh_spurious_scan()
+        self._sync_ui()
+
+    def _build_sections(self, body: ttk.Frame, on_cancel: Callable[[], None]) -> None:
+        self._build_project_section(body)
+        self._build_workspace_section(body, on_cancel)
+
+    def _build_project_section(self, body: ttk.Frame) -> None:
+        pbox = ttk.LabelFrame(body, text="1. Project Details (* Required)", padding=6)
+        pbox.pack(fill="x", pady=(0, 6))
+        pbox.columnconfigure(1, weight=1)
+        pbox.columnconfigure(3, weight=1)
+
+        ttk.Label(pbox, text="Project Folder *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=2)
+        drow = ttk.Frame(pbox)
+        drow.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=2)
+        ttk.Entry(drow, textvariable=self.dir_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(drow, text="Browse...", command=self._browse_dir, width=9).pack(side="left", padx=(4, 0))
+
+        ttk.Label(pbox, text="Project Name *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(pbox, textvariable=self.name_var).grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=2)
+        ttk.Label(pbox, text="Primary Project Type *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=2, sticky="w", pady=2)
+        pcb = ttk.Combobox(pbox, textvariable=self.platform_var, values=list(bk.PLATFORMS), state="readonly", width=22)
+        pcb.grid(row=1, column=3, sticky="ew", padx=(6, 0), pady=2)
+        pcb.bind("<<ComboboxSelected>>", lambda _e: self._sync_ui())
+
+        ttk.Label(pbox, text="Additional Types:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="nw", pady=2)
+        t_wrap = ttk.Frame(pbox)
+        t_wrap.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=2)
+        self._extra_type_chks: dict[str, ttk.Checkbutton] = {}
+        for idx, pf in enumerate(bk.PLATFORMS):
+            chk = ttk.Checkbutton(t_wrap, text=pf, variable=self.extra_type_vars[pf], command=self._sync_ui)
+            chk.grid(row=idx // 4, column=idx % 4, sticky="w", padx=(0, 8), pady=1)
+            self._extra_type_chks[pf] = chk
+
+        ttk.Label(pbox, text="Project Goal *:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="nw", pady=2)
+        self.desc_txt = tk.Text(pbox, height=2, wrap="word", font=("Segoe UI", 9), bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken")
+        self.desc_txt.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=2)
+
+    def _build_workspace_section(self, body: ttk.Frame, on_cancel: Callable[[], None]) -> None:
+        wbox = ttk.LabelFrame(body, text="2. Target Workspace & Stack (* Required)", padding=6)
+        wbox.pack(fill="x", pady=(0, 6))
+        mrow = ttk.Frame(wbox)
+        mrow.pack(fill="x", pady=(0, 4))
+        ttk.Label(mrow, text="Target Machine *:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(mrow, text="This Computer (localhost)", variable=self.target_mode_var, value="local", command=self._sync_ui).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="Remote Computer (Windows / macOS / Linux)", variable=self.target_mode_var, value="remote", command=self._sync_ui).pack(side="left", padx=(0, 10))
+        if self._existing_map:
+            ttk.Radiobutton(mrow, text="Existing Workspace", variable=self.target_mode_var, value="existing", command=self._sync_ui).pack(side="left")
+
+        self._exist_row = ttk.Frame(wbox)
+        ttk.Label(self._exist_row, text="Select Workspace:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Combobox(self._exist_row, textvariable=self.existing_target_var, values=list(self._existing_map), state="readonly", width=48).pack(side="left", padx=(6, 0), fill="x", expand=True)
+
+        self._remote_grid = ttk.Frame(wbox)
+        self._remote_grid.columnconfigure(1, weight=1)
+        self._remote_grid.columnconfigure(3, weight=1)
+        ttk.Label(self._remote_grid, text="Workspace Alias *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Entry(self._remote_grid, textvariable=self.ws_alias_var, width=20).grid(row=0, column=1, sticky="ew", padx=(6, 12), pady=2)
+        ttk.Label(self._remote_grid, text="Host / IP *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=2, sticky="w", pady=2)
+        ttk.Entry(self._remote_grid, textvariable=self.host_var, width=22).grid(row=0, column=3, sticky="ew", padx=(6, 0), pady=2)
+        ttk.Label(self._remote_grid, text="Target OS *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=2)
+        os_cb = ttk.Combobox(self._remote_grid, textvariable=self.os_var, values=("Windows 11", "Windows Server", "Linux", "macOS"), state="readonly", width=18)
+        os_cb.grid(row=1, column=1, sticky="w", padx=(6, 12), pady=2)
+        os_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_remote_defaults())
+        ttk.Label(self._remote_grid, text="Protocol / Port:", font=("Segoe UI", 9, "bold")).grid(row=1, column=2, sticky="w", pady=2)
+        pr_row = ttk.Frame(self._remote_grid)
+        pr_row.grid(row=1, column=3, sticky="w", padx=(6, 0), pady=2)
+        ttk.Combobox(pr_row, textvariable=self.proto_var, values=("winrm", "ssh-dpapi", "ssh-key", "https", "http"), state="readonly", width=12).pack(side="left")
+        ttk.Entry(pr_row, textvariable=self.port_var, width=7).pack(side="left", padx=(4, 0))
+
+        self._web_row = ttk.Frame(wbox)
+        ttk.Label(self._web_row, text="Site URL:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Entry(self._web_row, textvariable=self.url_var, width=24).pack(side="left", fill="x", expand=True, padx=(4, 8))
+        ttk.Label(self._web_row, text="Web Server:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Combobox(self._web_row, textvariable=self.web_srv_var, values=list(bk.WEB_SERVERS), state="readonly", width=12).pack(side="left", padx=(4, 8))
+        ttk.Label(self._web_row, text="Database:", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Combobox(self._web_row, textvariable=self.db_var, values=list(bk.DATABASES), state="readonly", width=12).pack(side="left", padx=(4, 0))
+
+        ef_row = ttk.Frame(wbox)
+        ef_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(ef_row, text="Extra Folders (Optional):", font=("Segoe UI", 9, "bold")).pack(side="left")
+        ttk.Entry(ef_row, textvariable=self.extra_folders_var).pack(side="left", fill="x", expand=True, padx=(6, 4))
+        ttk.Button(ef_row, text="+ Add...", command=self._add_extra_folder, width=8).pack(side="left")
+
+        self._spurious_box = ttk.LabelFrame(body, text="3. Pre-Existing Non-Code / Distraction Artifacts (Auto-Ignored)", padding=6)
+        self._spurious_list_frame = ttk.Frame(self._spurious_box)
+        self._spurious_list_frame.pack(fill="x")
+        self._move_refs_chk = ttk.Checkbutton(
+            self._spurious_box,
+            text="Also move checked reference docs (.docx/.pdf/.txt/.md) into docs\\reference\\ (non-destructive)",
+            variable=self.move_refs_var,
+        )
+        self._move_refs_chk.pack(anchor="w", pady=(4, 0))
+
+        self._cbox = ttk.LabelFrame(body, text="4. Auto-Generated Cline Project Files, Skills & Cross-OS Tools", padding=6)
+        self._cbox.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            self._cbox, textvariable=self.connectors_var, bg=UI_BG, fg="#1e7a46",
+            font=("Segoe UI", 8, "bold"), justify="left", anchor="w", wraplength=760,
+        ).pack(fill="x")
+
+        foot = ttk.Frame(body)
+        foot.pack(fill="x", pady=(4, 0))
+        tk.Label(foot, textvariable=self.err_var, bg=UI_BG, fg="#c62828", font=("Segoe UI", 9, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+        ttk.Button(foot, text="Cancel", command=on_cancel).pack(side="right", padx=(6, 0))
+        self.create_btn = ttk.Button(foot, text="Create & Open Project", command=self._submit)
+        self.create_btn.pack(side="right")
+
+    def _refresh_spurious_scan(self) -> None:
+        pdir = self.dir_var.get().strip()
+        pf = self.platform_var.get().strip() or "IT Services"
+        items = bk.scan_spurious_artifacts(pdir, pf) if pdir and Path(pdir).is_dir() else []
+        self._spurious_items = list(items)
+        self._spurious_vars.clear()
+        for w in self._spurious_list_frame.winfo_children():
+            w.destroy()
+        if not items:
+            if self._spurious_box.winfo_manager():
+                self._spurious_box.pack_forget()
+            return
+        if not self._spurious_box.winfo_manager():
+            self._spurious_box.pack(fill="x", pady=(0, 6), before=self._cbox)
+        tk.Label(
+            self._spurious_list_frame,
+            text=f"Found {len(items)} pre-existing non-code item(s) — checked items will be excluded via .clineignore, .gitignore & .ignore:",
+            bg=UI_BG, fg="#92400e", font=("Segoe UI", 8, "bold"), anchor="w", justify="left",
+        ).pack(fill="x", pady=(0, 2))
+        has_movable = False
+        for it in items[:16]:
+            rel = str(it.get("rel_path") or "")
+            var = tk.BooleanVar(value=bool(it.get("recommended_ignore", True)))
+            self._spurious_vars[rel] = var
+            if it.get("movable_ref"):
+                has_movable = True
+            sz = int(it.get("size_bytes") or 0)
+            sz_txt = f" ({sz // 1024} KB)" if sz >= 2048 else ""
+            ttk.Checkbutton(
+                self._spurious_list_frame,
+                text=f"{rel}{sz_txt} — {it.get('reason', '')}",
+                variable=var,
+            ).pack(anchor="w")
+        if len(items) > 16:
+            for it in items[16:]:
+                rel = str(it.get("rel_path") or "")
+                self._spurious_vars[rel] = tk.BooleanVar(value=bool(it.get("recommended_ignore", True)))
+            tk.Label(
+                self._spurious_list_frame,
+                text=f"... plus {len(items) - 16} additional non-code item(s) auto-excluded.",
+                bg=UI_BG, fg="#4b5563", font=("Segoe UI", 8, "italic"), anchor="w",
+            ).pack(anchor="w")
+        if has_movable:
+            if not self._move_refs_chk.winfo_manager():
+                self._move_refs_chk.pack(anchor="w", pady=(4, 0))
+        elif self._move_refs_chk.winfo_manager():
+            self._move_refs_chk.pack_forget()
+
+    def _browse_dir(self) -> None:
+        d = filedialog.askdirectory(parent=self.winfo_toplevel(), title="Select Project Folder", initialdir=self.dir_var.get() or str(bk.PROJECTS_ROOT))
+        if d:
+            self.dir_var.set(d)
+            if not self.name_var.get().strip():
+                self.name_var.set(Path(d).name)
+            self._refresh_spurious_scan()
+
+    def _add_extra_folder(self) -> None:
+        d = filedialog.askdirectory(parent=self.winfo_toplevel(), title="Add Additional Working Folder")
+        if d:
+            cur = [x.strip() for x in self.extra_folders_var.get().split(";") if x.strip()]
+            if d not in cur:
+                cur.append(d)
+            self.extra_folders_var.set("; ".join(cur))
+
+    def _sync_remote_defaults(self) -> None:
+        os_val = (self.os_var.get() or "").lower()
+        if "win" in os_val:
+            self.proto_var.set("winrm")
+            self.port_var.set("5985")
+        else:
+            self.proto_var.set("ssh-dpapi")
+            self.port_var.set("22")
+
+    def selected_platforms(self) -> list[str]:
+        pf = self.platform_var.get().strip() or "IT Services"
+        out = [pf]
+        for k, var in self.extra_type_vars.items():
+            if k != pf and bool(var.get()):
+                out.append(k)
+        return out
+
+    def _sync_ui(self) -> None:
+        pf = self.platform_var.get().strip() or "IT Services"
+        for k, chk in self._extra_type_chks.items():
+            if k == pf:
+                self.extra_type_vars[k].set(True)
+                chk.configure(state="disabled")
+            else:
+                chk.configure(state="normal")
+        mode = self.target_mode_var.get()
+        self._exist_row.pack_forget()
+        self._remote_grid.pack_forget()
+        if mode == "existing":
+            self._exist_row.pack(fill="x", pady=(2, 4))
+        elif mode == "remote":
+            if self.host_var.get().strip() == "127.0.0.1":
+                self.host_var.set("")
+            if self.ws_alias_var.get().strip() == "localhost":
+                self.ws_alias_var.set("")
+            if self.proto_var.get().strip() == "local":
+                self._sync_remote_defaults()
+            self._remote_grid.pack(fill="x", pady=(2, 4))
+        else:
+            self.ws_alias_var.set("localhost")
+            self.host_var.set("127.0.0.1")
+            self.os_var.set(bk.detect_host_os_label())
+            self.proto_var.set("local")
+            self.port_var.set("0")
+
+        plats = self.selected_platforms()
+        if any(p in ("WordPress & Websites", "PHP") for p in plats):
+            if not self._web_row.winfo_manager():
+                self._web_row.pack(fill="x", pady=(2, 4))
+        else:
+            if self._web_row.winfo_manager():
+                self._web_row.pack_forget()
+
+        skills = bk.resolve_skills_for_context(plats[0], extra_platforms=plats[1:])
+        mcps = bk.resolve_mcps_for_platforms(plats)
+        sk_str = ", ".join(f"/{s['name']}" for s in skills[:10]) + (f" (+{len(skills) - 10} more)" if len(skills) > 10 else "")
+        self.connectors_var.set(
+            "Creates: Project.md (Quick State), .clinerules (platform-scoped), .clineignore + .gitignore + .ignore, "
+            "Specifications.md, Testing.md, Tasks\\, Logs\\\n"
+            f"Skills ({len(skills)}): {sk_str}\n"
+            f"MCP Tools: {', '.join(mcps)}  |  Target Shells: PowerShell (Windows) & Bash (macOS/Linux)"
+        )
+
+    def _submit(self) -> None:
+        self.err_var.set("")
+        pdir = self.dir_var.get().strip()
+        pname = self.name_var.get().strip()
+        goal = self.desc_txt.get("1.0", "end-1c").strip()
+        if not pdir:
+            self.err_var.set("Project Folder is required.")
+            return
+        if not pname:
+            self.err_var.set("Project Name is required.")
+            return
+        if not goal:
+            self.err_var.set("Project Goal / Description is required so Cline has clear context.")
+            return
+        mode = self.target_mode_var.get()
+        if mode == "remote" and not self.host_var.get().strip():
+            self.err_var.set("Remote Host / IP is required (or select 'This Computer (localhost)').")
+            return
+        plats = self.selected_platforms()
+        pf, extra_plats = plats[0], plats[1:]
+        ex_t = self._existing_map.get(self.existing_target_var.get()) if mode == "existing" else None
+        try:
+            port_i = int((self.port_var.get() or "0").strip())
+        except ValueError:
+            port_i = 0
+        extra_flds = [x.strip() for x in self.extra_folders_var.get().split(";") if x.strip()]
+        is_web = any(p in ("WordPress & Websites", "PHP") for p in plats)
+        checked_ignores = [rel for rel, var in self._spurious_vars.items() if bool(var.get())]
+        self._on_confirm({
+            "project_dir": pdir,
+            "name": pname,
+            "platform": pf,
+            "extra_platforms": extra_plats,
+            "description": goal,
+            "web_server": self.web_srv_var.get().strip() if is_web else "",
+            "database": self.db_var.get().strip() if is_web else "",
+            "include_targets": True,
+            "extra_folders": extra_flds,
+            "extra_ignores": checked_ignores,
+            "move_reference_docs": bool(self.move_refs_var.get()),
+            "target_spec": {
+                "mode": mode,
+                "existing_target_id": int(ex_t["id"]) if ex_t else None,
+                "alias": self.ws_alias_var.get().strip() or (self.host_var.get().strip() if mode == "remote" else "localhost"),
+                "host": self.host_var.get().strip() or "127.0.0.1",
+                "os_type": self.os_var.get().strip() or bk.detect_host_os_label(),
+                "protocol": self.proto_var.get().strip() or "local",
+                "port": port_i,
+                "url": self.url_var.get().strip() if is_web else "",
+                "service_app": ("WordPress" if "WordPress & Websites" in plats else ("PHP / Xdebug" if "PHP" in plats else "")),
+            },
+        })
+

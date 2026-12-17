@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "WordPress & Websites",
+  "packs": [
+    {
+      "pack_id": "TP-WP-01",
+      "title": "PHP Syntax Lint & Local Stack Health Check",
+      "category": "quality",
+      "platform": "WordPress & Websites",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Lint modified PHP files and verify local {{WEB_SERVER}} + {{DATABASE}} WordPress health for {{PROJECT_NAME}}.",
+      "steps": [
+        {"seq_no": 1, "title": "Run php -l across modified PHP files", "action_type": "command", "command_hint": "php -l <modified_theme_or_plugin.php>", "expected": "Zero PHP syntax errors."},
+        {"seq_no": 2, "title": "Verify WP-CLI checksums & plugin status", "action_type": "command", "command_hint": "wp core verify-checksums && wp plugin status", "expected": "Core checksums valid; expected plugins active."}
+      ]
+    },
+    {
+      "pack_id": "TP-WP-02",
+      "title": "Local-vs-Live Production Deploy Safety Audit",
+      "category": "security",
+      "platform": "WordPress & Websites",
+      "safety_mode": "readonly",
+      "level": "integration",
+      "linked_req": "REQ-002",
+      "linked_spec": "SPEC-06",
+      "description": "Confirm no local development flags, wp-config.php secrets, or Tasks/ folders can leak to live hosting.",
+      "steps": [
+        {"seq_no": 1, "title": "Inspect deploy diff for forbidden local artifacts", "action_type": "verification", "command_hint": "Confirm zero WP_ENVIRONMENT_TYPE='local', AIOS_NO_FIREWALL, novamira, Tasks/, or wp-config.php secrets in deploy set.", "expected": "Clean production-safe deploy bundle."},
+        {"seq_no": 2, "title": "Verify frontend HTTP 200 & zero console/PHP errors", "action_type": "verification", "command_hint": "Load key desktop & mobile pages on local stack and inspect browser console + PHP error log.", "expected": "HTTP 200 and zero fatal/console errors."}
+      ]
+    }
+  ]
+}

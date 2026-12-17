@@ -1,0 +1,18 @@
+{
+  "name": "2026-12-01 - SPEC-31 Reusable Project Templates & Task Packs",
+  "platform": "Python",
+  "agent": "Cline",
+  "status": "Completed",
+  "brag": "Blue",
+  "updated_at": "2026-12-01T00:00:00",
+  "turns": [
+    [
+      "user",
+      "Review Requirements, Specifications, Testing documents and Task Packs to maximize reusability for future Projects, and update the Templates files to implement this."
+    ],
+    [
+      "assistant",
+      "Created Projects\\Templates\\_Common\\ (5 reusable standards files + 6 common Task Packs), upgraded all 5 Platform templates to 6 standardized files each (Project.md, Specifications.md, Testing.md, task_packs.json, .clinerules, .clineignore), wired 6-file seeding + Task/Test Pack instantiation into hub_projects.py & hub_testing.py, and verified 33/33 PASS."
+    ]
+  ]
+}

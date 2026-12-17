@@ -1,0 +1,31 @@
+# .clineignore (PowerShell)
+# Logs, transcripts, release binaries, test outputs & build artifacts
+Logs/
+History/
+Releases/
+TestResults/
+**/*.log
+**/*.jsonl
+Cline_History*.txt
+**/*.exe
+**/*.lnk
+**/*.docx
+**/*.pdf
+**/*.pptx
+**/*.transcript
+**/*.xml
+**/*.zip
+
+# Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*

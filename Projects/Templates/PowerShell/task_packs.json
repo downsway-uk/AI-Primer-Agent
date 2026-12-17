@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "PowerShell",
+  "packs": [
+    {
+      "pack_id": "TP-PS-01",
+      "title": "PowerShell AST Syntax, ASCII & Secret Hygiene Gate",
+      "category": "verification",
+      "platform": "PowerShell",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Validate every .ps1/.psm1 file in {{PROJECT_NAME}} with Parser::ParseFile, confirm ASCII-safe UTF-8 no-BOM formatting, and verify zero hardcoded credentials.",
+      "steps": [
+        {"seq_no": 1, "title": "Run PowerShell AST ParseFile across project scripts", "action_type": "verification", "command_hint": "Get-ChildItem -Recurse -Include *.ps1,*.psm1 | ForEach-Object { $t=$null; $e=$null; [Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$t,[ref]$e)|Out-Null; if($e.Count){throw $e} }", "expected": "0 parse errors across all scripts."},
+        {"seq_no": 2, "title": "Verify secret hygiene & .clineignore", "action_type": "verification", "command_hint": "Confirm zero plaintext passwords, tokens, or API keys in scripts, docs, or Logs/.", "expected": "Zero credential leaks."}
+      ]
+    },
+    {
+      "pack_id": "TP-PS-02",
+      "title": "PowerShell Pester & -WhatIf Dry-Run Verification",
+      "category": "testing",
+      "platform": "PowerShell",
+      "safety_mode": "mocked_stub",
+      "level": "integration",
+      "linked_req": "REQ-003",
+      "linked_spec": "SPEC-05",
+      "description": "Run Pester unit/integration tests and -WhatIf dry runs with mocked external/remote calls for {{PROJECT_NAME}}.",
+      "steps": [
+        {"seq_no": 1, "title": "Run Pester test suite (if present)", "action_type": "verification", "command_hint": "Invoke-Pester -Output Detailed", "expected": "All Pester tests pass with 0 failures."},
+        {"seq_no": 2, "title": "Verify -WhatIf / non-destructive dry run", "action_type": "verification", "command_hint": "Invoke mutating entry points with -WhatIf and confirm zero unintended side effects.", "expected": "Expected actions logged cleanly with zero mutations."}
+      ]
+    }
+  ]
+}

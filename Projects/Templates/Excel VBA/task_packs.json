@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "Excel VBA",
+  "packs": [
+    {
+      "pack_id": "TP-VBA-01",
+      "title": "Workbook Backup & Static Option Explicit / PtrSafe Audit",
+      "category": "quality",
+      "platform": "Excel VBA",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Confirm fresh workbook backup under Backups/ and audit all exported src/ modules for Option Explicit and 64-bit PtrSafe declarations.",
+      "steps": [
+        {"seq_no": 1, "title": "Verify timestamped workbook backup in Backups/", "action_type": "verification", "command_hint": "Verify Backups/ contains a recent backup copy of the target .xlsm/.xlsb workbook.", "expected": "Timestamped backup verified prior to edits."},
+        {"seq_no": 2, "title": "Audit Option Explicit & PtrSafe across src/", "action_type": "verification", "command_hint": "Scan src/*.bas and src/*.cls for Option Explicit, PtrSafe on Declare statements, and structured error cleanup.", "expected": "100% Option Explicit & 64-bit PtrSafe compliance."}
+      ]
+    },
+    {
+      "pack_id": "TP-VBA-02",
+      "title": "Test-Copy Import, VBAProject Compile & Macro Verification",
+      "category": "testing",
+      "platform": "Excel VBA",
+      "safety_mode": "sandbox",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-05",
+      "description": "Import src/ modules into a backup copy via excel-vba, run Debug -> Compile VBAProject, and verify macro output on sample data.",
+      "steps": [
+        {"seq_no": 1, "title": "Import modules into backup test copy", "action_type": "command", "command_hint": "excel-vba import into an isolated backup copy (never mutating master workbook blindly).", "expected": "Clean import with valid vba-config.toml."},
+        {"seq_no": 2, "title": "Compile VBAProject & execute sample dataset macro", "action_type": "verification", "command_hint": "Run Debug -> Compile VBAProject and execute main macro on sample dataset.", "expected": "Zero compile errors; expected output and Excel state restored."}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+# .clineignore (WordPress & Websites)
+# WordPress sensitive config, media uploads, caches, backups & vendor trees
+wp-config.php
+wp-content/uploads/
+wp-content/cache/
+wp-content/wflogs/
+wp-content/ai1wm-backups/
+node_modules/
+vendor/
+**/*.sql
+**/*.sql.gz
+**/*.zip
+Logs/
+History/
+Releases/
+**/*.log
+**/*.jsonl
+Cline_History*.txt
+**/*.exe
+**/*.lnk
+**/*.docx
+**/*.pdf
+**/*.pptx
+
+# Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*

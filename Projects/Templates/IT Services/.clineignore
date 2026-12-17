@@ -1,0 +1,32 @@
+# .clineignore (IT Services)
+# Diagnostic artifacts, logs, transcripts, binaries & archives
+Logs/
+History/
+Releases/
+**/*.log
+**/*.jsonl
+Cline_History*.txt
+**/*.exe
+**/*.lnk
+**/*.docx
+**/*.pdf
+**/*.pptx
+**/*.evtx
+**/*.dmp
+**/*.zip
+**/*.tar.gz
+**/*.xml
+
+# Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*

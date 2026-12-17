@@ -1,0 +1,18 @@
+# Project Rules: {{PROJECT_NAME}} (C# / VB.NET)
+
+## Project Scope & Fast Context Startup
+- **Project Folder:** `{{PROJECT_DIR}}`
+- **Platform:** C# / VB.NET
+- **Fast Startup (Do NOT bulk-read docs):** Read `Project.md` (`## Quick State`) first. Open `Specifications.md`, `Testing.md`, or `task_packs.json` **only** when modifying requirements, tests, or Task Packs.
+- **No Redundant Scans:** Cap directory/log commands (`-Depth 2`, `Select-Object -First 30`); keep one focused phase per Cline session (<40 messages).
+
+## C# / VB.NET Engineering Rules
+- **Clean, Compact & Succinct Code (Mandatory):** All coding must be clean, compact, and succinct. Use **PowerShell** on Windows and **Bash** on Linux/macOS.
+- **Build & Test Gate:** Run `dotnet build` and `dotnet test` after code changes and confirm zero new errors or warnings.
+- **Clean Architecture:** Follow existing solution conventions, naming standards, nullable reference safety, and dependency injection patterns.
+- **Secret Protection:** Use `dotnet user-secrets`, Windows DPAPI, or environment variables — never commit connection strings, passwords, or API keys.
+
+## Living Project Files (Mandatory)
+- Keep **`Project.md`**, **`Specifications.md`**, **`Testing.md`**, **`.clinerules`**, **`.clineignore`**, **`.gitignore`**, and **`.ignore`** up to date whenever projects, packages, or requirements evolve.
+- Store task plans, notes, and logs under **`Tasks\<Task Name>\`** (`task.md` + `task.json`; do not scan unrelated historical Tasks). Edit source code in its normal solution folders.
+- Preserve all `<!-- HUB:...:START -->` / `<!-- HUB:...:END -->` marker blocks inside `Project.md` and `.clinerules`.

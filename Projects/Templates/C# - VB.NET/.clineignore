@@ -1,0 +1,36 @@
+# .clineignore (C# / VB.NET)
+# .NET build outputs, IDE caches, packages & test artifacts
+bin/
+obj/
+.vs/
+packages/
+TestResults/
+*.user
+*.suo
+*.cache
+Logs/
+History/
+Releases/
+**/*.log
+**/*.jsonl
+Cline_History*.txt
+**/*.exe
+**/*.lnk
+**/*.docx
+**/*.pdf
+**/*.pptx
+
+# Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*
+appsettings.Development.json

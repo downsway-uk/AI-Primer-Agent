@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "PHP",
+  "packs": [
+    {
+      "pack_id": "TP-PHP-01",
+      "title": "PHP Syntax Lint & Security Hygiene Check",
+      "category": "quality",
+      "platform": "PHP",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Lint all PHP files in {{PROJECT_NAME}} with php -l and verify strict typing and secret hygiene.",
+      "steps": [
+        {"seq_no": 1, "title": "Run php -l syntax check", "action_type": "command", "command_hint": "php -l <modified_files.php>", "expected": "Exit 0 with zero syntax errors."},
+        {"seq_no": 2, "title": "Verify parameterized queries & zero secrets", "action_type": "verification", "command_hint": "Check modified PHP files for raw SQL interpolation or hardcoded credentials.", "expected": "Zero SQLi risks or plaintext secrets."}
+      ]
+    },
+    {
+      "pack_id": "TP-PHP-02",
+      "title": "PHP Xdebug & Isolated Sandbox Test Run",
+      "category": "testing",
+      "platform": "PHP",
+      "safety_mode": "sandbox",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-05",
+      "description": "Verify PHP runtime/Xdebug trigger and isolated integration checks for {{PROJECT_NAME}}.",
+      "steps": [
+        {"seq_no": 1, "title": "Verify PHP CLI & Xdebug extension", "action_type": "command", "command_hint": "php -v && php -m", "expected": "PHP 8.x healthy with expected extensions."},
+        {"seq_no": 2, "title": "Run sandbox test checks", "action_type": "verification", "command_hint": "Execute PHPUnit or isolated HTTP smoke check.", "expected": "100% PASS with zero workspace mutations."}
+      ]
+    }
+  ]
+}

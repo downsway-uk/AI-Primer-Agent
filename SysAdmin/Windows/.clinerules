@@ -1,0 +1,18 @@
+# Template Rules: Remote Windows SysAdmin (SSH + PowerShell)
+
+## Connection & Shell Execution
+- Read `../inventory.md` first to verify the Windows target SSH alias and risk tier.
+- For multi-line PowerShell or any command using `$variables`, pipelines, or quotes, ALWAYS run via `../bin/win-ssh.sh <alias> '<powershell>'` (UTF-16LE Base64) to avoid Git Bash quoting corruption.
+
+## Strict Safety & Two-Phase Repair
+- Start with read-only diagnostics (`Get-Service`, `Get-WinEvent -MaxEvents 25`, `Get-NetAdapter`, `Get-Volume`).
+- Summarize the root cause, exact repair command, and rollback step before requesting approval for any mutating command.
+- Targets keep `sshd` stopped when idle; if SSH fails within 10s, notify the user to run `Start-Service sshd` on the target. Offer to run `Stop-Service sshd` when finished.
+
+## Token & Context Discipline
+- Truncate output on the remote host (`Select-Object -First 30`, `-MaxEvents 25`, `Format-Table -AutoSize`).
+
+## Task Documentation & Logging (Mandatory)
+- Log every session under `Tasks/<Meaningful Task Name>/YYYY-MM-DD - <Meaningful Task Name>.md`.
+- Include: 1) Target & Symptom, 2) Diagnostic Findings, 3) Repair & Rollback Plan, 4) Verification.
+- Only read or write files inside the current task subfolder.

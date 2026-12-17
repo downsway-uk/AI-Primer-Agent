@@ -1,0 +1,18 @@
+# Project Rules: {{PROJECT_NAME}} (IT Services)
+
+## Project Scope & Fast Context Startup
+- **Project Folder:** `{{PROJECT_DIR}}`
+- **Platform:** IT Services
+- **Fast Startup (Do NOT bulk-read docs):** Read `Project.md` (`## Quick State`) first. Open `Specifications.md`, `Testing.md`, or `task_packs.json` **only** when modifying requirements, tests, or Task Packs.
+- **No Redundant Scans:** Cap directory/log output at source (`-Depth 2`, `Select-Object -First 30`, `| head -n 60`); keep one focused phase per Cline session (<40 messages).
+
+## IT Services Operational Rules
+- **Clean, Compact & Succinct Code (Mandatory):** All coding and scripting must be clean, compact, and succinct. Use **PowerShell** (`powershell-scripting`) on Windows hosts/targets and **Bash** (`bash-scripting`) on non-Windows hosts/targets.
+- **Read-Only First & Two-Phase Repair:** Run non-mutating diagnostics first; present root cause, exact repair command, and rollback step before mutating any host.
+- **Remote Execution:** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command '<cmd>'` for connected temporary targets; never install SSH keys on temporary client machines.
+- **Credential Protection:** Never print, log, or upload passwords, API keys, private keys, or DPAPI files. Never inspect remote credential files while a Cloud LLM is active.
+
+## Living Project Files (Mandatory)
+- Keep **`Project.md`** (`## Quick State`, `REQ-xxx`, `ADR-xxx`), **`Specifications.md`**, **`Testing.md`**, **`.clinerules`**, **`.clineignore`**, **`.gitignore`**, and **`.ignore`** up to date whenever targets, requirements, or ignore rules change.
+- Store task plans, notes, and logs under **`Tasks\<Task Name>\`** (`task.md` + `task.json`; do not scan unrelated historical Tasks). Edit scripts/tooling in their normal folders.
+- Preserve all `<!-- HUB:...:START -->` / `<!-- HUB:...:END -->` marker blocks inside `Project.md` and `.clinerules`.

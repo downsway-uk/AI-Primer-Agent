@@ -1,0 +1,21 @@
+{
+  "name": "Fix Console Chat WinError 10054 & Portable LLM Port 11438",
+  "platform": "Python",
+  "session_id": "",
+  "agent": "Cline",
+  "llm_provider": "",
+  "llm_model": "",
+  "llm_base_url": "",
+  "draft_prompt": "",
+  "updated_at": "2026-12-02T00:00:00",
+  "turns": [
+    {
+      "role": "user",
+      "text": "On the 'Console' tab, my attempt to 'chat' with the LLM failed - the attached powershell 'chat' to the same LLM worked fine (127.0.0.1:8088)."
+    },
+    {
+      "role": "assistant",
+      "text": "Diagnosed Kaspersky Web Anti-Virus port 8088 HTTP resets on pythonw.exe (WinError 10054) and Cline CLI (ECONNRESET). Moved Portable LLM default port to AV-safe 11438 with --parallel 1 and automatic 8088->11438 migration, added transparent System32 curl.exe fallback in hub_backend._http_json_request() and sysops_backend.fetch_models(), restarted the local server & migrated Slot 1 to :11438, verified live Direct Chat + Cline CLI TEST-28 PASS across all 3 test tiers, and rebuilt Releases\\AI_DevOps_Agent.exe."
+    }
+  ]
+}

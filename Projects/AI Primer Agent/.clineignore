@@ -1,0 +1,38 @@
+# .clineignore (Ai Agent Assistant — Python)
+# Portable binaries, caches, logs & build outputs
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+dist/
+build/
+Logs/
+Archive/
+Releases/
+Data/
+LocalLLM/
+**/*.gguf
+**/*.exe
+**/*.dll
+**/*.db-wal
+**/*.db-shm
+**/*.log
+**/*.jsonl
+**/*.bak
+
+# Credentials, keys, secrets, DPAPI vaults & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*

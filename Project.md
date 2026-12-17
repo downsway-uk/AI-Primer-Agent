@@ -1,0 +1,69 @@
+# Project: AI Primer Agent (`C:\Development\AI\AI Agents\AI Primer Agent`)
+
+<!-- HUB:META:START -->
+- **Project Name:** AI Primer Agent
+- **Platform:** Python
+- **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent`
+- **GitHub Repository:** `https://github.com/downsway-uk/AI-Primer-Agent` (companion to `https://github.com/downsway-uk/AI-Primer`)
+- **GitHub Local Folder:** `C:\Development\GitHub\AI-Primer-Agent`
+- **License:** MIT License (`LICENSE`, `Copyright (c) 2026 downsway-uk`) — free & open source, provided "AS IS" with no warranty and zero liability to the fullest extent permitted by law
+- **Description:** Single-edition portable desktop AI coding, GitHub repository management, and Cross-OS IT Services console (`AI_Primer_Agent.exe` + lightweight Online `AI_Primer_Agent_Setup.exe`).
+- **Last Updated:** 2026-12-17
+<!-- HUB:META:END -->
+
+## Context Restoration Prompt
+
+Workspace root (`C:\Development\AI\AI Agents\AI Primer Agent`) hosting the single-edition portable **AI Primer Agent** desktop application (synced cleanly for GitHub Desktop at `C:\Development\GitHub\AI-Primer-Agent`):
+- **`AI Primer Agent` (`bin\dev_hub.py`, `Releases\AI_Primer_Agent.exe` + lightweight Online `Releases\AI_Primer_Agent_Setup.exe`):** Single-window, **tabless** Core UI (`app.nb is None`) backed by a clean **6-table SQLite 3.7+ Core DB** (`Data\hub.db`, schema v4: `projects`, `workspaces`, `tasks`, `llms`, `settings`, `enhancements`). Opens directly into the Embedded **Cline** Console with enforced startup defaults (**Web Search ON**, **Plan mode Green**, **Show Thinking ON**, **LocalLLM Auto-Start**), **`Plan` (Green `#1e7a46`) / `Act` (Amber `#d97706`)** slider synced bidirectionally with `Software\Cline\data\settings\global-settings.json` + live `VK_TAB`, folder-first **`Open Project`** (auto-creating cross-OS Project Junctions/Symlinks in `Projects\`), **`Project Explorer`**, **`New Task`** (multi-Project-Type connectors), and **`New Cline Session`**.
+- **`Active Project` Strip, Clickable `Chat UI ↗` Pills & Zero-Flicker Health Polling (`bin\dev_hub.py`, `bin\hub_backend.py`):** Header shows `<Project Name> [<Project Type>]` plus `<URL>` (Web/PHP) or `<Service>:<Port>` / `<Workspace (host/IP)>`; pane below shows the **`Project:`** title & root folder row (+ uniform `Browse`) above `LLM 1`, `LLM 2`, `LLM 3` (+ `LocalLLM` Start/Stop toggle) with prominent bold blue pill-styled **`Chat UI ↗`** links (and `Chat URL:` above renamed `API URL:` in `Change LLM`), polled silently every **30 seconds** strictly in-place (zero flicker) with a compact bottom-right `▲`/`▼` collapse toggle.
+- **LocalLLM Preset Router (`Qwen4`), LAN Lock & Unload-Before-Load (`bin\hub_portable_llm.py`, `bin\hub_backend.py`):** Uses `LocalLLM\llama\llama-server.exe` (`b13331`+) in `--models-preset --models-max 1 --models-autoload` router mode (`LocalLLM\models_preset.ini`) advertising all root & subfolder/sharded GGUFs; allows model switching on **localhost** (always unloading active models first) and **Cloud** while locking **LAN** server models read-only.
+- **Unified Portable Authoritative Docs MCP (`docs-hub`, 11 Zero-Auth Repos — `bin\hub_docs_mcp.py`, `bin\verify_docs_mcp.py`, `Data\mcp_docs_registry.json`):** Pure-stdlib, AV-safe (`curl.exe --ssl-no-revoke`) stdio MCP covering `microsoft-learn` (live Streamable HTTP MCP), `ietf-rfc`, `apple-docs`, `context7`, `tldr-docs`, `cve-intel` (NIST NVD 2.0 + CISA KEV + FIRST EPSS + CWE/ATT&CK), `wordpress-docs`, `python-docs`, `php-docs`, `linux-archwiki`, and `mdn-docs`, synchronized with the Console **Web Search ON/OFF** toggle.
+- **`Project Explorer`, Merged `Task / Error / Enhancement` Form & `Send to Cline` (`bin\hub_console_setup_ui.py`):** Master-detail hierarchy tree (`ProjectSetup.Treeview` with crisp 16×16 native icons), symmetric 2×4 uniform left-pane buttons, unified 4-column `Project Details` with integrated **`GitHub Repository`** controls, and full-space dynamic Details card (`Task` / `Error` / `Enhancement`) with DPI-aware uniform buttons including **`Send to Cline`**.
+- **Integrated GitHub Repository Management (`bin\hub_github.py`, `sync_to_github.ps1`, `Software\GitHubCLI\`, `Skills\github-repo-ops\`):** Built-in portable Git + GitHub CLI (`gh`) + GitHub Desktop integration, automated secret & >50 MB pre-push auditing, junction-safe workspace-to-GitHub-Desktop syncing, and per-project `github_repo_url` / `github_local_dir` tracking in SQLite `projects`.
+- **Auto-Router, Chunked KV-Cache Compactor, `StreamLoopGuard`, Clean Close & Zero-Leak `_MEI*` Cleanup (`bin\hub_auto_router.py`, `bin\hub_router_guards.py`, `bin\hub_paths.py`, `bin\hub_embedded_cline.py`):** KV-cache sticky Local-first routing, chunked sticky compaction (`low_ratio=0.52`, preserving ≥14 recent turns + deterministic Act/Plan mode & edited-files digest with locked KV-cache prefix across follow-up turns), Local/LAN unused multi-agent tool pruning (`team_*`, `spawn_agent`, `ux_verifier`), `StreamLoopGuard`, AutoSelect Yes/No switch confirmation, Gemini `/v1beta/openai` sanitizer & `thought_signature` caching, HTTP 4xx/5xx/timeout failover, context-aware regex/fixture privacy guardrail & tool-secret redaction, dual-mirrored `cline_YYYYMMDD_HHMMSS.log`, clean window close with LocalLLM shutdown prompt (even while loading), and `isolated_child_dll_dir()` + automatic temp/`_MEI*` cleanup.
+- **Pre-Flight Spurious Artifact Hygiene & Lean Platform-Scoped Project Templates (`bin\hub_projects.py`, `bin\hub_project_wizard_ui.py`, `Projects\Templates\*`):** `scan_spurious_artifacts()` flags pre-existing non-code distractions (transcripts, binaries, shortcuts, Office/PDF docs, stray notes, stale folders) in `InlineOpenCreateProjectForm` with checkboxes and optional non-destructive move to `docs\reference\`; `sync_project_ignore_files()` generates `.clineignore`, `.gitignore`, and `.ignore` in sync; all 8 platform templates ship compact `## Quick State` headers, fast-startup `.clinerules`, and platform-scoped `HUB:CROSS_OS_OPS` blocks.
+- **Lightweight Online Portable Setup Wizard (`bin\hub_setup_ui.py`, `build_exe.ps1`, `build_full_bundle.ps1`):** `AI_Primer_Agent_Setup.exe` (~15.8 MB, same PyInstaller binary auto-dispatching to `hub_setup_ui` when filename ends in `_setup`) extracts core files + `LICENSE` + clean `Data\hub.db` and downloads latest upstream selected components at runtime with zero-API-quota GitHub `expanded_assets` fallback (optional `-OfflineBundle` preserved).
+- Supports **8 Project Types** (`IT Services`, `WordPress & Websites`, `Python`, `PowerShell`, `PHP`, `C / C++`, `Excel VBA`, `C# / VB.NET`) with embedded Core **IT Services**, all 11 3rd-party tools under `Software\`, `LocalLLM\` at root, and 26 silent open-standard Agent Skills (`Skills\`). Deprecated Pro/Lite modules & tables live in `Archive\Pro_Edition_Deprecated\`.
+- Security & Quality Invariants: PowerShell 5.1 ASCII-safe scripts; non-destructive scaffolding; zero plaintext secrets in Markdown/JSON/SQLite/logs/GitHub repos (all secrets strictly in Windows DPAPI `Data\vault.dpapi` and ephemeral DPAPI XMLs); antivirus-safe operation alongside Kaspersky untouched; 100% pass on `Software\Thonny\python.exe -u bin\test_dev_hub.py --offline-only` (`TEST-01`–`TEST-15` + 66-test silent Regression Pack) before every release.
+
+<!-- HUB:FOLDERS:START -->
+## Active Folders
+1. **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent`
+2. **GitHub Folder:** `C:\Development\GitHub\AI-Primer-Agent`
+3. **Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\bin`
+4. **Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\Projects\AI Primer Agent`
+5. **Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\SysAdmin`
+<!-- HUB:FOLDERS:END -->
+
+<!-- HUB:TARGETS:START -->
+## Active Targets
+
+| Slot | Alias | OS | Protocol | Host | Port | Working Folder |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| - | *(none)* | - | - | - | - | - |
+
+### Attached Project Targets (Canonical Registry)
+
+| Type | Name | Host / IP | Port | Protocol | OS | URL / Folder Path | Role | Enabled |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
+| folder | AI Primer Agent |  |  | local |  | C:\Development\AI\AI Agents\AI Primer Agent | primary | Yes |
+| folder | GitHub AI-Primer-Agent |  |  | local |  | C:\Development\GitHub\AI-Primer-Agent | secondary | Yes |
+<!-- HUB:TARGETS:END -->
+
+<!-- HUB:LLM:START -->
+## LLM Configuration
+
+| Slot | Server Name | Tier | Provider | Model | Base URL | Enabled |
+| :--- | :--- | :--- | :--- | :--- | :--- | :---: |
+| 1 | Local llama.cpp (:8080) | Local | openai | Qwen4-35B-A3B-UD-Q4_K_XL | http://127.0.0.1:8080/v1 | Yes |
+| 2 | LAN Server (Dell-XEON) | LAN | openai | qwen3.8-flash-next:q8_0 | http://192.168.0.16:11434/v1 | No |
+| 3 | Cloud (Google Gemini) | Cloud | gemini | gemini-4-neon |  | No |
+<!-- HUB:LLM:END -->
+
+## Specifications & Licensing
+
+Full numbered specifications (`SPEC-01`–`SPEC-51`), task logs (`Projects\AI Primer Agent\Tasks\`), verification matrix (`TEST-01`–`TEST-15` Core Suite + 66-test silent Regression Pack), and MIT License are maintained in:
+- [`LICENSE`](LICENSE)
+- [`Specifications.md`](Specifications.md) (synced with [`Projects/AI Primer Agent/Specifications.md`](Projects/AI%20Primer%20Agent/Specifications.md))
+- [`Testing.md`](Testing.md) (synced with [`Projects/AI Primer Agent/Testing.md`](Projects/AI%20Primer%20Agent/Testing.md))
+- [`README.md`](README.md) (synced with [`Projects/AI Primer Agent/README.md`](Projects/AI%20Primer%20Agent/README.md))

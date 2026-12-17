@@ -1,0 +1,354 @@
+<#
+.SYNOPSIS
+    Compiles AI Primer Agent into a single portable Windows executable
+    (Releases\AI_Primer_Agent.exe) and automatically rebuilds the paired
+    lightweight online portable setup (Releases\AI_Primer_Agent_Setup.exe)
+    unless -SkipSuite is set.
+#>
+param(
+    [string]$WorkspaceRoot = "",
+    [string]$OutputDir = "",
+    [switch]$SkipSmokeTest,
+    [switch]$SkipSuite
+)
+
+$ErrorActionPreference = "Stop"
+
+function Resolve-BuilderPython {
+    param(
+        [string]$RootDir
+    )
+
+    $candidates = @(
+        (Join-Path $RootDir "Software\Thonny\python.exe"),
+        (Join-Path $RootDir "Thonny\python.exe"),
+        (Join-Path $RootDir "021226\Thonny\python.exe")
+    )
+
+    foreach ($cand in $candidates) {
+        if (Test-Path -LiteralPath $cand) {
+            return $cand
+        }
+    }
+
+    $py_cmd = Get-Command "python.exe" -ErrorAction SilentlyContinue
+
+    if ($py_cmd) {
+        return $py_cmd.Source
+    }
+
+    throw "No Python interpreter with venv support found. Install portable Thonny first."
+}
+
+$root_dir = if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
+    Split-Path -Parent $MyInvocation.MyCommand.Path
+} else {
+    $WorkspaceRoot
+}
+
+$out_dir = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    Join-Path $root_dir "Releases"
+} else {
+    $OutputDir
+}
+
+$local_base = Join-Path $env:LOCALAPPDATA "DevHub"
+$venv_dir   = Join-Path $local_base "build_venv"
+$build_tmp  = Join-Path $local_base "build_tmp"
+
+$venv_py = Join-Path $venv_dir "Scripts\python.exe"
+
+if (-not (Test-Path -LiteralPath $out_dir)) {
+    New-Item -ItemType Directory -Path $out_dir -Force | Out-Null
+}
+
+$host_py = Resolve-BuilderPython -RootDir $root_dir
+
+Write-Host "[*] Workspace : $root_dir" -ForegroundColor Cyan
+Write-Host "[*] Output    : $out_dir" -ForegroundColor Cyan
+Write-Host "[*] Python    : $host_py" -ForegroundColor Cyan
+
+if (Test-Path -LiteralPath $venv_py) {
+    $venv_cfg = Join-Path $venv_dir "pyvenv.cfg"
+    $stale_venv = $false
+
+    if (Test-Path -LiteralPath $venv_cfg) {
+        $cfg_txt = Get-Content -LiteralPath $venv_cfg -Raw -ErrorAction SilentlyContinue
+        if ($cfg_txt -match '(?m)^home\s*=\s*(.+)$') {
+            $home_dir = $Matches[1].Trim()
+            if (-not (Test-Path -LiteralPath (Join-Path $home_dir "python.exe"))) {
+                $stale_venv = $true
+            }
+        }
+    }
+
+    if ($stale_venv) {
+        Write-Host "[*] Refreshing relocated PyInstaller build venv at $venv_dir..." -ForegroundColor Cyan
+        Remove-Item -LiteralPath $venv_dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if (-not (Test-Path -LiteralPath $venv_py)) {
+    Write-Host "[*] Creating isolated PyInstaller build venv at $venv_dir..." -ForegroundColor Cyan
+    & $host_py -m venv $venv_dir
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create build venv (exit $LASTEXITCODE)."
+    }
+}
+
+$has_pi = $false
+
+try {
+    & $venv_py -c "import PyInstaller" 2>$null | Out-Null
+
+    if ($LASTEXITCODE -eq 0) {
+        $has_pi = $true
+    }
+} catch {
+    $has_pi = $false
+}
+
+if (-not $has_pi) {
+    Write-Host "[*] Installing PyInstaller into isolated build venv via AV-safe PyPI relay..." -ForegroundColor Cyan
+
+    $install_script = @"
+import sys
+sys.path.insert(0, r'$root_dir\bin')
+import hub_portable_llm as pllm
+res = pllm._pip_install_via_av_safe_transport(r'$venv_py', 'pyinstaller', timeout=300)
+if res.returncode != 0:
+    print(res.stdout)
+    print(res.stderr, file=sys.stderr)
+    sys.exit(res.returncode)
+print('PyInstaller installed cleanly.')
+"@
+
+    & $host_py -c $install_script
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install PyInstaller into build venv (exit $LASTEXITCODE)."
+    }
+}
+
+if (Test-Path -LiteralPath $build_tmp) {
+    Remove-Item -LiteralPath $build_tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+New-Item -ItemType Directory -Path $build_tmp -Force | Out-Null
+
+$ver_file = Join-Path $build_tmp "version_info.txt"
+$ver_text = @'
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(2, 0, 0, 0),
+    prodvers=(2, 0, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '040904B0',
+        [
+          StringStruct('CompanyName', 'AI Primer Agent'),
+          StringStruct('FileDescription', 'AI Primer Agent - Portable AI Dev, GitHub & IT Services Console'),
+          StringStruct('FileVersion', '2.0.0.0'),
+          StringStruct('InternalName', 'AI_Primer_Agent'),
+          StringStruct('LegalCopyright', 'Copyright (c) 2026 downsway-uk (MIT License)'),
+          StringStruct('OriginalFilename', 'AI_Primer_Agent.exe'),
+          StringStruct('ProductName', 'AI Primer Agent'),
+          StringStruct('ProductVersion', '2.0.0.0')
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+'@
+
+$utf8_nobom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($ver_file, $ver_text, $utf8_nobom)
+
+$bin_dir    = Join-Path $root_dir "bin"
+$sysadmin_dir = Join-Path $root_dir "SysAdmin"
+$sysadmin_bin = Join-Path $sysadmin_dir "bin"
+$tpl_dir    = Join-Path $root_dir "Projects\Templates"
+$entry_py   = Join-Path $bin_dir "dev_hub.py"
+$work_dir   = Join-Path $build_tmp "work"
+$spec_dir   = Join-Path $build_tmp "spec"
+
+$hidden_mods = @(
+    "hub_paths",
+    "hub_auto_router",
+    "hub_backend",
+    "hub_console_setup_ui",
+    "hub_db",
+    "hub_db_v3",
+    "hub_db_targets",
+    "hub_mcp_schema_proxy",
+    "hub_debug_tools",
+    "hub_embedded_cline",
+    "hub_enhancements_ui",
+    "hub_github",
+    "hub_installer",
+    "hub_logger",
+    "hub_playbooks",
+    "hub_playbook_ui",
+    "hub_portable_llm",
+    "hub_project_wizard_ui",
+    "hub_projects",
+    "hub_regression_llm_matrix",
+    "hub_regression_runner",
+    "hub_router_guards",
+    "hub_skills",
+    "hub_setup_ui",
+    "hub_template_engine",
+    "hub_vault",
+    "hub_web_search",
+    "hub_docs_mcp",
+    "gemini_relay",
+    "sysadmin_backend",
+    "sysadmin_installer"
+)
+
+$data_pairs = @(
+    "$(Join-Path $bin_dir 'gemini_relay_node.cjs');bin",
+    "$(Join-Path $bin_dir 'hub_web_search.py');bin",
+    "$(Join-Path $bin_dir 'hub_docs_mcp.py');bin",
+    "$(Join-Path $bin_dir 'regression_cases.json');bin",
+    "$(Join-Path $root_dir 'relocate_suite.ps1');.",
+    "$(Join-Path $root_dir 'LICENSE');.",
+    "$(Join-Path $root_dir 'README.md');.",
+    "$(Join-Path $sysadmin_bin 'sysadmin-run.ps1');SysAdmin\bin",
+    "$(Join-Path $sysadmin_bin 'sysadmin_backend.py');SysAdmin\bin",
+    "$(Join-Path $sysadmin_bin 'sysadmin_installer.py');SysAdmin\bin",
+    "$(Join-Path $sysadmin_bin 'ssh-dpapi.ps1');SysAdmin\bin",
+    "$(Join-Path $sysadmin_bin 'ssh-askpass.ps1');SysAdmin\bin",
+    "$(Join-Path $sysadmin_bin 'ssh-askpass.cmd');SysAdmin\bin",
+    "$(Join-Path $sysadmin_bin 'win-ssh.sh');SysAdmin\bin",
+    "$(Join-Path $sysadmin_bin 'launch_llm_silent.py');SysAdmin\bin",
+    "$(Join-Path $sysadmin_dir 'Windows\connect_rdp.ps1');SysAdmin\Windows",
+    "$(Join-Path $sysadmin_dir 'Windows\connect_winrm.ps1');SysAdmin\Windows",
+    "$(Join-Path $sysadmin_dir 'Windows\win-rm.ps1');SysAdmin\Windows",
+    "$(Join-Path $sysadmin_dir 'MacOS\connect_macos_ssh.ps1');SysAdmin\MacOS",
+    "$(Join-Path $sysadmin_dir 'Linux\connect_linux_ssh.ps1');SysAdmin\Linux",
+    "$(Join-Path $root_dir 'Skills');Skills",
+    "$tpl_dir;Projects\Templates"
+)
+
+$targets_to_build = @(
+    @{
+        Ed      = "Main"
+        Name    = "AI_Primer_Agent"
+        Entry   = $entry_py
+        Hidden  = $hidden_mods
+        Exclude = @()
+        Expect  = "frozen=True"
+    }
+)
+
+foreach ($tb in $targets_to_build) {
+    $pi_args = @(
+        "-m", "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--windowed",
+        "--name", $tb.Name,
+        "--version-file", $ver_file,
+        "--distpath", $out_dir,
+        "--workpath", (Join-Path $work_dir $tb.Ed),
+        "--specpath", $spec_dir,
+        "--paths", $bin_dir,
+        "--paths", $sysadmin_dir,
+        "--paths", $sysadmin_bin
+    )
+
+    foreach ($mod in $tb.Hidden) {
+        $pi_args += @("--hidden-import", $mod)
+    }
+
+    foreach ($exm in $tb.Exclude) {
+        $pi_args += @("--exclude-module", $exm)
+    }
+
+    foreach ($pair in $data_pairs) {
+        $src_file = ($pair -split ";")[0]
+
+        if (Test-Path -LiteralPath $src_file) {
+            $pi_args += @("--add-data", $pair)
+        }
+    }
+
+    $pi_args += $tb.Entry
+
+    Write-Host "[*] Compiling Releases\$($tb.Name).exe ($($tb.Ed) Edition) with PyInstaller..." -ForegroundColor Cyan
+    & $venv_py @pi_args
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "PyInstaller build failed for $($tb.Name) (exit $LASTEXITCODE)."
+    }
+
+    $exe_path = Join-Path $out_dir "$($tb.Name).exe"
+
+    if (-not (Test-Path -LiteralPath $exe_path)) {
+        throw "Expected output executable not found: $exe_path"
+    }
+
+    $exe_mb = [math]::Round((Get-Item -LiteralPath $exe_path).Length / 1MB, 2)
+    Write-Host "[PASS] Built $exe_path ($exe_mb MB)." -ForegroundColor Green
+
+    if (-not $SkipSmokeTest) {
+        $smoke_dir = Join-Path $env:TEMP ("aaa_smoke_" + $tb.Ed + "_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+        $smoke_out = Join-Path $smoke_dir "smoke.txt"
+
+        New-Item -ItemType Directory -Path $smoke_dir -Force | Out-Null
+
+        try {
+            $smoke_exe = Join-Path $smoke_dir "$($tb.Name).exe"
+            Copy-Item -LiteralPath $exe_path -Destination $smoke_exe -Force
+
+            Write-Host "[*] Smoke-testing $($tb.Name).exe in clean folder ($smoke_dir)..." -ForegroundColor Cyan
+            $proc = Start-Process -FilePath $smoke_exe -ArgumentList "--smoke-test --smoke-out `"$smoke_out`"" -PassThru -Wait
+
+            if ($proc.ExitCode -ne 0) {
+                throw "$($tb.Name).exe smoke test exited with code $($proc.ExitCode)."
+            }
+
+            if (-not (Test-Path -LiteralPath $smoke_out)) {
+                throw "$($tb.Name).exe smoke test did not produce output file ($smoke_out)."
+            }
+
+            $smoke_txt = (Get-Content -LiteralPath $smoke_out -Raw).Trim()
+            Write-Host "[PASS] Smoke test ($($tb.Ed)): $smoke_txt" -ForegroundColor Green
+
+            if ($smoke_txt -notmatch "SMOKE_OK" -or $smoke_txt -notmatch "frozen=True" -or $smoke_txt -notmatch "templates_ok=True") {
+                throw "Unexpected smoke test output for $($tb.Name): $smoke_txt"
+            }
+        } finally {
+            Remove-Item -LiteralPath $smoke_dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if (-not $SkipSuite) {
+    $suite_script = Join-Path $root_dir "build_full_bundle.ps1"
+
+    if (-not (Test-Path -LiteralPath $suite_script)) {
+        throw "Paired setup builder not found: $suite_script"
+    }
+
+    Write-Host "[*] Rebuilding paired online portable setup (AI_Primer_Agent_Setup.exe)..." -ForegroundColor Cyan
+    & $suite_script -WorkspaceRoot $root_dir -OutputDir $out_dir
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "build_full_bundle.ps1 failed (exit $LASTEXITCODE)."
+    }
+}
+
+

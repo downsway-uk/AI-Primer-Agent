@@ -1,0 +1,9 @@
+{
+  "title": "Project Hygiene, Chunked Compactor & Chat UI Toggle Fix",
+  "status": "Completed",
+  "priority": "High",
+  "created_at": "2026-12-17",
+  "completed_at": "2026-12-17",
+  "specs": ["SPEC-51"],
+  "summary": "Fixed Console Chat UI pill staying visible when LocalLLM is toggled off; added pre-flight spurious artifact detection + triple-ignore (.clineignore/.gitignore/.ignore) sync; slimmed all 8 platform templates with ## Quick State and platform-scoped rules; replaced proxy cliff compaction with KV-cache sticky chunk compaction + Act/Plan mode & file-edit digest + regex-aware secret guard + Local/LAN multi-agent tool pruning."
+}

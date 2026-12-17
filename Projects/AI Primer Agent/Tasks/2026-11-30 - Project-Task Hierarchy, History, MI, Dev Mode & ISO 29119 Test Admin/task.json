@@ -1,0 +1,17 @@
+{
+  "name": "Project-Task Hierarchy, History, MI, Dev Mode & ISO 29119 Test Admin",
+  "topic": "Python",
+  "session_id": "",
+  "agent": "Cline",
+  "llm_provider": "",
+  "llm_model": "",
+  "llm_base_url": "",
+  "draft_prompt": "",
+  "updated_at": "2026-11-30T12:00:00",
+  "turns": [
+    {
+      "role": "assistant",
+      "text": "Implemented all 4 phases (SQLite hierarchy/inheritance/lock/roll-up/history/MI, Project/Task Logs error mirroring, Console Project->Task selectors & Developer Mode, Projects & Tasks tab, Test Admin ISO 29119/gTAA tab, and lean ISO Docs-as-Code templates). Verified 22/22 PASS."
+    }
+  ]
+}

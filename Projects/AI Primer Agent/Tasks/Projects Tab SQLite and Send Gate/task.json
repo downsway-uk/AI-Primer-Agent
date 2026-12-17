@@ -1,0 +1,22 @@
+{
+  "name": "Projects Tab SQLite and Send Gate",
+  "topic": "Python",
+  "session_id": "",
+  "agent": "Cline",
+  "llm_provider": "gemini",
+  "llm_model": "gemini-4-neon",
+  "llm_base_url": "",
+  "draft_prompt": "",
+  "updated_at": "2026-11-29T10:51:59",
+  "turns": [
+    {
+      "role": "assistant",
+      "text": "## 1. Goal\n- Change Console Send button caption to 'Send' and enable it only when instruction text is non-empty (plus all readiness gates green).\n- Mark active Task dirty immediately as soon as the user types/edits an instruction or changes Project folders, targets, topic, Web Stack, Agent, or LLM so Task Save enables and Load switches to ReLoad right away.\n- Persist unsent draft text, Agent, and LLM metadata per Task (task.json, task.md, SQLite).\n- Add a lightweight SQLite-backed Projects & Tasks management tab (top toolbar + Status/BRAG/Topic filters + Search, middle Treeview, bottom Details & Update form with Save Update & Cancel).\n\n## 2. Changes Made\n- Created C:\\Development\\IDE_Tools\\hub_bin\\hub_db.py (stdlib sqlite3 with contextmanager auto-close, zero credentials, %LOCALAPPDATA%\\DevHub\\hub.db).\n- Updated C:\\Development\\IDE_Tools\\hub_bin\\hub_projects.py & hub_backend.py (draft_prompt, agent, llm_provider, llm_model, llm_base_url persistence + hub_db exports).\n- Updated C:\\Development\\IDE_Tools\\dev_hub.py (4-tab UI with Projects tab, Send caption + non-empty gate, live _on_input_change dirty detection, Agent/LLM save & restore).\n- Updated Specifications.md (SPEC-01, SPEC-04, SPEC-14, SPEC-15), Testing.md, README.md, Project.md, and hub_bin\\test_dev_hub.py (TEST-15).\n\n## 3. Verification Results\n- Full Pre-Release Suite (hub_bin\\test_dev_hub.py): 15/15 PASS (0 failed, exit 0) including 62 zero-clipping button checks across all 4 tabs.\n- Offline Mode (--offline-only): 15/15 PASS (TEST-06 skipped, 0 failed, exit 0)."
+    }
+  ],
+  "status": "Completed",
+  "brag": "Green",
+  "created_date": "2026-11-29",
+  "updated_date": "2026-11-29",
+  "description": "Added SQLite hub.db, Projects management tab with filters/dirty-gated Details, and non-empty Send gate."
+}

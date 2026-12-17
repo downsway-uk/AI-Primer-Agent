@@ -1,0 +1,18 @@
+{
+  "title": "Shared 4-Panel Console Setup & AI Templates",
+  "entity_type": "task",
+  "project_type": "Python",
+  "template_id": "dev_feature",
+  "template_title": "App Dev: Feature Implementation & Refactor",
+  "date": "2026-12-06",
+  "status": "In Progress",
+  "folders": [
+    "C:\\Development\\IDE_Tools\\bin"
+  ],
+  "values": {
+    "objective": "Maintain and enhance the two-edition Ai Agent Assistant (Lite & Pro) shared 4-panel Console Setup, OS-aware/AI templates, bundled Portable LLM auto-start, and Project.md Open Project workflow.",
+    "architecture": "bin\\hub_console_setup_ui.py, bin\\hub_template_engine.py, bin\\hub_playbooks.py, bin\\ai_agent_lite.py, bin\\dev_hub.py",
+    "constraints": "Zero pip dependencies; zero SQLite/Pro imports in Lite; monochrome greyscale UI; Kaspersky-safe; PowerShell 5.1 ASCII-safe.",
+    "acceptance": "40/40 PASS on bin\\test_dev_hub.py --tier all --offline-only, clean smoke tests on both EXEs, and synced root/Releases artifacts."
+  }
+}

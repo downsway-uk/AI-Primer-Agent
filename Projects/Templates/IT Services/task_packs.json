@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "scope": "platform",
+  "platform": "IT Services",
+  "packs": [
+    {
+      "pack_id": "TP-OPS-01",
+      "title": "Read-Only Host Connectivity & Health Baseline",
+      "category": "diagnostics",
+      "platform": "IT Services",
+      "safety_mode": "readonly",
+      "level": "integration",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Capture non-mutating baseline health (hostname, OS, uptime, disk, target services) across active targets for {{PROJECT_NAME}}.",
+      "steps": [
+        {"seq_no": 1, "title": "Verify target connectivity & truncated identity probe", "action_type": "command", "command_hint": "Verify Computers tab LED is Green and run read-only hostname/OS/uptime check.", "expected": "Clean output with zero auth prompts."},
+        {"seq_no": 2, "title": "Capture service & resource snapshot (truncated at source)", "action_type": "command", "command_hint": "Check disk space and target service status with | head -n 60 / Select-Object -First 30.", "expected": "Baseline recorded in active Task log."}
+      ]
+    },
+    {
+      "pack_id": "TP-OPS-02",
+      "title": "Two-Phase Script Syntax, Rollback & DPAPI Purge Gate",
+      "category": "safety",
+      "platform": "IT Services",
+      "safety_mode": "mocked_stub",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-06",
+      "description": "Validate PowerShell/Bash syntax, document exact repair + rollback commands, and verify ephemeral DPAPI credentials purge cleanly on Disconnect.",
+      "steps": [
+        {"seq_no": 1, "title": "Validate PowerShell & Bash script syntax", "action_type": "verification", "command_hint": "Run [System.Management.Automation.Language.Parser]::ParseFile(...) on .ps1 and bash -n on .sh scripts.", "expected": "Zero parse errors; strict ASCII-safe .ps1."},
+        {"seq_no": 2, "title": "Verify rollback plan & DPAPI credential purge", "action_type": "verification", "command_hint": "Confirm rollback command is documented and Disconnect purges temporary IT Services_SSH / IT Services_WinRM DPAPI XML files.", "expected": "Rollback documented; zero lingering temporary credential files."}
+      ]
+    }
+  ]
+}

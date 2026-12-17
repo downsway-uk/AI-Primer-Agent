@@ -1,0 +1,19 @@
+# Template Rules: Remote WordPress SysAdmin (SSH + WP-CLI / Bash)
+
+## Discovery & Read-Only First
+- Read `../inventory.md` first to confirm the target SSH alias, webroot path, and risk tier.
+- Start every session with read-only inspection (`wp core version`, `wp plugin list --fields=name,status,version`, `wp theme list`, `tail -n 60 <error_log>`).
+- Never mutate production files, database rows, or `.htaccess` without first presenting the exact command and a rollback/backup plan.
+
+## Production Safety Boundaries
+- Never push or leave local development tooling (`novamira`, `Tasks/`, `WP_ENVIRONMENT_TYPE='local'`, `AIOS_NO_FIREWALL`) on live hosting.
+- Back up affected config files or export the relevant DB tables (`wp db export`) before making live changes.
+
+## Token & Context Discipline
+- Constrain WP-CLI output with `--fields=...` and `--limit=20`; pipe logs through `tail -n 60`.
+- Never run interactive editors (`vim`, `nano`, `less`) over SSH.
+
+## Task Documentation & Logging (Mandatory)
+- Log every session under `Tasks/<Meaningful Task Name>/YYYY-MM-DD - <Meaningful Task Name>.md`.
+- Include: 1) Target & Symptom, 2) Findings, 3) Changes & Rollback Plan, 4) Post-Fix Verification.
+- Only read or write files inside the current task subfolder.
