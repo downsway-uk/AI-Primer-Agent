@@ -11,57 +11,46 @@
 
 > **Companion Repository:** Part of the **[AI-Primer](https://github.com/downsway-uk/AI-Primer)** ecosystem (`https://github.com/downsway-uk/AI-Primer-Agent`).
 > **License:** Free & Open Source under the **[MIT License](LICENSE)** — provided *"AS IS"* with **no warranty** and **zero liability** (see [License & Disclaimer](#license--disclaimer-no-warranty--zero-liability)).
->
-> **Entry Point & Living Project Contracts**
-> - **Project Contract:** [`Project.md`](Project.md) & [`Projects/AI Primer Agent/Project.md`](Projects/AI%20Primer%20Agent/Project.md)
-> - **Full Functional & Technical Specifications (`SPEC-01`–`SPEC-51`):** [`Specifications.md`](Specifications.md)
-> - **Automated Core Test Gate & 66-Test Silent Regression Pack (`TEST-01`–`TEST-15`):** [`Testing.md`](Testing.md) (`bin/test_dev_hub.py`, `bin/hub_regression_runner.py`)
-> - **Portable Windows Releases (Included in `Releases/` for 1-Click Download):**
+
+**AI Primer Agent** is a simple, portable Python wrapper for **[Cline](https://github.com/cline/cline)** intended to make it easy to set up, develop, and deploy small IT System Administration and software projects using free and open-source software. It brings together local or cloud AI models, ready-made project templates, remote administration tools, and GitHub publishing in one straightforward desktop window — without complex installation or Administrator rights.
+
+> **Project Documentation & Direct Downloads**
+> - **Project Overview:** [`Project.md`](Project.md) & [`Projects/AI Primer Agent/Project.md`](Projects/AI%20Primer%20Agent/Project.md)
+> - **Detailed Specifications (`SPEC-01`–`SPEC-51`):** [`Specifications.md`](Specifications.md)
+> - **Automated Testing & Release Checklist (`TEST-01`–`TEST-15`):** [`Testing.md`](Testing.md)
+> - **Portable Windows Downloads (Included in `Releases/`):**
 >   - **[Download `AI_Primer_Agent_Setup.exe` (~15.8 MB — Recommended Portable Installer)](Releases/AI_Primer_Agent_Setup.exe?raw=1)**
 >   - **[Download `AI_Primer_Agent.exe` (~15.8 MB — Standalone Portable App)](Releases/AI_Primer_Agent.exe?raw=1)**
 
 ---
 
-## Get Up & Running in 3 Steps (Windows — Zero Python / Git / Admin Needed)
+## Get Up & Running in 3 Steps (Windows — No Python, Git, or Admin Rights Needed)
 
-1. **Download the Installer:** Click **[`AI_Primer_Agent_Setup.exe`](Releases/AI_Primer_Agent_Setup.exe?raw=1)** (~15.8 MB) to download it directly (or clone/Download ZIP of this repo and open `Releases\AI_Primer_Agent_Setup.exe`).
-2. **Run the Portable Setup Wizard:** Double-click `AI_Primer_Agent_Setup.exe`, choose any writable folder (e.g., `C:\AI-Primer-Agent`), keep the **Recommended** preset, and click **Install** — it extracts the app, templates, skills, and clean database, then automatically downloads the latest portable runtime tools (Python, Node.js, Cline, LocalLLM, etc.) into that folder without touching your Windows system or requiring Administrator rights.
-3. **Launch & Open a Project:** Double-click **`AI_Primer_Agent.exe`** in your install folder, click **Open Project**, pick any new or existing folder, and start working with Cline!
+1. **Download the Installer:** Click **[`AI_Primer_Agent_Setup.exe`](Releases/AI_Primer_Agent_Setup.exe?raw=1)** (~15.8 MB) to download it directly (or clone/Download ZIP of this repository and open `Releases\AI_Primer_Agent_Setup.exe`).
+2. **Run the Portable Setup Wizard:** Double-click `AI_Primer_Agent_Setup.exe`, choose any writable folder (for example, `C:\AI-Primer-Agent`), keep the **Recommended** preset, and click **Install**. The wizard sets up the app, templates, skills, and a clean local database, then automatically downloads the latest free open-source tools (Python, Node.js, Cline, local AI runtime, etc.) into that folder without changing your Windows system settings.
+3. **Launch & Open a Project:** Double-click **`AI_Primer_Agent.exe`** in your install folder, click **Open Project**, choose any new or existing folder, and start working with Cline.
 
 ---
 
-## Quickstart: Run, Install, Sync to GitHub, or Build From Scratch
+## Additional Ways to Run, Build, or Verify
 
-### 1. Fresh Portable Install (Recommended for New Machines)
-- Download and run **`AI_Primer_Agent_Setup.exe`** (~15.8 MB, zero Administrator rights required):
-  - Stages `AI_Primer_Agent.exe`, `Projects\Templates\`, `Skills\`, `SysAdmin\`, `LICENSE`, `README.md`, and a clean empty 6-table `Data\hub.db` into your chosen portable folder.
-  - Downloads and installs the latest upstream release of each selected component (**Recommended** Core + LocalLLM, **Core Only**, or **Full Stack**) with resume/skip support and per-item fault isolation.
-
-### 2. Run Directly (Portable Release — Zero Python Required)
-- Launch **`AI_Primer_Agent.exe`** (or **`AI_Primer_Agent.bat`**):
-  - Opens directly into a **single-window, tabless Core UI** (`app.nb is None`) backed by a clean **6-table SQLite 3.7+ Core DB** (`Data\hub.db`, schema v4: `projects`, `workspaces`, `tasks`, `llms`, `settings`, `enhancements`).
-  - **Enforced Startup Defaults:** `Web Search` **ON**, Cline **`Plan`** mode (Green), `Show Thinking` **ON**, and automatic `LocalLLM` startup.
-  - **Console Toolbar:** `LLM` selector, `Web Search:` toggle, `Show Thinking:` toggle (10pt Deep Navy pulsing progress), **`Plan` (Green) / `Act` (Amber)** slider synced bidirectionally with `Software\Cline\data\settings\global-settings.json` + live `VK_TAB`, folder-first **`Open Project`** (auto-creating cross-OS Project Junctions/Symlinks inside `Projects\` for external folders), **`Project Explorer`**, **`New Task`**, and **`New Cline Session`**.
-  - **`Active Project` Strip:** Displays `<Project Name> [<Project Type>]` plus `<URL>` or `<Service>:<Port>` / `<Workspace (host/IP)>`, the **`Project:`** root folder row (+ uniform `Browse`), and live LLM rows (`LLM 1`, `LLM 2`, `LLM 3`, `LocalLLM` Start/Stop) with prominent clickable blue **`Chat UI ↗`** pill badges (and `Chat URL:` above `API URL:` in `Change LLM`), auto-polled every **30 seconds** strictly in-place (zero flicker), with a bottom-right `▲`/`▼` collapse toggle.
-  - **`Project Explorer`** (`bin\hub_console_setup_ui.py`): Unified hierarchy tree (`Project`, `Workspace`, `Service`, `Folder`, `Task`, `Error`, `Enhancement`, `Hidden`), symmetric 2×4 uniform buttons, optional `Application Description` + dynamic runtime/test pick-lists + integrated **`GitHub Repository`** management (`Sync to GitHub`, `Secret Audit`, `GitHub Desktop`), and a full-space dynamic Details card (`Task` / `Error` / `Enhancement`) with **`Send to Cline`** (exports `.md` + `.json`, switches to **`Plan`** mode, switches to Embedded Cline view, and auto-submits).
-
-### 3. Run From Source (Zero External `pip` Dependencies)
+### Run From Source (No Extra Python Packages Required)
 ```powershell
 & '.\Software\Thonny\python.exe' '.\bin\dev_hub.py'
 ```
 
-### 4. Build Paired Portable Releases (`AI_Primer_Agent.exe` + Online `AI_Primer_Agent_Setup.exe`)
-Building via `build_exe.ps1` compiles, clean-folder smoke-tests, and packages both `Releases\AI_Primer_Agent.exe` and `Releases\AI_Primer_Agent_Setup.exe` in ~22 seconds:
+### Build the Portable Windows Executables
+Builds and smoke-tests both `Releases\AI_Primer_Agent.exe` and `Releases\AI_Primer_Agent_Setup.exe`:
 ```powershell
 & '.\build_exe.ps1'
 ```
 
-### 5. Sync Clean Source to GitHub Desktop (`C:\Development\GitHub\AI-Primer-Agent`)
+### Sync Clean Source to a GitHub Desktop Folder
 ```powershell
 & '.\sync_to_github.ps1' -OpenDesktop
 ```
 
-### 6. Verify Installation (Pre-Release Gate & 66-Test Silent Regression Pack)
+### Run the Automated Verification Tests
 ```powershell
 & '.\Software\Thonny\python.exe' -u '.\bin\test_dev_hub.py' --offline-only
 ```
@@ -69,16 +58,15 @@ Building via `build_exe.ps1` compiles, clean-folder smoke-tests, and packages bo
 ---
 
 ## Architecture Highlights
-- **Single-Window Tabless Core Product (`Console` + `Project Explorer` + Unified `Task / Error / Enhancement` & `GitHub Repository` Workflows):** 35 active pure-stdlib Python modules (`bin\` + `SysAdmin\bin\`); deprecated Pro/Lite modules live in `Archive\Pro_Edition_Deprecated\` (excluded from GitHub).
-- **Decluttered Root (`Software\` vs `LocalLLM\`):** All 11 bundled 3rd-party tools (`Cline`, `DebugTools`, `ExcelCLI`, `Git`, `GitHubCLI`, `NodeJS`, `OpenSSH`, `Python`, `Thonny`, `WP-CLI`, `XAMPP`) live under `<APP_ROOT>\Software\`, while `LocalLLM\` (`llama-server.exe` b13331+ with `Qwen4` support + `models\` + `models_preset.ini`) stays directly at `<APP_ROOT>\LocalLLM\`.
-- **Multi-Model LocalLLM Preset Router, LAN Lock & Unload-Before-Load (`bin\hub_portable_llm.py`, `bin\hub_backend.py`):** Launches `llama-server` in `--models-preset --models-max 1 --models-autoload` router mode exposing all root & subfolder/sharded GGUFs; allows model switching on **localhost** (always unloading active model(s) before loading the new one) and **Cloud** slots while locking **LAN** server models read-only.
-- **Unified Portable Authoritative Documentation MCP (`docs-hub`, 11 Zero-Auth Repos — `bin\hub_docs_mcp.py`, `Data\mcp_docs_registry.json`):** Pure-stdlib, AV-safe (`curl.exe --ssl-no-revoke`) stdio MCP covering `microsoft-learn` (live Streamable HTTP MCP), `ietf-rfc`, `apple-docs`, `context7`, `tldr-docs`, unified `cve-intel` (NIST NVD 2.0 + CISA KEV + FIRST EPSS + CWE/ATT&CK), `wordpress-docs`, `python-docs`, `php-docs`, `linux-archwiki`, and `mdn-docs`, synchronized with the Console **Web Search ON/OFF** air-gap toggle.
-- **Integrated GitHub Project Management (`bin\hub_github.py`, `Software\GitHubCLI\bin\gh.exe`, `Skills\github-repo-ops\`):** Portable Git + GitHub CLI (`gh`) + GitHub Desktop integration with automated secret & >50 MB pre-push blocking and junction-safe mirroring.
-- **8 Project Types & Embedded Core `IT Services`:** `IT Services` (localhost + remote SSH, WinRM, RDP `:3389`, WordPress/log/software ops), `WordPress & Websites`, `Python`, `PowerShell`, `PHP`, `C / C++`, `Excel VBA`, and `C# / VB.NET`, with multi-type Task connector supplementing, external Project Junctions/Symlinks, and 26 silent open-standard Agent Skills (`Skills\`).
-- **100% Isolated Bundled Portable Cline (`Software\Cline\`) & Unified AV-Safe Web Search (`bin\hub_web_search.py`):** Completely isolated from `%USERPROFILE%\.cline`; foreground-only `Ctrl+C`/`Ctrl+V` Win32 hook; dual-mirrored datetime-stamped `cline_YYYYMMDD_HHMMSS.log` captures (`<Active Project>\Logs\` AND `<APP_ROOT>\Logs\`); Web Search OFF disables all web/browser/docs MCPs for strict air-gapping.
-- **In-Process OpenAI-Compatible Auto-Router (`bin\hub_auto_router.py`, `bin\hub_router_guards.py`) & Ollama Schema Normalizer (`bin\hub_mcp_schema_proxy.py`):** `<5 MB` RAM loopback proxy with KV-cache sticky Local-first routing, chunked KV-cache sticky auto-compaction (preserving ≥14 recent turns + deterministic Act/Plan mode & edited-files digest), Local/LAN unused multi-agent tool pruning, `StreamLoopGuard`, explicit Yes/No confirmation before switching LLMs in `AutoSelect`, context-aware escalation & failover on any HTTP 4xx/5xx/timeout, Gemini `/v1beta/openai` sanitizer & `thought_signature` caching, context-aware privacy guardrail + automatic tool-secret redaction before Cloud escalation, and `Show Thinking` stream filter.
-- **Pre-Flight Spurious Artifact Hygiene & Lean Project Templates (`bin\hub_projects.py`, `bin\hub_project_wizard_ui.py`, `Projects\Templates\*`):** Scans existing folders during project onboarding for distracting non-code artifacts (transcripts, binaries, shortcuts, Office/PDF docs, stray notes, stale folders), lets the user confirm exclusions or move reference docs into `docs\reference\`, syncs `.clineignore` + `.gitignore` + `.ignore` together, and generates compact `## Quick State` headers & platform-scoped `.clinerules`.
-- **Clean Shutdown, Zero-Leak Temp / `_MEI*` Cleanup & Strict Secret Isolation:** Closing the window cleanly stops Cline, prompts whether to stop running/loading `LocalLLM`, isolates child processes from PyInstaller's `SetDllDirectoryW(sys._MEIPASS)` lock, and removes temporary/stale `_MEI*` folders automatically. Works alongside Kaspersky untouched; all secrets stay strictly in per-user Windows DPAPI (`Data\vault.dpapi` and ephemeral DPAPI XMLs). PuTTY/Plink and VSCodium are retired.
+
+- **Simple Single-Window Workspace:** Brings together the embedded Cline AI assistant, an **Active Project** status bar, a visual **Project Explorer** (to organize projects, target computers, tasks, error reports, and enhancements), and one-click **Send to Cline** planning in one clean window backed by a small local database.
+- **Portable, Self-Contained Layout:** Keeps all supporting open-source tools (Python, Node.js, Git, GitHub CLI, OpenSSH, Cline, and optional web/debugging tools) inside a single `Software\` folder and local AI models in `LocalLLM\`, leaving the rest of Windows untouched and requiring no Administrator rights.
+- **Clean Project Setup & Ready-Made Templates:** Supports 8 common project types (`IT Services`, `WordPress & Websites`, `Python`, `PowerShell`, `PHP`, `C / C++`, `Excel VBA`, and `C# / VB.NET`). When you open an existing folder, the setup form automatically identifies non-code clutter (such as old chat logs, Word/PDF documents, shortcuts, and build folders) so you can exclude them from AI searches or move reference documents into `docs\reference\`, keeping the AI focused on real project files.
+- **Flexible Local, Network & Cloud AI Models:** Connects to a local AI server running on your own PC (`llama.cpp`), a shared AI server on your local network (such as Ollama), or cloud AI providers (such as Google Gemini). You can start or stop the local AI server with a single switch, open any server's web chat page with one click, and rely on built-in safeguards that prevent accidental model changes on shared network servers.
+- **Reliable Long Sessions & Smart Safety Controls:** Automatically summarizes older conversation history during long sessions while preserving your active `Plan` / `Act` mode and remembering files you already edited — keeping local AI responses fast and consistent. Before switching AI providers it asks for your confirmation, detects repetitive AI loops, and keeps passwords, API keys, and private keys encrypted locally (using Windows DPAPI) so sensitive data is never sent to cloud AI services.
+- **Built-In IT System Administration & Official Documentation Lookup:** Includes safe, read-only-first administration helpers for managing Windows, macOS, and Linux computers via standard PowerShell/WinRM, OpenSSH, and Remote Desktop (without leaving permanent keys behind on client machines). Optional web search and official technical documentation lookup (covering Microsoft Learn, Python, PHP, WordPress, Linux, networking standards, and CVE security advisories) can be switched on or off at any time for offline work.
+- **Built-In GitHub Publishing & Pre-Push Checks:** Integrates portable Git, GitHub CLI, and GitHub Desktop so projects can be synced cleanly to GitHub with automatic checks that block accidental passwords, private keys, or oversized files before anything is pushed.
+- **Clean Shutdown & Antivirus-Friendly Operation:** Closing the application cleanly shuts down Cline, asks whether you want to stop the local AI server, clears temporary files automatically, and operates reliably alongside standard antivirus software (such as Kaspersky) without requiring security exemptions.
 
 ---
 
