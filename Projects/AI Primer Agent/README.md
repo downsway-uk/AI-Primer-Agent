@@ -16,9 +16,17 @@
 > - **Project Contract:** [`Project.md`](Project.md) & [`Projects/AI Primer Agent/Project.md`](Projects/AI%20Primer%20Agent/Project.md)
 > - **Full Functional & Technical Specifications (`SPEC-01`–`SPEC-51`):** [`Specifications.md`](Specifications.md)
 > - **Automated Core Test Gate & 66-Test Silent Regression Pack (`TEST-01`–`TEST-15`):** [`Testing.md`](Testing.md) (`bin/test_dev_hub.py`, `bin/hub_regression_runner.py`)
-> - **Portable Windows Releases (GitHub Releases & local `Releases\`):**
->   - **Standalone Portable App:** `AI_Primer_Agent.exe` (~15.8 MB) / `AI_Primer_Agent.bat`
->   - **Lightweight Online Portable Setup Wizard:** `AI_Primer_Agent_Setup.exe` (~15.8 MB — downloads latest upstream selected tools at runtime; pass `-OfflineBundle` to `build_full_bundle.ps1` for an air-gapped `AI_Primer_Agent_Offline_Setup.exe`)
+> - **Portable Windows Releases (Included in `Releases/` for 1-Click Download):**
+>   - **[Download `AI_Primer_Agent_Setup.exe` (~15.8 MB — Recommended Portable Installer)](Releases/AI_Primer_Agent_Setup.exe?raw=1)**
+>   - **[Download `AI_Primer_Agent.exe` (~15.8 MB — Standalone Portable App)](Releases/AI_Primer_Agent.exe?raw=1)**
+
+---
+
+## Get Up & Running in 3 Steps (Windows — Zero Python / Git / Admin Needed)
+
+1. **Download the Installer:** Click **[`AI_Primer_Agent_Setup.exe`](Releases/AI_Primer_Agent_Setup.exe?raw=1)** (~15.8 MB) to download it directly (or clone/Download ZIP of this repo and open `Releases\AI_Primer_Agent_Setup.exe`).
+2. **Run the Portable Setup Wizard:** Double-click `AI_Primer_Agent_Setup.exe`, choose any writable folder (e.g., `C:\AI-Primer-Agent`), keep the **Recommended** preset, and click **Install** — it extracts the app, templates, skills, and clean database, then automatically downloads the latest portable runtime tools (Python, Node.js, Cline, LocalLLM, etc.) into that folder without touching your Windows system or requiring Administrator rights.
+3. **Launch & Open a Project:** Double-click **`AI_Primer_Agent.exe`** in your install folder, click **Open Project**, pick any new or existing folder, and start working with Cline!
 
 ---
 

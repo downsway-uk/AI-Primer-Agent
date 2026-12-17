@@ -52,9 +52,15 @@ _SYNTHETIC_MARKER_RE = re.compile(
     r"(?i)(?:test|dummy|fake|mock|example|sample|placeholder|changeme|redacted|your[_-]?api[_-]?key|supersecret|hiddenpassword|xxxxx|000000|sk-live-secret1234|tok_super_secret_1234)"
 )
 
+_ALLOWED_RELEASE_FILES = frozenset({
+    "ai_primer_agent_setup.exe",
+    "ai_primer_agent.exe",
+    "readme.txt",
+})
+
 SYNC_EXCLUDE_TOP_DIRS = {
     ".git", ".cline", ".vscode", "archive", "backups", "cline", "data", "history",
-    "localllm", "logs", "node_modules", "releases", "software", "__pycache__",
+    "localllm", "logs", "node_modules", "software", "__pycache__",
 }
 SYNC_EXCLUDE_ANY_DIRS = {
     ".git", "__pycache__", "node_modules", "__archive", "archive", "logs", "history", "backups", "tmp",
@@ -77,13 +83,18 @@ Logs/
 History/
 Backups/
 Archive/
-Releases/
+Releases/*
+!Releases/AI_Primer_Agent_Setup.exe
+!Releases/AI_Primer_Agent.exe
+!Releases/README.txt
 .cline/
 .suite_root.txt
 .portable_install
 
-# Compiled executables & installers (publish as GitHub Release assets instead)
+# Compiled executables & installers (except lightweight portable release EXEs under Releases/)
 *.exe
+!Releases/AI_Primer_Agent_Setup.exe
+!Releases/AI_Primer_Agent.exe
 *.msi
 *.7z
 *.zip
@@ -125,6 +136,7 @@ DEFAULT_GITATTRIBUTES = """* text=auto eol=lf
 *.png binary
 *.ico binary
 *.pdf binary
+*.exe binary
 """
 
 
@@ -320,9 +332,17 @@ def init_or_configure_git_repo(
     gi = p / ".gitignore"
     if not gi.is_file():
         gi.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
+    else:
+        cur_gi = gi.read_text(encoding="utf-8", errors="ignore")
+        if "Releases/\n" in cur_gi and "!Releases/AI_Primer_Agent_Setup.exe" not in cur_gi:
+            gi.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
     ga = p / ".gitattributes"
     if not ga.is_file():
         ga.write_text(DEFAULT_GITATTRIBUTES, encoding="utf-8")
+    else:
+        cur_ga = ga.read_text(encoding="utf-8", errors="ignore")
+        if "*.exe binary" not in cur_ga:
+            ga.write_text(DEFAULT_GITATTRIBUTES, encoding="utf-8")
 
     git_exe = find_git_exe(app_root)
     if not git_exe:
@@ -376,6 +396,8 @@ def _should_copy_to_github(rel_parts: tuple[str, ...], filename: str) -> bool:
         return False
     low_parts = [p.lower() for p in rel_parts]
     low_fn = filename.lower()
+    if low_parts[0] == "releases":
+        return len(low_parts) == 2 and low_fn in _ALLOWED_RELEASE_FILES
     if low_parts[0] in SYNC_EXCLUDE_TOP_DIRS:
         return False
     if any(p in SYNC_EXCLUDE_ANY_DIRS for p in low_parts[:-1]):

@@ -1689,12 +1689,18 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
         dst_g = Path(td_gh) / "github_proj"
         (src_g / "bin").mkdir(parents=True)
         (src_g / "Data").mkdir(parents=True)
+        (src_g / "Releases").mkdir(parents=True)
         (src_g / "bin" / "app.py").write_text("print('AI Primer Agent')\n", encoding="utf-8")
         (src_g / "Data" / "vault.dpapi").write_bytes(b"secret-blob")
+        (src_g / "Releases" / "AI_Primer_Agent_Setup.exe").write_bytes(b"MZ-setup-stub")
+        (src_g / "Releases" / "AI_Primer_Agent.exe").write_bytes(b"MZ-app-stub")
+        (src_g / "Releases" / "AI_Primer_Agent_Offline_Setup.exe").write_bytes(b"MZ-offline-stub")
         sync_res = bk.sync_workspace_to_github_folder(
             src_g, dst_g, remote_url="https://github.com/downsway-uk/AI-Primer-Agent", app_root=IDE_ROOT,
         )
         assert sync_res["ok"] and (dst_g / "bin" / "app.py").is_file() and not (dst_g / "Data" / "vault.dpapi").exists(), sync_res
+        assert (dst_g / "Releases" / "AI_Primer_Agent_Setup.exe").is_file() and (dst_g / "Releases" / "AI_Primer_Agent.exe").is_file()
+        assert not (dst_g / "Releases" / "AI_Primer_Agent_Offline_Setup.exe").exists()
         assert (dst_g / ".gitignore").is_file() and (dst_g / ".git").exists()
         # Secret scanner must block a real leaked token if placed into the GitHub folder
         (dst_g / "leaked.txt").write_text("token = " + "AIza" + "SyRealLeakedKey1234567890abcdefghij\n", encoding="utf-8")

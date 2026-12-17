@@ -7,13 +7,18 @@ Logs/
 History/
 Backups/
 Archive/
-Releases/
+Releases/*
+!Releases/AI_Primer_Agent_Setup.exe
+!Releases/AI_Primer_Agent.exe
+!Releases/README.txt
 .cline/
 .suite_root.txt
 .portable_install
 
-# Compiled executables & installers (publish as GitHub Release assets instead)
+# Compiled executables & installers (except lightweight portable release EXEs under Releases/)
 *.exe
+!Releases/AI_Primer_Agent_Setup.exe
+!Releases/AI_Primer_Agent.exe
 *.msi
 *.7z
 *.zip
@@ -34,7 +39,7 @@ Releases/
 .env.*
 secrets.json
 sessions.db
-SysOps/inventory.md
+SysAdmin/inventory.md
 Scripts/Gemini_IDE_Tools.txt
 Enhancements *.txt
 
