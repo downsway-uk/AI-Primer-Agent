@@ -6316,15 +6316,27 @@ class DevSysAdminHubApp(tk.Tk):
 def main() -> None:
     _hp.mark_current_meipass()
     atexit.register(_hp.cleanup_temp_artifacts)
-    is_setup_exe = _hp.is_frozen() and Path(sys.executable).stem.lower().endswith("_setup")
-    if is_setup_exe or ("--setup" in sys.argv[1:]):
-        import hub_setup_ui as setup_wiz
-        raise SystemExit(setup_wiz.run_setup_wizard(sys.argv[1:]))
     parser = argparse.ArgumentParser(description="AI Primer Agent")
     parser.add_argument("--topic", default="", help="Initial platform/topic")
-    parser.add_argument("--smoke-test", action="store_true", help="Initialize headless, verify tabs/templates, and exit cleanly")
+    parser.add_argument("--setup", action="store_true", help="Open the built-in First-Run Setup Wizard")
+    parser.add_argument("--skip-setup", action="store_true", help="Skip automatic first-run setup check")
+    parser.add_argument("--smoke-test", action="store_true", help="Initialize headless, verify UI/templates, and exit cleanly")
     parser.add_argument("--smoke-out", default="", help="Optional output file path for --smoke-test status")
-    args = parser.parse_args()
+    args, _unknown = parser.parse_known_args()
+
+    is_setup_exe = _hp.is_frozen() and Path(sys.executable).stem.lower().endswith("_setup")
+    if is_setup_exe or args.setup:
+        import hub_setup_ui as setup_wiz
+        rc = setup_wiz.run_setup_wizard(sys.argv[1:], return_to_app_on_complete=(not args.smoke_test))
+        if rc != setup_wiz.SETUP_COMPLETE_IN_PLACE_RC:
+            raise SystemExit(rc)
+    elif (not args.smoke_test) and (not args.skip_setup):
+        import hub_setup_ui as setup_wiz
+        if setup_wiz.needs_first_run_setup(IDE_ROOT):
+            rc = setup_wiz.run_setup_wizard(sys.argv[1:], return_to_app_on_complete=True)
+            if rc != setup_wiz.SETUP_COMPLETE_IN_PLACE_RC:
+                raise SystemExit(rc)
+
     if args.smoke_test:
         app = DevSysAdminHubApp(initial_topic=args.topic or "IT Services", explicit_topic=bool(args.topic), start_hidden=True)
         try:

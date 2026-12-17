@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import urllib.parse
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
 from typing import Callable
@@ -65,21 +66,21 @@ SETUP_PRESETS: dict[str, tuple[str, ...]] = {
 
 SETUP_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     ("Core Runtimes & AI Engine (Required for Console & Cline)", [
-        ("thonny", "Python 3 + Thonny (Portable venv/pip runtime)", "~55 MB"),
-        ("nodejs", "Node.js LTS (Required by Cline & MCP tools)", "~32 MB"),
+        ("cline", "Cline CLI (Embedded AI coding agent)", "~85 MB"),
         ("git", "Git / Git Bash (Portable version control)", "~55 MB"),
         ("github_cli", "GitHub CLI (gh) — GitHub repo sync & audit", "~13 MB"),
-        ("cline", "Cline CLI (Embedded AI coding agent)", "~85 MB"),
         ("portable_llm", "LocalLLM Engine (Latest llama.cpp Vulkan/CPU + DDG MCP)", "~45 MB"),
+        ("nodejs", "Node.js LTS (Required by Cline & MCP tools)", "~32 MB"),
+        ("thonny", "Python 3 + Thonny (Portable venv/pip runtime)", "~55 MB"),
     ]),
     ("Optional Platform & Debugging Packs", [
-        ("mcp_debugger", "MCP Debugger (Python / JS / C# / C++ / Java)", "~25 MB"),
-        ("xampp", "XAMPP (Apache / PHP / MariaDB for WordPress & PHP)", "~155 MB"),
-        ("wp_cli", "WP-CLI (WordPress CLI automation)", "~6 MB"),
-        ("xdebug_mcp", "Xdebug MCP (Live PHP / WordPress debugging :9003)", "~12 MB"),
         ("chrome_devtools_mcp", "Chrome DevTools MCP (Headless Web/DOM inspection)", "~25 MB"),
         ("excel_cli", "Excel CLI (Excel VBA workbook automation)", "~45 MB"),
+        ("mcp_debugger", "MCP Debugger (Python / JS / C# / C++ / Java)", "~25 MB"),
         ("openssh", "Portable OpenSSH (Only if Windows ssh.exe is missing)", "~5 MB"),
+        ("wp_cli", "WP-CLI (WordPress CLI automation)", "~6 MB"),
+        ("xampp", "XAMPP (Apache / PHP / MariaDB for WordPress & PHP)", "~155 MB"),
+        ("xdebug_mcp", "Xdebug MCP (Live PHP / WordPress debugging :9003)", "~12 MB"),
     ]),
 ]
 
@@ -92,9 +93,39 @@ _LAUNCH_BAT = (
 
 
 def default_install_dir() -> Path:
-    if IS_WINDOWS:
-        return Path(r"C:\AI Primer Agent")
-    return Path.home() / "AI Primer Agent"
+    """Default root folder is wherever AI_Primer_Agent.exe (or source script) is executed from."""
+    return _hp.get_app_root()
+
+
+def is_downloads_or_temp_dir(path: Path) -> bool:
+    """Return True if path is directly inside Downloads, Temp, or Desktop (informational tip only)."""
+    low = str(Path(path).resolve()).lower()
+    name = Path(path).resolve().name.lower()
+    if name in ("downloads", "temp", "tmp", "desktop"):
+        return True
+    return "\\appdata\\local\\temp" in low
+
+
+def needs_first_run_setup(app_root: Path | None = None) -> bool:
+    """Return True when core tools (Python, Node, Cline) or primary LLM 1 are not yet configured."""
+    import hub_db as hdb
+    import hub_installer as inst
+
+    root = Path(app_root).resolve() if app_root is not None else _hp.get_app_root()
+    by_id = {str(it["id"]): it for it in inst.CATALOG}
+    for req_id in ("thonny", "nodejs", "cline"):
+        item = by_id.get(req_id)
+        if item and not is_component_installed_portable(item, root):
+            return True
+    db_path = root / "Data" / "hub.db"
+    if not db_path.is_file():
+        return True
+    try:
+        slots = hdb.load_llm_slots(db_path=db_path, seed_defaults=False)
+    except Exception:
+        return True
+    usable = [s for s in slots if bool(s.get("enabled", 1)) and str(s.get("model") or "").strip()]
+    return len(usable) == 0
 
 
 def resolve_install_plan(selected_ids: list[str] | tuple[str, ...] | set[str]) -> list[str]:
@@ -118,6 +149,9 @@ def is_component_installed_portable(item: dict, target_dir: Path) -> bool:
     if iid == "portable_llm":
         import hub_portable_llm as pllm
         return pllm.llama_server_exe(root).is_file()
+    if iid == "thonny":
+        if (root / "Software" / "Thonny" / "python.exe").is_file() or (root / "Thonny" / "python.exe").is_file():
+            return True
     if iid == "openssh":
         for ep in item.get("extra_paths", []):
             if Path(os.path.expandvars(ep)).is_file():
@@ -138,6 +172,11 @@ def _copy_tree_non_destructive(src: Path, dst: Path, *, overwrite: bool = True) 
     """Copy a directory tree skipping __pycache__ and junctions; returns file count copied."""
     if not src.is_dir():
         return 0
+    try:
+        if src.resolve() == dst.resolve():
+            return 0
+    except OSError:
+        pass
     copied = 0
     for dp, dnames, fnames in os.walk(src):
         dnames[:] = [d for d in dnames if d != "__pycache__"]
@@ -219,8 +258,12 @@ def stage_core_suite_files(
         if not src_h.is_file():
             src_h = app_src / "bin" / helper
         if src_h.is_file():
-            shutil.copy2(src_h, cline_dir / helper)
-            shutil.copy2(src_h, bin_dst / helper)
+            for tgt_h in (cline_dir / helper, bin_dst / helper):
+                try:
+                    if src_h.resolve() != tgt_h.resolve():
+                        shutil.copy2(src_h, tgt_h)
+                except OSError:
+                    pass
 
     for doc_name in ("relocate_suite.ps1", "LICENSE", "README.md"):
         doc_src = bundle / doc_name
@@ -241,6 +284,26 @@ def stage_core_suite_files(
     hdocs.load_docs_registry(data_dir / "mcp_docs_registry.json", create_if_missing=True)
     log(f"  [PASS] Initialized portable Core DB ({db_path.name}) & docs-hub registry.")
     return {"target_dir": str(dst), "exe_path": str(exe_dst), "db_path": str(db_path)}
+
+
+def finalize_default_root_project(
+    target_dir: Path,
+    log: Callable[[str], None],
+    *,
+    llm1_cfg: dict | None = None,
+    api_key: str = "",
+) -> dict:
+    """Save optional LLM 1 and initialize <target_dir> itself as the default Project (ignoring runtime folders)."""
+    import hub_llm_discovery as ldisc
+
+    dst = Path(target_dir).resolve()
+    saved_slot = None
+    if llm1_cfg and str(llm1_cfg.get("model") or "").strip():
+        saved_slot = ldisc.configure_primary_llm_slot(dst, llm1_cfg, api_key=api_key)
+        log(f"  [PASS] Configured LLM 1: {saved_slot['name']} ({saved_slot['model']})")
+    pinfo = ldisc.initialize_default_root_project(dst, llm_slots=[saved_slot] if saved_slot else None)
+    log(f"  [PASS] Default Project ready at {dst} (Software/, Data/, LocalLLM/ auto-ignored).")
+    return {"llm1": saved_slot, "project": pinfo}
 
 
 def finalize_portable_mcp_wiring(target_dir: Path, log: Callable[[str], None]) -> None:
@@ -348,8 +411,21 @@ def run_setup_install(
     }
 
 
+_CLOUD_PROVIDERS: dict[str, tuple[str, str, str]] = {
+    "Google Gemini": ("gemini", "", "gemini-2.5-flash"),
+    "OpenAI": ("openai", "https://api.openai.com/v1", "gpt-4.1-mini"),
+    "Anthropic": ("anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-20250514"),
+    "OpenRouter": ("openai", "https://openrouter.ai/api/v1", "qwen/qwen3-32b"),
+    "Groq": ("openai", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "DeepSeek": ("openai", "https://api.deepseek.com/v1", "deepseek-chat"),
+    "Mistral": ("openai", "https://api.mistral.ai/v1", "mistral-large-latest"),
+}
+
+SETUP_COMPLETE_IN_PLACE_RC = 100
+
+
 class SetupWizardApp(tk.Tk):
-    """Clean, DPI-aware monochrome Online Portable Setup Wizard for AI Primer Agent."""
+    """Built-in First-Run Setup Wizard inside AI_Primer_Agent.exe (Core Components + Auto-Detect / Deploy LLM 1)."""
 
     def __init__(self, *, initial_dir: str = "", start_hidden: bool = False) -> None:
         super().__init__()
@@ -360,10 +436,14 @@ class SetupWizardApp(tk.Tk):
         self._q: queue.Queue[tuple[str, object]] = queue.Queue()
         self._poll_job: str | None = None
         self._last_result: dict | None = None
+        self.launch_in_place = False
+        self._detected_servers: list[dict] = []
+        self._hf_results: list[dict] = []
+        self._local_models_map: dict[str, dict] = {}
 
         if start_hidden:
             self.withdraw()
-        self.title("AI Primer Agent — Online Portable Setup")
+        self.title("AI Primer Agent — First-Run Setup")
         self.configure(bg=UI_BG)
         self.option_add("*Background", UI_BG)
         self.option_add("*Foreground", "#000000")
@@ -373,107 +453,455 @@ class SetupWizardApp(tk.Tk):
                 style.theme_use("clam")
         except tk.TclError:
             pass
-        for elem in (".", "TFrame", "TLabelframe", "TLabelframe.Label", "TLabel", "TCheckbutton"):
+        for elem in (".", "TFrame", "TLabelframe", "TLabelframe.Label", "TLabel", "TCheckbutton", "TRadiobutton"):
             try:
                 style.configure(elem, background=UI_BG, foreground="#000000")
             except tk.TclError:
                 pass
+        try:
+            style.configure("SetupStep.TLabelframe", background=UI_BG, bordercolor="#666666", relief="groove")
+            style.configure(
+                "SetupStep.TLabelframe.Label",
+                background=UI_BG, foreground="#0f172a", font=("Segoe UI", 11, "bold"),
+            )
+            style.configure("SetupSub.TLabelframe", background=UI_BG)
+            style.configure(
+                "SetupSub.TLabelframe.Label",
+                background=UI_BG, foreground="#1f2937", font=("Segoe UI", 9, "bold"),
+            )
+        except tk.TclError:
+            pass
 
         self.dir_var = tk.StringVar(value=initial_dir or str(default_install_dir()))
-        self.status_var = tk.StringVar(value="Choose an install folder and components, then click Install / Update.")
+        self.dir_tip_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="Step 1: Install Core Tools, then Step 2: Configure your primary AI model (LLM 1).")
         self._chk_vars: dict[str, tk.BooleanVar] = {}
         self._state_lbls: dict[str, tk.Label] = {}
 
+        # Step 2 (LLM 1) state
+        self.llm_mode_var = tk.StringVar(value="existing")
+        self.det_srv_var = tk.StringVar(value="")
+        self.custom_url_var = tk.StringVar(value="")
+        self.existing_model_var = tk.StringVar(value="")
+        self.llm_detect_status_var = tk.StringVar(value="Scanning localhost & LAN for running LLM servers...")
+        self.hw_info_var = tk.StringVar(value="Detecting PC memory & GPU...")
+        self.local_model_var = tk.StringVar(value="")
+        self.hf_query_var = tk.StringVar(value="")
+        self.custom_gguf_url_var = tk.StringVar(value="")
+        self.cloud_prov_var = tk.StringVar(value="Google Gemini")
+        self.cloud_key_var = tk.StringVar(value="")
+        self.cloud_model_var = tk.StringVar(value="gemini-2.5-flash")
+        self.llm_verify_var = tk.StringVar(value="")
+
         self._build_ui()
-        self.apply_preset("recommended")
+        self.apply_preset("core")
         self._refresh_installed_states()
-        self.dir_var.trace_add("write", lambda *_a: self._refresh_installed_states())
+        self._refresh_dir_tip()
+        self._sync_llm_mode_ui()
+        self.dir_var.trace_add("write", lambda *_a: (self._refresh_installed_states(), self._refresh_dir_tip()))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.geometry("860x700")
-        self.minsize(760, 580)
+        self._apply_fit_minsize()
         self._poll_job = self.after(100, self._poll_queue)
+        if not self._start_hidden:
+            self.after(150, self._start_llm_discovery)
+            self.after(200, self._load_hardware_and_local_models)
 
     def _make_btn(self, parent, text: str, command, *, width: int = 16, state: str = "normal") -> tk.Button:
         return tk.Button(
             parent, text=text, command=command, width=width, state=state,
             font=("Segoe UI", 9, "bold"), bg=BTN_BG, fg=BTN_FG, activebackground=BTN_ACT,
-            relief="raised", bd=1, cursor="hand2", padx=8, pady=4,
+            relief="raised", bd=1, cursor="hand2", padx=8, pady=3,
         )
 
     def _build_ui(self) -> None:
         hdr = tk.Frame(self, bg=UI_HDR_BG, bd=1, relief="groove", padx=12, pady=8)
-        hdr.pack(fill="x", padx=10, pady=(10, 6))
+        hdr.pack(fill="x", padx=10, pady=(8, 4))
         tk.Label(
-            hdr, text="AI Primer Agent — Online Portable Setup",
+            hdr, text="AI Primer Agent — First-Run Setup",
             bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 12, "bold"), anchor="w",
         ).pack(fill="x")
         tk.Label(
             hdr,
-            text="Installs the portable application and downloads the latest upstream versions of selected tools (zero Admin rights required).",
+            text="Downloads required open-source tools into this folder, configures your primary AI model (LLM 1), and sets this folder as your default Project.",
             bg=UI_HDR_BG, fg="#333333", font=("Segoe UI", 9), anchor="w",
         ).pack(fill="x", pady=(2, 0))
 
-        # Install folder + presets
-        top = ttk.Frame(self)
-        top.pack(fill="x", padx=10, pady=(2, 6))
+        # Scrollable main container (sized cleanly to show all controls without scrolling on normal displays)
+        sc_wrap = ttk.Frame(self)
+        sc_wrap.pack(fill="both", expand=True, padx=10, pady=(2, 4))
+        cv = tk.Canvas(sc_wrap, bg=UI_BG, highlightthickness=0)
+        sb = ttk.Scrollbar(sc_wrap, orient="vertical", command=cv.yview)
+        body = ttk.Frame(cv)
+        self._scroll_cv = cv
+        self._scroll_body = body
+        self._hdr_frame = hdr
+        wid = cv.create_window((0, 0), window=body, anchor="nw")
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        body.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(wid, width=e.width))
+
+        # Step 1: Folder & Core Components
+        s1 = ttk.LabelFrame(body, text="  Step 1 — Portable Folder & Core Components  ", style="SetupStep.TLabelframe", padding=(8, 6))
+        s1.pack(fill="x", pady=(0, 8))
+        top = ttk.Frame(s1)
+        top.pack(fill="x", pady=(0, 2))
         top.columnconfigure(1, weight=1)
-        ttk.Label(top, text="Install Folder:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(top, text="App & Default Project Folder:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Entry(top, textvariable=self.dir_var).grid(row=0, column=1, sticky="ew", padx=(0, 6))
         self._make_btn(top, "Browse...", self._browse_dir, width=10).grid(row=0, column=2, sticky="e")
+        tk.Label(s1, textvariable=self.dir_tip_var, bg=UI_BG, fg="#b45309", font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
 
-        pbar = ttk.Frame(self)
-        pbar.pack(fill="x", padx=10, pady=(0, 6))
+        pbar = ttk.Frame(s1)
+        pbar.pack(fill="x", pady=(0, 4))
         ttk.Label(pbar, text="Presets:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._make_btn(pbar, "Recommended (Core + LocalLLM)", lambda: self.apply_preset("recommended"), width=28).pack(side="left", padx=(0, 6))
-        self._make_btn(pbar, "Core Only", lambda: self.apply_preset("core"), width=12).pack(side="left", padx=(0, 6))
-        self._make_btn(pbar, "Full Stack (All)", lambda: self.apply_preset("full"), width=16).pack(side="left")
+        self._make_btn(pbar, "Core Tools (Recommended)", lambda: self.apply_preset("core"), width=24).pack(side="left", padx=(0, 6))
+        self._make_btn(pbar, "Core + LocalLLM", lambda: self.apply_preset("recommended"), width=18).pack(side="left", padx=(0, 6))
+        self._make_btn(pbar, "Full Stack (All)", lambda: self.apply_preset("full"), width=15).pack(side="left")
 
-        # Component checkboxes
-        comp_box = ttk.Frame(self)
-        comp_box.pack(fill="x", padx=10, pady=(0, 6))
-        for g_title, items in SETUP_GROUPS:
-            lf = ttk.LabelFrame(comp_box, text=g_title, padding=(8, 4))
-            lf.pack(fill="x", pady=(0, 6))
+        comp_grid = ttk.Frame(s1)
+        comp_grid.pack(fill="x")
+        comp_grid.columnconfigure(0, weight=1)
+        comp_grid.columnconfigure(1, weight=1)
+        for g_idx, (g_title, items) in enumerate(SETUP_GROUPS):
+            lf = ttk.LabelFrame(comp_grid, text=g_title, style="SetupSub.TLabelframe", padding=(6, 4))
+            lf.grid(row=0, column=g_idx, sticky="nsew", padx=(0 if g_idx == 0 else 6, 0))
             lf.columnconfigure(0, weight=1)
-            for row_i, (cid, label, sz_hint) in enumerate(items):
+            for row_i, (cid, label, sz_hint) in enumerate(sorted(items, key=lambda x: x[1].lower())):
                 var = tk.BooleanVar(value=False)
                 self._chk_vars[cid] = var
-                ttk.Checkbutton(lf, text=f"{label}  ({sz_hint})", variable=var).grid(row=row_i, column=0, sticky="w", pady=1)
-                slbl = tk.Label(lf, text="Pending", bg=UI_BG, fg="#555555", font=("Segoe UI", 8, "bold"), width=14, anchor="e")
-                slbl.grid(row=row_i, column=1, sticky="e", padx=(8, 2))
+                ttk.Checkbutton(lf, text=f"{label} ({sz_hint})", variable=var).grid(row=row_i, column=0, sticky="w", pady=1)
+                slbl = tk.Label(lf, text="Pending", bg=UI_BG, fg="#555555", font=("Segoe UI", 8, "bold"), width=12, anchor="e")
+                slbl.grid(row=row_i, column=1, sticky="e", padx=(4, 2))
                 self._state_lbls[cid] = slbl
 
-        # Progress bar + status + log
-        prog_f = ttk.Frame(self)
-        prog_f.pack(fill="x", padx=10, pady=(0, 4))
-        self.progress = ttk.Progressbar(prog_f, mode="determinate", maximum=100)
+        s1_act = ttk.Frame(s1)
+        s1_act.pack(fill="x", pady=(6, 0))
+        self.install_btn = self._make_btn(s1_act, "1. Install / Update Core Tools", self._start_install, width=26)
+        self.install_btn.pack(side="left", padx=(0, 6))
+        self.cancel_btn = self._make_btn(s1_act, "Cancel", self._cancel_install, width=10, state="disabled")
+        self.cancel_btn.pack(side="left")
+
+        # Step 2: Required Primary AI Model (LLM 1)
+        s2 = ttk.LabelFrame(body, text="  Step 2 — Configure Primary AI Model (LLM 1 — Required)  ", style="SetupStep.TLabelframe", padding=(8, 6))
+        s2.pack(fill="x", pady=(0, 6))
+        mrow = ttk.Frame(s2)
+        mrow.pack(fill="x", pady=(0, 4))
+        ttk.Radiobutton(mrow, text="Existing Localhost / LAN Server", variable=self.llm_mode_var, value="existing", command=self._sync_llm_mode_ui).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="Deploy LocalLLM & Download Model", variable=self.llm_mode_var, value="local_llm", command=self._sync_llm_mode_ui).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="Cloud AI Provider (API Key)", variable=self.llm_mode_var, value="cloud", command=self._sync_llm_mode_ui).pack(side="left")
+
+        # 2a. Existing Localhost / LAN pane
+        self._llm_existing_f = ttk.Frame(s2)
+        self._llm_existing_f.columnconfigure(1, weight=1)
+        det_r = ttk.Frame(self._llm_existing_f)
+        det_r.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        tk.Label(det_r, textvariable=self.llm_detect_status_var, bg=UI_BG, fg="#1d4ed8", font=("Segoe UI", 8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+        self._make_btn(det_r, "Rescan Local / LAN", self._start_llm_discovery, width=18).pack(side="right")
+        ttk.Label(self._llm_existing_f, text="Detected Server:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.det_srv_cb = ttk.Combobox(self._llm_existing_f, textvariable=self.det_srv_var, values=[], state="readonly")
+        self.det_srv_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+        self.det_srv_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_detected_server_selected())
+        ttk.Label(self._llm_existing_f, text="Or Server URL:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_existing_f, textvariable=self.custom_url_var).grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=2)
+        self._make_btn(self._llm_existing_f, "Test & Load Models", self._test_custom_endpoint, width=18).grid(row=2, column=2, sticky="e", pady=2)
+        ttk.Label(self._llm_existing_f, text="Model Name *:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.existing_model_cb = ttk.Combobox(self._llm_existing_f, textvariable=self.existing_model_var, values=[])
+        self.existing_model_cb.grid(row=3, column=1, columnspan=2, sticky="ew", pady=2)
+
+        # 2b. Deploy LocalLLM & Download Model pane
+        self._llm_local_f = ttk.Frame(s2)
+        self._llm_local_f.columnconfigure(1, weight=1)
+        tk.Label(self._llm_local_f, textvariable=self.hw_info_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        ttk.Label(self._llm_local_f, text="Recommended Model:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.local_model_cb = ttk.Combobox(self._llm_local_f, textvariable=self.local_model_var, values=[], state="readonly")
+        self.local_model_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+        ttk.Label(self._llm_local_f, text="Search Hugging Face:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_local_f, textvariable=self.hf_query_var).grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=2)
+        self._make_btn(self._llm_local_f, "Search HF", self._search_hf_models, width=14).grid(row=2, column=2, sticky="e", pady=2)
+        ttk.Label(self._llm_local_f, text="Or Direct GGUF URL:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_local_f, textvariable=self.custom_gguf_url_var).grid(row=3, column=1, sticky="ew", padx=(0, 6), pady=2)
+        self.deploy_local_btn = self._make_btn(self._llm_local_f, "Deploy LocalLLM & Download", self._deploy_local_llm_and_model, width=24)
+        self.deploy_local_btn.grid(row=3, column=2, sticky="e", pady=2)
+
+        # 2c. Cloud AI Provider pane
+        self._llm_cloud_f = ttk.Frame(s2)
+        self._llm_cloud_f.columnconfigure(1, weight=1)
+        ttk.Label(self._llm_cloud_f, text="Cloud Provider:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        cp_cb = ttk.Combobox(self._llm_cloud_f, textvariable=self.cloud_prov_var, values=list(_CLOUD_PROVIDERS.keys()), state="readonly")
+        cp_cb.grid(row=0, column=1, sticky="ew", pady=2)
+        cp_cb.bind("<<ComboboxSelected>>", lambda _e: self.cloud_model_var.set(_CLOUD_PROVIDERS.get(self.cloud_prov_var.get(), ("openai", "", ""))[2]))
+        ttk.Label(self._llm_cloud_f, text="API Key (DPAPI) *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_cloud_f, textvariable=self.cloud_key_var, show="*").grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Label(self._llm_cloud_f, text="Model Name *:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_cloud_f, textvariable=self.cloud_model_var).grid(row=2, column=1, sticky="ew", pady=2)
+
+        tk.Label(s2, textvariable=self.llm_verify_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(4, 0))
+        tk.Label(
+            s2,
+            text="Tip: You can add LLM 2, LLM 3, and additional models anytime later from the main Console.",
+            bg=UI_BG, fg="#555555", font=("Segoe UI", 8), anchor="w",
+        ).pack(fill="x")
+
+        # Progress + log
+        self._prog_f = ttk.Frame(self)
+        self._prog_f.pack(fill="x", padx=10, pady=(0, 4))
+        self.progress = ttk.Progressbar(self._prog_f, mode="determinate", maximum=100)
         self.progress.pack(fill="x")
-        ttk.Label(prog_f, textvariable=self.status_var, font=("Segoe UI", 8)).pack(anchor="w", pady=(3, 0))
+        ttk.Label(self._prog_f, textvariable=self.status_var, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 0))
 
         self.log_box = scrolledtext.ScrolledText(
-            self, height=11, bg=UI_CARD_BG, fg="#000000", font=("Consolas", 8), state="disabled", wrap="word",
+            self, height=7, bg=UI_CARD_BG, fg="#000000", font=("Consolas", 8), state="disabled", wrap="word",
         )
-        self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.log_box.pack(fill="x", padx=10, pady=(0, 4))
 
-        tk.Label(
+        self._disc_lbl = tk.Label(
             self,
             text='MIT License (Free & Open Source) — Provided "AS IS" without warranty or liability to the fullest extent permitted by law. Review all AI-generated actions & keep backups.',
-            bg=UI_BG, fg="#444444", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=820,
-        ).pack(fill="x", padx=10, pady=(0, 6))
+            bg=UI_BG, fg="#444444", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=1040,
+        )
+        self._disc_lbl.pack(fill="x", padx=10, pady=(0, 4))
 
-        # Action bar
-        btns = ttk.Frame(self)
-        btns.pack(fill="x", padx=10, pady=(0, 10))
-        self.install_btn = self._make_btn(btns, "Install / Update", self._start_install, width=18)
-        self.install_btn.pack(side="left", padx=(0, 6))
-        self.cancel_btn = self._make_btn(btns, "Cancel", self._cancel_install, width=10, state="disabled")
-        self.cancel_btn.pack(side="left", padx=(0, 6))
-        self.launch_btn = self._make_btn(btns, "Launch AI Primer Agent", self._launch_installed, width=22, state="disabled")
+        self._btns_f = ttk.Frame(self)
+        self._btns_f.pack(fill="x", padx=10, pady=(0, 8))
+        self.launch_btn = self._make_btn(self._btns_f, "Save LLM 1 & Launch AI Primer Agent", self._save_and_launch, width=32)
         self.launch_btn.pack(side="left")
-        self._make_btn(btns, "Close", self._on_close, width=10).pack(side="right")
+        self._make_btn(self._btns_f, "Close", self._on_close, width=10).pack(side="right")
+
+    def _apply_fit_minsize(self) -> None:
+        """Compute & apply minimum window size large enough to display all controls cleanly without clipping."""
+        self.update_idletasks()
+        max_body_w = self._scroll_body.winfo_reqwidth()
+        max_body_h = self._scroll_body.winfo_reqheight()
+        orig_mode = self.llm_mode_var.get()
+        for m in ("existing", "local_llm", "cloud"):
+            self.llm_mode_var.set(m)
+            self._sync_llm_mode_ui()
+            self.update_idletasks()
+            max_body_w = max(max_body_w, self._scroll_body.winfo_reqwidth())
+            max_body_h = max(max_body_h, self._scroll_body.winfo_reqheight())
+        self.llm_mode_var.set(orig_mode)
+        self._sync_llm_mode_ui()
+        self.update_idletasks()
+
+        chrome_h = (
+            self._hdr_frame.winfo_reqheight()
+            + self._prog_f.winfo_reqheight()
+            + self.log_box.winfo_reqheight()
+            + self._disc_lbl.winfo_reqheight()
+            + self._btns_f.winfo_reqheight()
+            + 56
+        )
+        needed_w = max(1060, max_body_w + 48)
+        needed_h = max(780, max_body_h + chrome_h)
+        try:
+            scr_w = max(800, int(self.winfo_screenwidth() or 1920) - 40)
+            scr_h = max(640, int(self.winfo_screenheight() or 1080) - 70)
+        except Exception:
+            scr_w, scr_h = 1880, 1010
+        fit_w = min(needed_w, scr_w)
+        fit_h = min(needed_h, scr_h)
+        self._scroll_cv.configure(height=min(max_body_h + 8, max(260, fit_h - chrome_h)))
+        self._fit_minsize = (fit_w, fit_h)
+        self.minsize(fit_w, fit_h)
+        self.geometry(f"{fit_w}x{fit_h}")
+
+    def _refresh_dir_tip(self) -> None:
+        raw = self.dir_var.get().strip()
+        if raw and is_downloads_or_temp_dir(Path(raw)):
+            self.dir_tip_var.set("Tip: You are running from Downloads / Desktop / Temp. You can stay here or click Browse to pick a dedicated folder.")
+        else:
+            self.dir_tip_var.set("")
+
+    def _sync_llm_mode_ui(self) -> None:
+        mode = self.llm_mode_var.get()
+        for f in (self._llm_existing_f, self._llm_local_f, self._llm_cloud_f):
+            f.pack_forget()
+        if mode == "local_llm":
+            self._llm_local_f.pack(fill="x", pady=(2, 2))
+        elif mode == "cloud":
+            self._llm_cloud_f.pack(fill="x", pady=(2, 2))
+        else:
+            self._llm_existing_f.pack(fill="x", pady=(2, 2))
+
+    def _start_llm_discovery(self) -> None:
+        self.llm_detect_status_var.set("Scanning localhost & LAN for running LLM servers...")
+
+        def _scan():
+            try:
+                import hub_llm_discovery as ldisc
+                found = ldisc.discover_llm_servers(timeout=0.5, include_lan=True)
+            except Exception:
+                found = []
+            self._q.put(("llm_discovered", found))
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _on_detected_server_selected(self) -> None:
+        sel = self.det_srv_var.get().strip()
+        srv = next((s for s in self._detected_servers if f"{s['name']} — {s['base_url']}" == sel), None)
+        if not srv:
+            return
+        self.custom_url_var.set(srv["base_url"])
+        models = list(srv.get("models") or [])
+        self.existing_model_cb.configure(values=models)
+        if models:
+            self.existing_model_var.set(models[0])
+            self.llm_verify_var.set(f"Ready: {srv['name']} ({len(models)} model(s) available).")
+        else:
+            self.llm_verify_var.set(f"Server detected at {srv['base_url']} — enter or select a model name.")
+
+    def _test_custom_endpoint(self) -> None:
+        url = self.custom_url_var.get().strip()
+        if not url:
+            self.llm_verify_var.set("Enter a localhost or LAN Server URL first (e.g. http://192.168.0.16:11434/v1).")
+            return
+        self.llm_verify_var.set(f"Testing {url}...")
+
+        def _probe():
+            import hub_llm_discovery as ldisc
+            res = ldisc.probe_custom_llm_endpoint(url, provider="openai")
+            self._q.put(("endpoint_tested", res))
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    def _load_hardware_and_local_models(self) -> None:
+        def _hw():
+            try:
+                import hub_portable_llm as pllm
+                hw = pllm.detect_host_hardware(Path(self.dir_var.get().strip() or str(default_install_dir())))
+                recs = pllm.get_compatible_models(hw, include_oversized=False)
+                downloaded = pllm.list_downloaded_models(Path(self.dir_var.get().strip() or str(default_install_dir())))
+                self._q.put(("hw_loaded", (hw, recs, downloaded)))
+            except Exception as ex:
+                self._q.put(("hw_loaded", ({}, [], [])))
+                self._q.put(("log", f"[INFO] Hardware probe note: {ex}"))
+
+        threading.Thread(target=_hw, daemon=True).start()
+
+    def _search_hf_models(self) -> None:
+        q = self.hf_query_var.get().strip()
+        if not q:
+            self.llm_verify_var.set("Enter a Hugging Face model search term (e.g. Qwen3-14B or Llama-3.1-8B).")
+            return
+        self.llm_verify_var.set(f"Searching Hugging Face for '{q}' GGUF models...")
+
+        def _go():
+            try:
+                import hub_portable_llm as pllm
+                rows = pllm.search_huggingface_gguf_models(q, limit=12)
+            except Exception as ex:
+                rows = []
+                self._q.put(("log", f"[WARN] Hugging Face search error: {ex}"))
+            self._q.put(("hf_results", rows))
+
+        threading.Thread(target=_go, daemon=True).start()
+
+    def _deploy_local_llm_and_model(self) -> None:
+        if self._busy:
+            return
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+        custom_url = self.custom_gguf_url_var.get().strip()
+        sel_label = self.local_model_var.get().strip()
+        chosen = self._local_models_map.get(sel_label)
+        if not custom_url and not chosen:
+            messagebox.showwarning("Model Required", "Select a recommended/Hugging Face model or paste a direct .gguf URL.", parent=self)
+            return
+        self._busy = True
+        self.deploy_local_btn.configure(state="disabled")
+        self.install_btn.configure(state="disabled")
+        self.status_var.set("Deploying LocalLLM engine and downloading model...")
+        self.progress.configure(value=5)
+
+        def _worker():
+            import hub_installer as inst
+            import hub_portable_llm as pllm
+
+            log_fn = lambda m: self._q.put(("log", str(m)))
+            try:
+                stage_core_suite_files(tdir, log_fn)
+                by_id = {str(it["id"]): it for it in inst.CATALOG}
+                for req_id in ("thonny", "portable_llm"):
+                    it = by_id.get(req_id)
+                    if it and not is_component_installed_portable(it, tdir):
+                        log_fn(f"[*] Installing {it['name']}...")
+                        inst.install_item(it, "portable", tdir, log_fn)
+                if custom_url:
+                    fname = Path(urllib.parse.urlparse(custom_url).path).name or "model.gguf"
+                    if not fname.lower().endswith(".gguf"):
+                        fname += ".gguf"
+                    entry = {"filename": fname, "url": custom_url, "name": Path(fname).stem, "size_gb": 0}
+                elif chosen and chosen.get("_downloaded"):
+                    fname = str(chosen["filename"])
+                    entry = chosen
+                else:
+                    entry = dict(chosen or {})
+                    fname = str(entry.get("filename") or "model.gguf")
+                if not (pllm.models_dir(tdir) / fname).is_file():
+                    log_fn(f"[*] Downloading model {fname}...")
+                    pllm.download_gguf_model(
+                        tdir, entry, log=log_fn,
+                        progress=lambda pct: self._q.put(("progress", max(5, min(99, int(pct))))),
+                    )
+                pllm.set_active_model(tdir, fname, alias=Path(fname).stem)
+                self._q.put(("local_model_deployed", (True, fname, f"LocalLLM ready with {fname}.")))
+            except Exception as ex:
+                log_fn(f"[ERROR] LocalLLM deployment failed: {ex}")
+                self._q.put(("local_model_deployed", (False, "", str(ex))))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def build_llm1_config(self) -> tuple[dict | None, str, str]:
+        """Validate & return (slot1_cfg, api_key, error_message) for the chosen LLM 1 mode."""
+        mode = self.llm_mode_var.get()
+        if mode == "existing":
+            url = self.custom_url_var.get().strip()
+            mdl = self.existing_model_var.get().strip()
+            if not url:
+                return None, "", "Select a detected server or enter an existing LLM Server URL."
+            if not mdl:
+                return None, "", "Select or enter a Model Name for LLM 1."
+            import hub_llm_discovery as ldisc
+            norm = ldisc.normalize_openai_base_url(url)
+            parsed = urllib.parse.urlparse(norm)
+            host = (parsed.hostname or "").lower()
+            is_loc = host in ("127.0.0.1", "localhost", "::1")
+            tier = "Local" if is_loc else "LAN"
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            return {
+                "name": f"{'Local' if is_loc else f'LAN ({host})'} LLM (:{port})",
+                "tier": tier, "provider": "openai", "base_url": norm, "model": mdl,
+            }, "", ""
+        if mode == "local_llm":
+            tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+            import hub_portable_llm as pllm
+            dl = pllm.list_downloaded_models(tdir)
+            sel = self._local_models_map.get(self.local_model_var.get().strip())
+            fname = str((sel or {}).get("filename") or (dl[0]["filename"] if dl else ""))
+            if not fname or not (pllm.models_dir(tdir) / fname).is_file():
+                return None, "", "Click 'Deploy LocalLLM & Download' first so a local GGUF model is ready for LLM 1."
+            stem = Path(fname).stem
+            return {
+                "name": "Local llama.cpp (:8080)",
+                "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": stem,
+            }, "", ""
+        # Cloud mode
+        prov_lbl = self.cloud_prov_var.get().strip() or "Google Gemini"
+        prov_id, base_u, def_m = _CLOUD_PROVIDERS.get(prov_lbl, ("openai", "", ""))
+        key = self.cloud_key_var.get().strip()
+        mdl = self.cloud_model_var.get().strip() or def_m
+        if not key:
+            return None, "", f"Enter your {prov_lbl} API Key (stored encrypted locally in Windows DPAPI)."
+        if not mdl:
+            return None, "", f"Enter a model name for {prov_lbl}."
+        return {
+            "name": f"Cloud ({prov_lbl})",
+            "tier": "Cloud", "provider": prov_id, "base_url": base_u, "model": mdl, "context_window": 1000000,
+        }, key, ""
 
     def apply_preset(self, preset_name: str) -> None:
-        chosen = set(SETUP_PRESETS.get(preset_name, SETUP_PRESETS["recommended"]))
+        chosen = set(SETUP_PRESETS.get(preset_name, SETUP_PRESETS["core"]))
         if preset_name == "full" and IS_WINDOWS and Path(r"C:\Windows\System32\OpenSSH\ssh.exe").is_file():
             chosen.discard("openssh")
         for cid, var in self._chk_vars.items():
@@ -483,7 +911,7 @@ class SetupWizardApp(tk.Tk):
         return [cid for cid, var in self._chk_vars.items() if bool(var.get())]
 
     def _browse_dir(self) -> None:
-        chosen = filedialog.askdirectory(title="Select Portable Install Folder", initialdir=self.dir_var.get() or None, parent=self)
+        chosen = filedialog.askdirectory(title="Select Portable App & Project Folder", initialdir=self.dir_var.get() or None, parent=self)
         if chosen:
             self.dir_var.set(chosen)
 
@@ -500,8 +928,6 @@ class SetupWizardApp(tk.Tk):
                     lbl.configure(text="Installed", fg="#1e7a46")
                 else:
                     lbl.configure(text="Pending", fg="#555555")
-            if (tdir / "AI_Primer_Agent.exe").is_file():
-                self.launch_btn.configure(state="normal")
         except Exception:
             pass
 
@@ -523,7 +949,7 @@ class SetupWizardApp(tk.Tk):
             return
         tdir_str = self.dir_var.get().strip()
         if not tdir_str:
-            messagebox.showwarning("Install Folder Required", "Please choose an install folder first.", parent=self)
+            messagebox.showwarning("Folder Required", "Please choose a folder first.", parent=self)
             return
         sel = self.get_selected_ids()
         plan = resolve_install_plan(sel)
@@ -531,7 +957,6 @@ class SetupWizardApp(tk.Tk):
         self._cancel_ev.clear()
         self.install_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
-        self.launch_btn.configure(state="disabled")
         self.progress.configure(value=2)
         self.status_var.set(f"Installing core files + {len(plan)} component(s) into {tdir_str}...")
         total_steps = max(1, len(plan) + 1)
@@ -547,8 +972,7 @@ class SetupWizardApp(tk.Tk):
 
             try:
                 res = run_setup_install(
-                    Path(tdir_str),
-                    sel,
+                    Path(tdir_str), sel,
                     log=lambda m: self._q.put(("log", str(m))),
                     on_item_state=_on_state,
                     cancel_event=self._cancel_ev,
@@ -564,18 +988,47 @@ class SetupWizardApp(tk.Tk):
         self._cancel_ev.set()
         self.status_var.set("Cancelling after current step...")
 
-    def _launch_installed(self) -> None:
-        tdir = Path(self.dir_var.get().strip() or str(default_install_dir()))
-        exe = tdir / "AI_Primer_Agent.exe"
-        if not exe.is_file():
-            messagebox.showinfo("Not Found", f"{exe} is not installed yet.", parent=self)
+    def _save_and_launch(self) -> None:
+        if self._busy:
+            return
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+        # Ensure core tools are installed first
+        import hub_installer as inst
+        by_id = {str(it["id"]): it for it in inst.CATALOG}
+        missing_core = [cid for cid in ("thonny", "nodejs", "cline") if cid in by_id and not is_component_installed_portable(by_id[cid], tdir)]
+        if missing_core:
+            messagebox.showwarning(
+                "Core Tools Required",
+                f"Please run Step 1 ('Install / Update Core Tools') first — missing: {', '.join(missing_core)}.",
+                parent=self,
+            )
+            return
+        slot_cfg, api_key, err = self.build_llm1_config()
+        if err or not slot_cfg:
+            messagebox.showwarning("LLM 1 Required", err or "Configure LLM 1 before launching.", parent=self)
             return
         try:
-            with _hp.isolated_child_dll_dir():
-                subprocess.Popen([str(exe)], cwd=str(tdir), env=_hp.clean_subprocess_env(), close_fds=True)
-            self._on_close()
+            stage_core_suite_files(tdir, self._append_log)
+            finalize_default_root_project(tdir, self._append_log, llm1_cfg=slot_cfg, api_key=api_key)
+            finalize_portable_mcp_wiring(tdir, self._append_log)
         except Exception as ex:
-            messagebox.showerror("Launch Failed", str(ex), parent=self)
+            messagebox.showerror("Setup Error", f"Could not finalize setup:\n\n{ex}", parent=self)
+            return
+        if tdir == _hp.get_app_root().resolve():
+            self.launch_in_place = True
+            self._on_close()
+            return
+        exe = tdir / "AI_Primer_Agent.exe"
+        if exe.is_file():
+            try:
+                with _hp.isolated_child_dll_dir():
+                    subprocess.Popen([str(exe)], cwd=str(tdir), env=_hp.clean_subprocess_env(), close_fds=True)
+                self._on_close()
+            except Exception as ex:
+                messagebox.showerror("Launch Failed", str(ex), parent=self)
+        else:
+            self.launch_in_place = True
+            self._on_close()
 
     def _poll_queue(self) -> None:
         self._poll_job = None
@@ -591,16 +1044,81 @@ class SetupWizardApp(tk.Tk):
                     self._set_item_badge(str(cid), str(st))
                 elif kind == "progress":
                     self.progress.configure(value=int(payload))  # type: ignore[arg-type]
+                elif kind == "llm_discovered":
+                    self._detected_servers = list(payload or [])  # type: ignore[arg-type]
+                    labels = [f"{s['name']} — {s['base_url']}" for s in self._detected_servers]
+                    self.det_srv_cb.configure(values=labels)
+                    if labels:
+                        self.llm_detect_status_var.set(f"Found {len(labels)} running LLM server(s) on Localhost / LAN.")
+                        if not self.det_srv_var.get():
+                            self.det_srv_var.set(labels[0])
+                            self._on_detected_server_selected()
+                    else:
+                        self.llm_detect_status_var.set("No running Localhost/LAN LLM servers detected — enter a URL, deploy LocalLLM, or use Cloud.")
+                elif kind == "endpoint_tested":
+                    res = dict(payload or {})  # type: ignore[arg-type]
+                    self.llm_verify_var.set(str(res.get("detail") or ""))
+                    if res.get("ok"):
+                        self.custom_url_var.set(str(res.get("base_url") or self.custom_url_var.get()))
+                        mdls = list(res.get("models") or [])
+                        self.existing_model_cb.configure(values=mdls)
+                        if mdls and not self.existing_model_var.get().strip():
+                            self.existing_model_var.set(mdls[0])
+                elif kind == "hw_loaded":
+                    hw, recs, downloaded = payload  # type: ignore[misc]
+                    ram = hw.get("ram_gb", 0) if isinstance(hw, dict) else 0
+                    gpu = hw.get("gpu_name", "CPU") if isinstance(hw, dict) else "CPU"
+                    vram = hw.get("vram_gb", 0) if isinstance(hw, dict) else 0
+                    self.hw_info_var.set(f"Detected PC Hardware: {ram:.0f} GB RAM | GPU: {gpu}" + (f" ({vram:.0f} GB VRAM)" if vram else ""))
+                    self._local_models_map.clear()
+                    opts: list[str] = []
+                    for d in (downloaded or []):
+                        lbl = f"[Downloaded] {d['filename']} ({d.get('size_gb', 0):.1f} GB)"
+                        opts.append(lbl)
+                        self._local_models_map[lbl] = dict(d, _downloaded=True)
+                    for r in (recs or []):
+                        lbl = f"{r.get('name', r.get('filename', ''))} ({r.get('size_gb', 0):.1f} GB) — {r.get('fit_label', 'Fits')}"
+                        opts.append(lbl)
+                        self._local_models_map[lbl] = dict(r)
+                    self.local_model_cb.configure(values=opts)
+                    if opts and not self.local_model_var.get():
+                        self.local_model_var.set(opts[0])
+                elif kind == "hf_results":
+                    rows = list(payload or [])  # type: ignore[arg-type]
+                    if rows:
+                        opts = list(self.local_model_cb["values"])
+                        for r in rows:
+                            lbl = f"[HF] {r.get('repo_id', '')}: {r.get('filename', '')} ({r.get('size_gb', 0):.1f} GB)"
+                            if lbl not in self._local_models_map:
+                                opts.insert(0, lbl)
+                                self._local_models_map[lbl] = dict(r)
+                        self.local_model_cb.configure(values=opts)
+                        self.local_model_var.set(opts[0])
+                        self.llm_verify_var.set(f"Found {len(rows)} GGUF model(s) on Hugging Face.")
+                    else:
+                        self.llm_verify_var.set("No matching GGUF models found on Hugging Face.")
+                elif kind == "local_model_deployed":
+                    ok_m, fname_m, msg_m = payload  # type: ignore[misc]
+                    self._busy = False
+                    self.deploy_local_btn.configure(state="normal")
+                    self.install_btn.configure(state="normal")
+                    self.progress.configure(value=100 if ok_m else 0)
+                    self.llm_verify_var.set(str(msg_m))
+                    self.status_var.set(str(msg_m))
+                    if ok_m and fname_m:
+                        lbl = f"[Downloaded] {fname_m}"
+                        self._local_models_map[lbl] = {"filename": fname_m, "_downloaded": True}
+                        opts = [lbl] + [x for x in list(self.local_model_cb["values"]) if x != lbl]
+                        self.local_model_cb.configure(values=opts)
+                        self.local_model_var.set(lbl)
                 elif kind == "done":
                     self._busy = False
                     self._last_result = dict(payload) if isinstance(payload, dict) else {}
                     self.progress.configure(value=100)
-                    self.install_btn.configure(state="normal", text="Retry / Add More")
+                    self.install_btn.configure(state="normal", text="1. Re-Check / Add Tools")
                     self.cancel_btn.configure(state="disabled")
-                    exe_p = Path(str(self._last_result.get("exe_path") or ""))
-                    if exe_p.is_file():
-                        self.launch_btn.configure(state="normal")
-                    self.status_var.set(str(self._last_result.get("summary") or "Setup finished."))
+                    self.status_var.set(str(self._last_result.get("summary") or "Core tools ready. Complete Step 2 (LLM 1) and click Save & Launch."))
+                    self._refresh_installed_states()
         except queue.Empty:
             pass
         if not self._closing:
@@ -620,10 +1138,11 @@ class SetupWizardApp(tk.Tk):
             except Exception:
                 pass
             self._poll_job = None
-        try:
-            _hp.cleanup_temp_artifacts(include_stale_mei=True)
-        except Exception:
-            pass
+        if not self.launch_in_place:
+            try:
+                _hp.cleanup_temp_artifacts(include_stale_mei=True)
+            except Exception:
+                pass
         try:
             self.quit()
         except Exception:
@@ -634,14 +1153,14 @@ class SetupWizardApp(tk.Tk):
             pass
 
 
-def run_setup_wizard(argv: list[str] | None = None) -> int:
-    """Entry point for AI_Primer_Agent_Setup.exe (supports GUI, --smoke-test, and --silent CLI installs)."""
-    parser = argparse.ArgumentParser(description="AI Primer Agent — Online Portable Setup")
-    parser.add_argument("--setup", action="store_true", help="Launch Setup Wizard")
+def run_setup_wizard(argv: list[str] | None = None, *, return_to_app_on_complete: bool = False) -> int:
+    """Entry point for built-in first-run setup (supports GUI, --smoke-test, and --silent CLI installs)."""
+    parser = argparse.ArgumentParser(description="AI Primer Agent — First-Run Setup")
+    parser.add_argument("--setup", action="store_true", help="Launch First-Run Setup Wizard")
     parser.add_argument("--smoke-test", action="store_true", help="Headless setup wizard verification")
     parser.add_argument("--smoke-out", default="", help="Optional output file for --smoke-test")
-    parser.add_argument("--install-dir", default="", help="Target portable install directory")
-    parser.add_argument("--preset", default="recommended", choices=("recommended", "core", "full"))
+    parser.add_argument("--install-dir", default="", help="Target portable folder (defaults to execution folder)")
+    parser.add_argument("--preset", default="core", choices=("recommended", "core", "full"))
     parser.add_argument("--silent", action="store_true", help="Run non-interactive CLI install")
     parser.add_argument("--dry-run", action="store_true", help="Stage core files and simulate component downloads")
     args, _unknown = parser.parse_known_args(argv)
@@ -651,7 +1170,7 @@ def run_setup_wizard(argv: list[str] | None = None) -> int:
         try:
             app.update_idletasks()
             plan = resolve_install_plan(app.get_selected_ids())
-            info = f"SETUP_SMOKE_OK frozen={_hp.is_frozen()} preset=recommended items={len(plan)}"
+            info = f"SETUP_SMOKE_OK frozen={_hp.is_frozen()} preset=core items={len(plan)} default_dir={app.dir_var.get()}"
             if args.smoke_out:
                 Path(args.smoke_out).write_text(info + "\n", encoding="utf-8")
             else:
@@ -662,12 +1181,14 @@ def run_setup_wizard(argv: list[str] | None = None) -> int:
 
     if args.silent:
         target = Path(args.install_dir or str(default_install_dir()))
-        ids = list(SETUP_PRESETS.get(args.preset, SETUP_PRESETS["recommended"]))
+        ids = list(SETUP_PRESETS.get(args.preset, SETUP_PRESETS["core"]))
         res = run_setup_install(target, ids, log=print, dry_run=bool(args.dry_run))
         return 0 if res.get("ok") else 1
 
     app = SetupWizardApp(initial_dir=args.install_dir)
     app.mainloop()
+    if return_to_app_on_complete and app.launch_in_place:
+        return SETUP_COMPLETE_IN_PLACE_RC
     return 0
 
 

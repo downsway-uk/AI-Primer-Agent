@@ -1,0 +1,9 @@
+{
+  "title": "Single Unified AI_Primer_Agent.exe with Built-In First-Run Setup",
+  "status": "Completed",
+  "priority": "High",
+  "created_at": "2026-12-17",
+  "completed_at": "2026-12-17",
+  "specs": ["SPEC-52"],
+  "summary": "Retired separate AI_Primer_Agent_Setup.exe and integrated first-run core component bootstrap, execution-folder root defaulting, safe localhost/LAN LLM auto-discovery, required LLM 1 setup (existing/LocalLLM+HF/Cloud), and <AppRoot> default Project initialization directly into AI_Primer_Agent.exe."
+}

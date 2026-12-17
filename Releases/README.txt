@@ -1,14 +1,17 @@
-AI Primer Agent - Portable Releases
-===================================
+AI Primer Agent - Portable Release
+==================================
 
-- AI_Primer_Agent.exe (15.82 MB): Standalone portable executable (tabless Core Console + Project Explorer
-  with unified Tasks/Errors/Enhancements, GitHub repository management, clean 6-table SQLite Core DB,
-  Multi-LLM Auto-Router, LocalLLM multi-model preset router, 11-repo docs-hub MCP, Show Thinking & Plan/Act
-  sliders, all 8 Project Types including IT Services & PowerShell, Web Search ON/OFF).
-- AI_Primer_Agent_Setup.exe (15.82 MB): Lightweight Online Portable Setup Wizard. Extracts core app files,
-  Projects\Templates\, Skills\, SysAdmin scripts, LICENSE & clean empty Data\hub.db, then downloads the latest upstream
-  version of each selected component (Core, LocalLLM, optional WordPress/PHP, Debugging, Excel VBA) at runtime.
-  (Pass -OfflineBundle to build_full_bundle.ps1 if you specifically need a full air-gapped offline bundle.)
+- AI_Primer_Agent.exe (~15.8 MB): Single self-contained portable executable with built-in first-run setup.
+  Place AI_Primer_Agent.exe in any writable folder and double-click it:
+    1. Automatically downloads required open-source core tools (Python, Node.js, Git, GitHub CLI, Cline)
+       into that folder's Software\ subfolder (zero Administrator rights required).
+    2. Auto-detects running localhost / LAN LLM servers, or lets you deploy LocalLLM + download a
+       model from Hugging Face / direct URL, or connect a Cloud API key (encrypted via Windows DPAPI)
+       as LLM 1.
+    3. Initializes the execution folder itself as your default Project (with Software\, Data\, LocalLLM\
+       auto-ignored) and opens directly into the main Console, where LLM 2 / LLM 3 and additional
+       projects can be added anytime.
+  (Run build_full_bundle.ps1 -OfflineBundle only if you specifically need a full air-gapped offline archive.)
 
 License & Disclaimer
 --------------------

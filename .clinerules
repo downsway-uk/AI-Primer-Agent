@@ -52,27 +52,10 @@
 - Only read or write files inside the current task subfolder; do not scan unrelated historical folders under `Tasks/`.
 
 <!-- HUB:CROSS_OS_OPS:START -->
-## Default Cross-OS Target Administration Rules (Windows, macOS, Linux & Localhost)
-- **Clean, Compact & Succinct Coding (Mandatory):** All coding must be **clean, compact, and succinct** — write clear, idiomatic, minimal code without dead code, redundant wrappers, or unnecessary boilerplate.
-- **Default OS Scripting Skill/Tool:**
-  - **Windows hosts/targets:** Use **PowerShell** (`powershell-scripting` skill; `pwsh` / `powershell.exe`) as the default scripting skill/tool.
-  - **Non-Windows hosts/targets (Linux, macOS, Unix, containers):** Use **Bash scripting** (`bash-scripting` skill; `bash` / POSIX `sh`) as the default scripting skill/tool.
-- **Target Connectivity & Shells:** Provided the user supplies appropriate login/admin credentials for the target, you may connect to **localhost** or any **Windows**, **macOS**, or **Linux** target and run **PowerShell** (Windows) or **Bash** (macOS/Linux):
-  - **Localhost:** Run local PowerShell (`powershell.exe` / `pwsh`) on Windows or Bash directly on non-Windows hosts.
-  - **Remote Windows (WinRM / PowerShell):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<ps>"` or `SysAdmin\Windows\connect_winrm.ps1` / `win-rm.ps1` (Kerberos SSO or temporary DPAPI credentials).
-  - **Remote macOS / Linux (OpenSSH / Bash):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<bash>"` or `SysAdmin\MacOS\connect_macos_ssh.ps1` / `SysAdmin\Linux\connect_linux_ssh.ps1` (`SysAdmin\bin\ssh-dpapi.ps1` + `SSH_ASKPASS`; leave zero SSH keys on temporary client hosts).
-- **Default Operational Capabilities (Read-Only First & Output Truncated at Source):**
-  1. **System & Application Logs:** Interrogate Windows Event Logs (`Get-WinEvent`), IIS/Apache/PHP/app logs, Linux `journalctl` / `/var/log/*`, and macOS `log show` / `/var/log`.
-  2. **Target Configuration & Networking:** Inspect NICs, IPs, routes, DNS, listening ports, firewalls, services/daemons, and scheduled tasks/cron.
-  3. **Debugging Scripts & Program Code:** Validate syntax (`Parser::ParseFile`, `bash -n`, `py_compile`, `php -l`, `dotnet build`), trace execution, and use portable MCP debuggers (`mcp-debugger`, `xdebug` :9003, `chrome-devtools`).
-  4. **Deploying Config Changes & Installing Software:** Always present root cause, backup step, exact change/install command (`winget`/MSI/PowerShell, `brew`/`softwareupdate`, `apt`/`dnf`/`systemctl`), and rollback step before mutating a target, then verify post-change health.
-- **Authoritative Documentation First (`docs-hub` MCP):** Before answering OS-specific commands, registry/GPO settings, protocol RFC behavior, CVE remediation, or framework/language APIs, proactively query the matching `docs-hub` tool rather than guessing or relying only on generic web search:
-  - Windows / AD / GPO / PowerShell / Entra / Intune / Azure / .NET / Excel VBA -> `docs_ms_learn`
-  - Networking protocols / DNS / BGP / OSPF / TLS / HTTP / SMTP / SPF / DKIM / DMARC -> `docs_ietf_rfc`
-  - macOS / Apple frameworks & security APIs -> `docs_apple`
-  - Docker / Traefik / Nginx / version-specific libraries -> `docs_context7`
-  - Linux / macOS / Windows CLI flags & examples -> `docs_tldr` | Linux deep admin -> `docs_linux_wiki`
-  - CVEs / CISA KEV / EPSS / CWE / MITRE ATT&CK -> `docs_cve_intel`
-  - WordPress hooks/functions/blocks -> `docs_wordpress` | Python 3 -> `docs_python` | PHP 8 -> `docs_php` | HTML/CSS/JS/HTTP -> `docs_mdn`
-- **Strict Security:** Never print, log, or commit passwords, API keys, private keys, or DPAPI blobs; never send credentials to Cloud LLMs.
+## Default Cross-OS Target Administration Rules
+- **Clean, Compact & Succinct Coding (Mandatory):** All code must be clean, compact, and succinct — clear, idiomatic, minimal, with zero dead code or boilerplate.
+- **Default OS Shell:** Use **PowerShell** (`powershell-scripting`) on Windows and **Bash** (`bash-scripting`) on Linux/macOS.
+- **Output & Session Discipline:** Cap directory/log commands (`-Depth 2`, `Select-Object -First 30`, `| head -n 60`); avoid re-reading unchanged files already in context; keep one focused phase per Cline session (<40 messages).
+- **Authoritative Docs (only when `docs-hub` MCP is enabled):** Python 3 stdlib/APIs -> `docs_python` | Third-party libs -> `docs_context7`.
+- **Strict Security:** Never print, log, or commit passwords, API keys, private keys, or DPAPI blobs; never send secrets to Cloud LLMs.
 <!-- HUB:CROSS_OS_OPS:END -->

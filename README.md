@@ -14,21 +14,22 @@
 
 **AI Primer Agent** is a simple, portable Python wrapper for **[Cline](https://github.com/cline/cline)** intended to make it easy to set up, develop, and deploy small IT System Administration and software projects using free and open-source software. It brings together local or cloud AI models, ready-made project templates, remote administration tools, and GitHub publishing in one straightforward desktop window — without complex installation or Administrator rights.
 
-> **Project Documentation & Direct Downloads**
+> **Project Documentation & Direct Download**
 > - **Project Overview:** [`Project.md`](Project.md) & [`Projects/AI Primer Agent/Project.md`](Projects/AI%20Primer%20Agent/Project.md)
-> - **Detailed Specifications (`SPEC-01`–`SPEC-51`):** [`Specifications.md`](Specifications.md)
+> - **Detailed Specifications (`SPEC-01`–`SPEC-52`):** [`Specifications.md`](Specifications.md)
 > - **Automated Testing & Release Checklist (`TEST-01`–`TEST-15`):** [`Testing.md`](Testing.md)
-> - **Portable Windows Downloads (Included in `Releases/`):**
->   - **[Download `AI_Primer_Agent_Setup.exe` (~15.8 MB — Recommended Portable Installer)](Releases/AI_Primer_Agent_Setup.exe?raw=1)**
->   - **[Download `AI_Primer_Agent.exe` (~15.8 MB — Standalone Portable App)](Releases/AI_Primer_Agent.exe?raw=1)**
+> - **Portable Windows Download (Single Executable — Built-In First-Run Setup):**
+>   - **[Download `AI_Primer_Agent.exe` (~15.8 MB)](Releases/AI_Primer_Agent.exe?raw=1)**
 
 ---
 
 ## Get Up & Running in 3 Steps (Windows — No Python, Git, or Admin Rights Needed)
 
-1. **Download the Installer:** Click **[`AI_Primer_Agent_Setup.exe`](Releases/AI_Primer_Agent_Setup.exe?raw=1)** (~15.8 MB) to download it directly (or clone/Download ZIP of this repository and open `Releases\AI_Primer_Agent_Setup.exe`).
-2. **Run the Portable Setup Wizard:** Double-click `AI_Primer_Agent_Setup.exe`, choose any writable folder (for example, `C:\AI-Primer-Agent`), keep the **Recommended** preset, and click **Install**. The wizard sets up the app, templates, skills, and a clean local database, then automatically downloads the latest free open-source tools (Python, Node.js, Cline, local AI runtime, etc.) into that folder without changing your Windows system settings.
-3. **Launch & Open a Project:** Double-click **`AI_Primer_Agent.exe`** in your install folder, click **Open Project**, choose any new or existing folder, and start working with Cline.
+1. **Download One File:** Click **[`AI_Primer_Agent.exe`](Releases/AI_Primer_Agent.exe?raw=1)** (~15.8 MB) and save it into any folder where you want AI Primer Agent to live (for example, `D:\AI-Primer-Agent` or a folder in your user profile).
+2. **Run First-Time Setup Automatically:** Double-click **`AI_Primer_Agent.exe`**. On first run, it automatically opens its built-in setup screen targeting that folder:
+   - Downloads the free open-source core tools it needs (Python, Node.js, Git, GitHub CLI, and Cline) into a self-contained `Software\` subfolder — no Windows system changes or Administrator rights required.
+   - Automatically scans your PC and local network for any running AI (LLM) servers, or lets you deploy a local AI server and download a model from Hugging Face (or connect a Cloud API key) as **`LLM 1`**.
+3. **Start Working:** Click **Save LLM 1 & Launch AI Primer Agent**. Your chosen folder opens automatically as your default project, and you can add `LLM 2` / `LLM 3` or open any other project folder anytime from the main Console.
 
 ---
 
@@ -39,8 +40,8 @@
 & '.\Software\Thonny\python.exe' '.\bin\dev_hub.py'
 ```
 
-### Build the Portable Windows Executables
-Builds and smoke-tests both `Releases\AI_Primer_Agent.exe` and `Releases\AI_Primer_Agent_Setup.exe`:
+### Build the Portable Windows Executable
+Builds and smoke-tests the single unified `Releases\AI_Primer_Agent.exe` (with built-in first-run setup):
 ```powershell
 & '.\build_exe.ps1'
 ```

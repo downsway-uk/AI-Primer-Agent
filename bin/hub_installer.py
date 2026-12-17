@@ -575,7 +575,7 @@ def _install_portable_cline(portable_root: Path, log: Callable[[str], None]) -> 
     npm_cmd, env = _find_npm(portable_root)
     if not npm_cmd:
         raise RuntimeError("Node.js (npm) not found. Install 'Node.js LTS' first.")
-    dest_dir = Path(portable_root) / "Cline"
+    dest_dir = Path(portable_root) / "Software" / "Cline"
     dest_dir.mkdir(parents=True, exist_ok=True)
     args = [npm_cmd, "install", "--prefix", str(dest_dir), "cline@latest"]
     log(f"  > {' '.join(args)}")

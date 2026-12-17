@@ -196,6 +196,7 @@ $hidden_mods = @(
     "hub_enhancements_ui",
     "hub_github",
     "hub_installer",
+    "hub_llm_discovery",
     "hub_logger",
     "hub_playbooks",
     "hub_playbook_ui",
@@ -330,25 +331,44 @@ foreach ($tb in $targets_to_build) {
             if ($smoke_txt -notmatch "SMOKE_OK" -or $smoke_txt -notmatch "frozen=True" -or $smoke_txt -notmatch "templates_ok=True") {
                 throw "Unexpected smoke test output for $($tb.Name): $smoke_txt"
             }
+
+            # Also verify built-in First-Run Setup Wizard inside the same single AI_Primer_Agent.exe
+            $setup_out = Join-Path $smoke_dir "setup_smoke.txt"
+            $proc_s = Start-Process -FilePath $smoke_exe -ArgumentList "--setup --smoke-test --smoke-out `"$setup_out`"" -PassThru -Wait
+
+            if ($proc_s.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $setup_out)) {
+                throw "$($tb.Name).exe built-in setup smoke test failed (exit $($proc_s.ExitCode))."
+            }
+
+            $setup_txt = (Get-Content -LiteralPath $setup_out -Raw).Trim()
+            Write-Host "[PASS] Built-in Setup smoke test: $setup_txt" -ForegroundColor Green
+
+            if ($setup_txt -notmatch "SETUP_SMOKE_OK" -or $setup_txt -notmatch "frozen=True") {
+                throw "Unexpected built-in setup smoke output: $setup_txt"
+            }
         } finally {
             Remove-Item -LiteralPath $smoke_dir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }
 
+# Single-binary distribution: remove any retired standalone *_Setup.exe copy and sync AI_Primer_Agent.exe to root
+$legacy_setup = Join-Path $out_dir "AI_Primer_Agent_Setup.exe"
+
+if (Test-Path -LiteralPath $legacy_setup) {
+    Remove-Item -LiteralPath $legacy_setup -Force -ErrorAction SilentlyContinue
+}
+
+$root_exe = Join-Path $root_dir "AI_Primer_Agent.exe"
+$built_exe = Join-Path $out_dir "AI_Primer_Agent.exe"
+
+if (Test-Path -LiteralPath $built_exe) {
+    Copy-Item -LiteralPath $built_exe -Destination $root_exe -Force
+    Write-Host "[PASS] Synced single unified $built_exe -> $root_exe." -ForegroundColor Green
+}
+
 if (-not $SkipSuite) {
-    $suite_script = Join-Path $root_dir "build_full_bundle.ps1"
-
-    if (-not (Test-Path -LiteralPath $suite_script)) {
-        throw "Paired setup builder not found: $suite_script"
-    }
-
-    Write-Host "[*] Rebuilding paired online portable setup (AI_Primer_Agent_Setup.exe)..." -ForegroundColor Cyan
-    & $suite_script -WorkspaceRoot $root_dir -OutputDir $out_dir
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "build_full_bundle.ps1 failed (exit $LASTEXITCODE)."
-    }
+    Write-Host "[*] Note: First-run setup is now built directly into AI_Primer_Agent.exe (run build_full_bundle.ps1 -OfflineBundle only if an air-gapped offline archive is needed)." -ForegroundColor Cyan
 }
 
 

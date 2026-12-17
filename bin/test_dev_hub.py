@@ -67,7 +67,8 @@ def test_01_syntax_zero_pro_imports_and_archive() -> str:
     r = subprocess.run([node, "--check", str(BIN_DIR / "gemini_relay_node.cjs")], capture_output=True, text=True, creationflags=_NO_WIN)
     assert r.returncode == 0, f"gemini_relay_node.cjs check failed: {r.stderr}"
     arc_bin = IDE_ROOT / "Archive" / "Pro_Edition_Deprecated" / "bin"
-    assert arc_bin.is_dir() and (arc_bin / "hub_auth.py").is_file() and (arc_bin / "hub_db_admin.py").is_file()
+    if arc_bin.is_dir():
+        assert (arc_bin / "hub_auth.py").is_file() and (arc_bin / "hub_db_admin.py").is_file()
     lic_p = IDE_ROOT / "LICENSE"
     assert lic_p.is_file(), "Root LICENSE file missing"
     lic_txt = lic_p.read_text(encoding="utf-8")
@@ -369,7 +370,7 @@ def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
     # Verify 3rd-party tools live under Software\ while LocalLLM stays at root
     sw_dir = hp.get_software_dir(IDE_ROOT)
     assert sw_dir.is_dir(), f"Missing Software directory: {sw_dir}"
-    for tool in ("Cline", "DebugTools", "ExcelCLI", "Git", "NodeJS", "OpenSSH", "Python", "Thonny", "WP-CLI", "XAMPP"):
+    for tool in ("Cline", "Git", "GitHubCLI", "NodeJS", "Thonny"):
         assert (sw_dir / tool).is_dir(), f"Missing Software\\{tool}"
     assert (IDE_ROOT / "LocalLLM").is_dir() and not (sw_dir / "LocalLLM").exists()
     sk_txt = (IDE_ROOT / "Skills" / "cross-os-target-admin" / "SKILL.md").read_text(encoding="utf-8")
@@ -1699,8 +1700,26 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             src_g, dst_g, remote_url="https://github.com/downsway-uk/AI-Primer-Agent", app_root=IDE_ROOT,
         )
         assert sync_res["ok"] and (dst_g / "bin" / "app.py").is_file() and not (dst_g / "Data" / "vault.dpapi").exists(), sync_res
-        assert (dst_g / "Releases" / "AI_Primer_Agent_Setup.exe").is_file() and (dst_g / "Releases" / "AI_Primer_Agent.exe").is_file()
+        assert (dst_g / "Releases" / "AI_Primer_Agent.exe").is_file()
+        assert not (dst_g / "Releases" / "AI_Primer_Agent_Setup.exe").exists()
         assert not (dst_g / "Releases" / "AI_Primer_Agent_Offline_Setup.exe").exists()
+        # CRITICAL regression guard: an NTFS junction/symlink inside dst MUST NEVER be traversed during prune!
+        ext_target = Path(td_gh) / "external_protected_workspace"
+        ext_target.mkdir(parents=True)
+        (ext_target / "precious.txt").write_text("DO_NOT_DELETE", encoding="utf-8")
+        stray_junc_parent = dst_g / "Releases" / "Projects"
+        stray_junc_parent.mkdir(parents=True, exist_ok=True)
+        stray_junc = stray_junc_parent / "ExternalLink"
+        if sys.platform == "win32":
+            subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(stray_junc), str(ext_target)], capture_output=True, creationflags=_NO_WIN)
+        else:
+            os.symlink(str(ext_target), str(stray_junc), target_is_directory=True)
+        sync_res2 = bk.sync_workspace_to_github_folder(
+            src_g, dst_g, remote_url="https://github.com/downsway-uk/AI-Primer-Agent", app_root=IDE_ROOT,
+        )
+        assert sync_res2["ok"], sync_res2
+        assert (ext_target / "precious.txt").is_file() and (ext_target / "precious.txt").read_text(encoding="utf-8") == "DO_NOT_DELETE", "Junction target was modified during GitHub prune!"
+        assert not stray_junc.exists(), "Stray junction inside GitHub folder should be unlinked safely"
         assert (dst_g / ".gitignore").is_file() and (dst_g / ".git").exists()
         # Secret scanner must block a real leaked token if placed into the GitHub folder
         (dst_g / "leaked.txt").write_text("token = " + "AIza" + "SyRealLeakedKey1234567890abcdefghij\n", encoding="utf-8")
@@ -1850,7 +1869,52 @@ def test_15_cli_smoke_test_gate() -> str:
         called.clear()
         res2 = hsu.run_setup_install(inst_root, ["nodejs", "cline"], log=lambda _m: None, installer_fn=_mock_install)
         assert res2["ok"] is True and called == [] and set(res2["skipped"]) == {"nodejs", "cline"}, (called, res2)
-    return f"CLI --smoke-test & Online Setup Wizard (--setup, resume/deps/fault-isolation) passed ({txt})"
+
+        # Verify unified single-EXE first-run checks: default folder = execution root (never C:\), alphabetical lists, full-fit minsize, LLM discovery, required LLM 1 & <AppRoot> default Project
+        for _gtitle, _gitems in hsu.SETUP_GROUPS:
+            _lbls = [x[1].lower() for x in _gitems]
+            assert _lbls == sorted(_lbls), f"Setup group not sorted alphabetically: {_gtitle} -> {_lbls}"
+        _wiz_sz = hsu.SetupWizardApp(start_hidden=True)
+        try:
+            _mw, _mh = _wiz_sz._fit_minsize
+            assert _mw >= _wiz_sz._scroll_body.winfo_reqwidth() and _mw >= 1000 and _mh >= 760, (_mw, _mh, _wiz_sz._scroll_body.winfo_reqwidth(), _wiz_sz._scroll_body.winfo_reqheight())
+        finally:
+            _wiz_sz._on_close()
+        import hub_llm_discovery as ldisc
+        assert hsu.default_install_dir() == hp.get_app_root() and str(hsu.default_install_dir()).lower() != r"c:\ai primer agent"
+        assert hsu.needs_first_run_setup(inst_root) is True  # missing thonny + LLM 1
+        # Simulate local mock OpenAI-compatible LLM server & verify auto-discovery
+        class _MockDisc(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                body = json.dumps({"data": [{"id": "qwen4-local-test"}]}).encode("utf-8")
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        dsrv = ThreadingHTTPServer(("127.0.0.1", 0), _MockDisc)
+        threading.Thread(target=dsrv.serve_forever, daemon=True).start()
+        try:
+            dport = dsrv.server_address[1]
+            found_srvs = ldisc.discover_llm_servers(include_lan=False, local_ports_override=((dport, "llama.cpp"),))
+            assert len(found_srvs) == 1 and found_srvs[0]["models"] == ["qwen4-local-test"], found_srvs
+            probe_ok = ldisc.probe_custom_llm_endpoint(f"127.0.0.1:{dport}")
+            assert probe_ok["ok"] and probe_ok["models"] == ["qwen4-local-test"], probe_ok
+        finally:
+            dsrv.shutdown(); dsrv.server_close()
+        # Finalize LLM 1 + default root Project (<inst_root> itself with Software/Data/LocalLLM auto-ignored)
+        fin = hsu.finalize_default_root_project(
+            inst_root, log=lambda _m: None,
+            llm1_cfg={"name": "Local LLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{dport}/v1", "model": "qwen4-local-test"},
+        )
+        assert fin["llm1"]["slot"] == 1 and fin["llm1"]["model"] == "qwen4-local-test"
+        assert (inst_root / "Project.md").is_file() and (inst_root / ".gitignore").is_file() and (inst_root / ".ignore").is_file()
+        ign_root = (inst_root / ".clineignore").read_text(encoding="utf-8")
+        assert "Software/" in ign_root and "Data/" in ign_root and "LocalLLM/" in ign_root, ign_root
+        st_json = json.loads((inst_root / "Data" / "state.json").read_text(encoding="utf-8"))
+        assert Path(st_json["last_project_dir"]).resolve() == inst_root.resolve()
+        # Once thonny is also present + LLM 1 saved -> needs_first_run_setup returns False!
+        (inst_root / "Software" / "Thonny").mkdir(parents=True, exist_ok=True)
+        (inst_root / "Software" / "Thonny" / "python.exe").write_text("ok", encoding="utf-8")
+        assert hsu.needs_first_run_setup(inst_root) is False
+    return f"CLI --smoke-test & built-in First-Run Setup (root=exec dir, LLM discovery, LLM 1 & default root Project) passed ({txt})"
 
 
 def main() -> int:

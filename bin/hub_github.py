@@ -53,7 +53,6 @@ _SYNTHETIC_MARKER_RE = re.compile(
 )
 
 _ALLOWED_RELEASE_FILES = frozenset({
-    "ai_primer_agent_setup.exe",
     "ai_primer_agent.exe",
     "readme.txt",
 })
@@ -84,16 +83,14 @@ History/
 Backups/
 Archive/
 Releases/*
-!Releases/AI_Primer_Agent_Setup.exe
 !Releases/AI_Primer_Agent.exe
 !Releases/README.txt
 .cline/
 .suite_root.txt
 .portable_install
 
-# Compiled executables & installers (except lightweight portable release EXEs under Releases/)
+# Compiled executables & installers (except the single portable Releases/AI_Primer_Agent.exe)
 *.exe
-!Releases/AI_Primer_Agent_Setup.exe
 !Releases/AI_Primer_Agent.exe
 *.msi
 *.7z
@@ -334,7 +331,7 @@ def init_or_configure_git_repo(
         gi.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
     else:
         cur_gi = gi.read_text(encoding="utf-8", errors="ignore")
-        if "Releases/\n" in cur_gi and "!Releases/AI_Primer_Agent_Setup.exe" not in cur_gi:
+        if ("Releases/\n" in cur_gi) or ("!Releases/AI_Primer_Agent_Setup.exe" in cur_gi):
             gi.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
     ga = p / ".gitattributes"
     if not ga.is_file():
@@ -465,25 +462,61 @@ def sync_workspace_to_github_folder(
                 shutil.copy2(src_f, dst_f)
                 copied += 1
 
+    dst_resolved = dst.resolve()
     removed = 0
-    for dirpath, _dirnames, filenames in os.walk(dst, topdown=False):
+    empty_dirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(dst, topdown=True, followlinks=False):
         cur_p = Path(dirpath)
         rel_dir = () if cur_p == dst else cur_p.relative_to(dst).parts
         if rel_dir and rel_dir[0].lower() == ".git":
+            dirnames[:] = []
+            continue
+        # CRITICAL: Never traverse into NTFS junctions or symlinks inside dst; remove stray links safely without touching targets
+        safe_dirs: list[str] = []
+        for d in dirnames:
+            if not rel_dir and d.lower() == ".git":
+                continue
+            cand_d = cur_p / d
+            if _is_dir_link(cand_d):
+                try:
+                    os.rmdir(str(cand_d)) if (IS_WINDOWS and not cand_d.is_symlink()) else cand_d.unlink()
+                except OSError:
+                    pass
+                continue
+            try:
+                if not cand_d.resolve().is_relative_to(dst_resolved):
+                    continue
+            except OSError:
+                continue
+            safe_dirs.append(d)
+        dirnames[:] = safe_dirs
+        try:
+            if not cur_p.resolve().is_relative_to(dst_resolved):
+                dirnames[:] = []
+                continue
+        except OSError:
+            dirnames[:] = []
             continue
         for fn in filenames:
             rel_key = "/".join(rel_dir + (fn,))
             if rel_key not in desired_rels:
+                fp = cur_p / fn
                 try:
-                    (cur_p / fn).unlink()
-                    removed += 1
+                    if fp.parent.resolve().is_relative_to(dst_resolved):
+                        fp.unlink()
+                        removed += 1
                 except OSError:
                     pass
-        if rel_dir and not any(cur_p.iterdir()):
-            try:
-                cur_p.rmdir()
-            except OSError:
-                pass
+        if rel_dir:
+            empty_dirs.append(cur_p)
+
+    for cand_empty in sorted(empty_dirs, key=lambda p: len(p.parts), reverse=True):
+        try:
+            if cand_empty.is_dir() and (not _is_dir_link(cand_empty)) and cand_empty.resolve().is_relative_to(dst_resolved):
+                if not any(cand_empty.iterdir()):
+                    cand_empty.rmdir()
+        except OSError:
+            pass
 
     audit = scan_for_secrets_and_large_files(dst)
     repo_status = get_repo_status(dst, app_root)

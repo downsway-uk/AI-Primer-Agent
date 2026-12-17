@@ -584,6 +584,17 @@ C:\Development\AI\AI Agents\AI Primer Agent\
 - **State-Aware Console `Chat UI ↗` Pill (`bin\dev_hub.py`):**
   - Adds `_effective_console_chat_url()` hiding the `Chat UI ↗` pill immediately whenever an LLM slot is offline, disabled, or while `LocalLLM` is starting/stopping, and runs `_sync_llm_chat_link()` immediately on toggle and *after* updating `self._llm_slot_states` during health probes.
 
+### SPEC-52 — Single Unified `AI_Primer_Agent.exe` with Built-In First-Run Setup, Execution-Folder Root, Localhost/LAN LLM Auto-Discovery & Default Root Project
+- **Single-Binary Distribution (`bin\dev_hub.py`, `bin\hub_setup_ui.py`, `build_exe.ps1`, `bin\hub_github.py`):**
+  - Dispenses with the separate `AI_Primer_Agent_Setup.exe` binary; all first-run setup logic runs directly inside `AI_Primer_Agent.exe` whenever `needs_first_run_setup(IDE_ROOT)` detects missing core tools (`thonny`, `nodejs`, `cline`) or no configured enabled `LLM 1` in `Data\hub.db` (also callable anytime via `--setup`, bypassable via `--skip-setup`).
+  - Defaults the portable root folder directly to the execution directory (`default_install_dir() -> _hp.get_app_root()`, never hardcoding `C:\`), displaying only a gentle non-blocking tip when run directly from `Downloads`, `Desktop`, or `Temp`.
+  - `build_exe.ps1` compiles the single unified `Releases\AI_Primer_Agent.exe`, smoke-tests both `--smoke-test` and `--setup --smoke-test`, removes any legacy `Releases\AI_Primer_Agent_Setup.exe`, and syncs to root; `bin\hub_github.py` whitelists strictly `Releases/AI_Primer_Agent.exe` and `Releases/README.txt`.
+- **Safe Localhost & LAN LLM Auto-Discovery + Required `LLM 1` (`bin\hub_llm_discovery.py`, `bin\hub_setup_ui.py`):**
+  - `discover_llm_servers()` probes localhost (`:8080`, `:11438`, `:11434`, `:1234`, `:8000`) and active private LAN ARP neighbors (`list_arp_lan_hosts()`, zero broadcast sweeps) in parallel via `/v1/models`, `/api/tags`, and `/health`.
+  - Step 2 of `SetupWizardApp` requires configuring **`LLM 1`** before launching via one of 3 paths: (a) an auto-detected or custom localhost/LAN server + model (`probe_custom_llm_endpoint()`), (b) deploying `LocalLLM` (`llama.cpp`) on the local PC and downloading a hardware-matched model, Hugging Face GGUF search result, or custom `.gguf` URL, or (c) a Cloud provider API key stored encrypted in Windows DPAPI (`Data\vault.dpapi`). Users can add `LLM 2` / `LLM 3` anytime later in the main Console.
+- **Default Root Project (`initialize_default_root_project()`):**
+  - On setup completion, initializes `<AppRoot>` itself as the default active `IT Services` Project (`Project.md`, `.clinerules`, `.clineignore`, `.gitignore`, `.ignore` with `Software/`, `Data/`, `LocalLLM/`, `Logs/`, `History/`, `Releases/`, `*.exe`, `*.gguf`, `*.dpapi`, `*.db` auto-ignored), persists `last_project_dir` in `Data\state.json`, and launches directly into the main Console in-place (`SETUP_COMPLETE_IN_PLACE_RC = 100`).
+
 ---
 
 ## 4. Key Data & Configuration Paths
