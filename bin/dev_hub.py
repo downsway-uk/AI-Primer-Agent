@@ -492,14 +492,16 @@ class DevSysAdminHubApp(tk.Tk):
             self._ui_ready = True
 
     def _apply_startup_defaults(self, *, data_dir: Path | None = None) -> None:
-        """Apply default startup settings: Web Search ON and Cline Plan Mode ON (persisted to Cline settings)."""
+        """Apply startup defaults (Web Search ON & Cline Plan Mode ON) while honoring explicit saved user toggles."""
         try:
             bk.register_portable_web_search_mcp(IDE_ROOT)
             bk.register_portable_docs_mcp(IDE_ROOT, data_dir=data_dir)
         except Exception:
             pass
         try:
-            web_on = bk.set_web_search_enabled(True, data_dir=data_dir)
+            saved_web = bk.get_app_kv("web_search_user_pref", "", db_path=self._db_path) if data_dir is None else ""
+            want_web = (saved_web != "0") if saved_web in ("0", "1") else True
+            web_on = bk.set_web_search_enabled(want_web, data_dir=data_dir)
             self.web_var.set(bool(web_on))
         except Exception:
             self.web_var.set(True)
@@ -515,13 +517,20 @@ class DevSysAdminHubApp(tk.Tk):
         self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
 
     def _ensure_portable_llm_on_startup(self) -> None:
-        """Ensure LocalLLM is auto-started & HTTP-ready on startup whenever configured in any LLM slot."""
+        """Auto-start LocalLLM on startup ONLY when configured & enabled (respects user-deactivated state across restarts)."""
         if self._start_hidden:
             return
         root = Path(self.port_dir_v.get().strip() or str(bk.IDE_ROOT))
         slots_snap = [dict(s) for s in (self._llm_slots or [])]
         local_slot = next((s for s in slots_snap if pllm.is_portable_llm_slot(s, root)), None)
         snum = int(local_slot["slot"]) if local_slot else None
+        if local_slot is not None and snum is not None:
+            user_stopped = (bk.get_app_kv("local_llm_user_stopped", "0", db_path=self._db_path) == "1")
+            if (not bool(local_slot.get("enabled", 1))) or user_stopped:
+                self._llm_slot_states[int(snum)] = ("red", "Offline (stopped)")
+                self._refresh_context_strip()
+                self._style_llm_toggle(int(snum))
+                return
         if snum is not None and pllm.llama_server_exe(root).is_file():
             self._local_llm_toggle_busy = "starting"
             self._style_llm_toggle(snum)
@@ -2171,12 +2180,24 @@ class DevSysAdminHubApp(tk.Tk):
             self.activity_var.set(msg)
         return res
 
+    def _active_online_llm_slots(self) -> list[dict]:
+        """Return strictly active (enabled + online + configured model) LLM slots in slot order."""
+        out: list[dict] = []
+        for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot", 99))):
+            snum = int(s.get("slot") or 0)
+            if not snum or not bool(s.get("enabled", 1)):
+                continue
+            if not str(s.get("model") or "").strip():
+                continue
+            if self._llm_slot_health_mode(snum) != "online":
+                continue
+            out.append(s)
+        return out
+
     def _has_any_online_llm(self) -> bool:
-        """Return True whenever at least one LLM server + model is currently online."""
-        for s in (self._llm_slots or []):
-            snum = int(s["slot"])
-            if self._llm_slot_health_mode(snum) == "online":
-                return True
+        """Return True whenever at least one enabled LLM server + model is currently online."""
+        if self._active_online_llm_slots():
+            return True
         gf = getattr(self, "_cline_gate_frame", None)
         if gf is not None and bool(getattr(gf, "verified", {}).get("llm")):
             return True
@@ -2245,6 +2266,30 @@ class DevSysAdminHubApp(tk.Tk):
                     if tid is not None:
                         rec["db_id"] = int(tid)
                         bk.soft_delete_entity("task", int(tid), db_path=self._db_path)
+            elif kind == "service":
+                svc_d = rec.get("service") if isinstance(rec.get("service"), dict) else {}
+                sname = str(svc_d.get("name") or rec.get("label") or "").strip().lower()
+                sport = int(svc_d.get("port") or 0)
+                for w in bk.list_targets_db(db_path=self._db_path):
+                    if str(w.get("target_type") or "") not in ("service", "url"):
+                        continue
+                    wn = str(w.get("service_app") or w.get("name") or "").strip().lower()
+                    wp = int(w.get("port") or 0)
+                    if wn == sname and (sport == 0 or wp == sport):
+                        rec["db_id"] = int(w["id"])
+                        bk.soft_delete_entity("service", int(w["id"]), db_path=self._db_path)
+                        break
+            elif kind == "folder":
+                fpath = str(rec.get("path") or rec.get("label") or "").strip()
+                fnorm = fpath.lower().rstrip("\\/")
+                if str(rec.get("parent") or "") == "project" and fnorm:
+                    self._extra_folders = [f for f in (self._extra_folders or []) if str(f).strip().lower().rstrip("\\/") != fnorm]
+                    self._sync_active_project_md()
+                for w in bk.list_targets_db(db_path=self._db_path):
+                    if str(w.get("target_type") or "") == "folder" and str(w.get("uri_or_path") or "").strip().lower().rstrip("\\/") == fnorm:
+                        rec["db_id"] = int(w["id"])
+                        bk.soft_delete_entity("folder", int(w["id"]), db_path=self._db_path)
+                        break
             if gf is not None:
                 self._save_setup_hidden_items(list(getattr(gf, "_hidden_items", []) or []))
         except Exception:
@@ -2264,8 +2309,13 @@ class DevSysAdminHubApp(tk.Tk):
                 bk.restore_deleted_entity("enhancement", int(rec["enh_id"]), db_path=self._db_path)
             else:
                 db_id = rec.get("db_id")
-                if db_id is not None and kind in ("project", "workspace", "task"):
+                if db_id is not None and kind in ("project", "workspace", "service", "folder", "task"):
                     bk.restore_deleted_entity(kind, int(db_id), db_path=self._db_path)
+                if kind == "folder" and str(rec.get("parent") or "") == "project":
+                    rpath = str(rec.get("path") or rec.get("label") or "").strip()
+                    if rpath and rpath.lower().rstrip("\\/") not in {str(f).strip().lower().rstrip("\\/") for f in (self._extra_folders or [])}:
+                        self._extra_folders.append(rpath)
+                        self._sync_active_project_md()
         except Exception:
             pass
         if hasattr(self, "enhancements_tab"):
@@ -3050,15 +3100,17 @@ class DevSysAdminHubApp(tk.Tk):
             self._probe_all_llm_slots(force=True)
 
     def get_selected_llm_slots(self) -> list[int]:
-        """Return list of active slot numbers (all enabled slots if Auto Select, else user's checked subset)."""
-        enabled_nums = [int(s["slot"]) for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])) if s.get("enabled", 1)]
+        """Return active (enabled + online) slot numbers (all active slots if Auto Select, else user's checked active subset)."""
+        active_nums = [int(s["slot"]) for s in self._active_online_llm_slots()]
+        if not active_nums:
+            return []
         if self._llm_auto_var.get():
-            return enabled_nums
-        picked = [n for n in enabled_nums if n in self._llm_sel_vars and bool(self._llm_sel_vars[n].get())]
-        return picked if picked else enabled_nums
+            return active_nums
+        picked = [n for n in active_nums if n in self._llm_sel_vars and bool(self._llm_sel_vars[n].get())]
+        return picked if picked else active_nums
 
     def set_selected_llm_slots(self, slot_nums: list[int] | None) -> None:
-        """Programmatically select Auto Select (None/empty) or one/more LLM slot numbers."""
+        """Programmatically select Auto Select (None/empty) or one/more active LLM slot numbers."""
         if not slot_nums:
             self._llm_auto_var.set(True)
             for v in self._llm_sel_vars.values():
@@ -3071,11 +3123,21 @@ class DevSysAdminHubApp(tk.Tk):
         self._on_llm_choice_change(from_auto=not bool(slot_nums))
 
     def _update_llm_choice_caption(self) -> None:
-        enabled = [s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])) if s.get("enabled", 1)]
+        active = self._active_online_llm_slots()
+        if not active:
+            self.llm_choice_var.set("No Active LLMs")
+            if hasattr(self, "llm_cb"):
+                self._bind_hover(
+                    self.llm_cb,
+                    "No active (online) LLM servers/models are available. Start LocalLLM or enable/configure an online LLM server in Active Project.",
+                )
+            return
+        if hasattr(self, "llm_cb"):
+            self._bind_hover(self.llm_cb, "Select 'Auto Select' or pick specific active (online) AI models.")
         if self._llm_auto_var.get():
             self.llm_choice_var.set("Auto Select")
             return
-        picked = [s for s in enabled if int(s["slot"]) in self._llm_sel_vars and self._llm_sel_vars[int(s["slot"])].get()]
+        picked = [s for s in active if int(s["slot"]) in self._llm_sel_vars and self._llm_sel_vars[int(s["slot"])].get()]
         if not picked:
             self._llm_auto_var.set(True)
             self.llm_choice_var.set("Auto Select")
@@ -3089,47 +3151,52 @@ class DevSysAdminHubApp(tk.Tk):
 
     def _refresh_llm_dropdown(self) -> None:
         self.llm_menu.delete(0, "end")
-        self._llm_choice_map = {"Auto Select": None}
+        active_slots = self._active_online_llm_slots()
+        self._llm_choice_map = {"Auto Select": None} if active_slots else {}
         self.llm_menu.add_checkbutton(
-            label="Auto Select (All Enabled LLMs)",
+            label="Auto Select (All Active LLMs)" if active_slots else "Auto Select (No Active LLMs)",
             variable=self._llm_auto_var,
+            state="normal" if active_slots else "disabled",
             command=lambda: self._on_llm_choice_change(from_auto=True),
         )
         self.llm_menu.add_separator()
-        enabled_slots = [s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])) if s.get("enabled", 1)]
-        valid_nums = {int(s["slot"]) for s in enabled_slots}
+        valid_nums = {int(s["slot"]) for s in active_slots}
         for old_k in list(self._llm_sel_vars):
             if old_k not in valid_nums:
                 self._llm_sel_vars.pop(old_k, None)
-        for s in enabled_slots:
-            snum = int(s["slot"])
-            if snum not in self._llm_sel_vars:
-                self._llm_sel_vars[snum] = tk.BooleanVar(value=False)
-            mdl = (s.get("model") or "").strip() or "(no model)"
-            lbl = f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})"
-            self._llm_choice_map[lbl] = snum
-            self.llm_menu.add_checkbutton(
-                label=lbl,
-                variable=self._llm_sel_vars[snum],
-                command=lambda n=snum: self._on_llm_choice_change(from_auto=False, toggled_slot=n),
-            )
+        if not active_slots:
+            self.llm_menu.add_command(label="(No Active / Online LLM Servers)", state="disabled")
+        else:
+            for s in active_slots:
+                snum = int(s["slot"])
+                if snum not in self._llm_sel_vars:
+                    self._llm_sel_vars[snum] = tk.BooleanVar(value=False)
+                mdl = (s.get("model") or "").strip() or "(no model)"
+                lbl = f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})"
+                self._llm_choice_map[lbl] = snum
+                self.llm_menu.add_checkbutton(
+                    label=lbl,
+                    variable=self._llm_sel_vars[snum],
+                    command=lambda n=snum: self._on_llm_choice_change(from_auto=False, toggled_slot=n),
+                )
         self.llm_menu.add_separator()
         en_sub = tk.Menu(self.llm_menu, tearoff=0)
         for s in sorted(self._llm_slots, key=lambda x: int(x["slot"])):
             snum = int(s["slot"])
             is_on = bool(s.get("enabled", 1))
             is_off = self._is_llm_slot_offline(snum)
+            is_local = self._is_local_llm_slot(snum)
             var = self._llm_menu_en_vars.get(snum)
             if var is None:
-                var = tk.BooleanVar(value=is_on)
+                var = tk.BooleanVar(value=is_on and (not is_off))
                 self._llm_menu_en_vars[snum] = var
             else:
-                var.set(is_on)
-            suffix = " [Off-Line]" if is_off else ""
+                var.set(is_on and (not is_off))
+            suffix = " [Off-Line — Click to Start]" if (is_off and is_local) else (" [Off-Line]" if is_off else "")
             en_sub.add_checkbutton(
                 label=f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')}{suffix}",
                 variable=var,
-                state="disabled" if is_off else "normal",
+                state="normal" if (is_local or not is_off) else "disabled",
                 command=lambda n=snum: self._toggle_llm_slot(n, from_console=True),
             )
         self.llm_menu.add_cascade(label="Enable / Disable Models", menu=en_sub)
@@ -5022,6 +5089,13 @@ class DevSysAdminHubApp(tk.Tk):
             if con_sw is not None:
                 self._style_llm_toggle_widget(con_sw, snum, d["is_on"], offline=d["is_off"], health_mode=d["hmode"])
             self._sync_llm_chat_link(snum, s)
+        avail_sig = tuple(
+            (int(s["slot"]), bool(s.get("enabled", 1)), self._llm_slot_health_mode(int(s["slot"])), str(s.get("model") or "").strip())
+            for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
+        )
+        if avail_sig != getattr(self, "_llm_menu_avail_sig", None):
+            self._llm_menu_avail_sig = avail_sig
+            self._refresh_llm_dropdown()
         self._refresh_ctx_header_summary()
         self._update_send_state(set_activity=False)
 
@@ -5379,7 +5453,9 @@ class DevSysAdminHubApp(tk.Tk):
         if agent == "(None Installed)" or (cli_agent != "Direct Chat" and not self._agent_cli_cache.get(cli_agent)):
             reason = f"Not Ready: {cli_agent} CLI is not installed - install it on the Software tab."
         elif not has_any_llm:
-            reason = f"Not Ready: {self._llm_ready[1]}" if not self._llm_ready[0] else "Not Ready: No enabled LLMs are online — check the LLMs tab or internet connection."
+            reason = (
+                "No active (online) LLM servers/models available — turn ON LocalLLM or enable/configure an online LLM in Active Project."
+            )
         elif (not direct_no_proj) and (not dir_ok):
             reason = "Not Ready: Project folder does not exist - click 'Browse', 'Open Project', or 'New Project'."
         elif (not direct_no_proj) and any(c != "green" for c in folder_cols):
@@ -5440,6 +5516,11 @@ class DevSysAdminHubApp(tk.Tk):
             pass
         state = bk.set_web_search_enabled(bool(self.web_var.get()), data_dir=data_dir)
         self.web_var.set(state)
+        if data_dir is None:
+            try:
+                bk.set_app_kv("web_search_user_pref", "1" if state else "0", db_path=self._db_path)
+            except Exception:
+                pass
         self.activity_var.set(f"Web Search MCPs {'ENABLED' if state else 'DISABLED'} (syncing Cline & LLM indicators...)")
         # Reload running embedded Cline so MCP toolset immediately reflects Web Search ON/OFF
         if (
@@ -6169,7 +6250,7 @@ class DevSysAdminHubApp(tk.Tk):
                                 self._hover_tips[lbl] = d["tip_txt"]
                                 self._hover_tips[cv] = d["tip_txt"]
                     avail_sig = tuple(
-                        (int(s["slot"]), bool(s.get("enabled", 1)), self._is_llm_slot_offline(int(s["slot"])))
+                        (int(s["slot"]), bool(s.get("enabled", 1)), self._llm_slot_health_mode(int(s["slot"])), str(s.get("model") or "").strip())
                         for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
                     )
                     if avail_sig != self._llm_menu_avail_sig:
@@ -6204,6 +6285,7 @@ class DevSysAdminHubApp(tk.Tk):
                             except Exception:
                                 pass
                         self._refresh_context_strip()
+                        self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_s))
                         self._sync_embedded_cline_llm(restart_if_running=False)
                         if hasattr(self, "activity_var"):
@@ -6218,6 +6300,10 @@ class DevSysAdminHubApp(tk.Tk):
                     final_msg = ""
                     if ok_t and action_t == "started":
                         self._started_portable_llm = True
+                        try:
+                            bk.set_app_kv("local_llm_user_stopped", "0", db_path=self._db_path)
+                        except Exception:
+                            pass
                         ready_state = ("green", f"Ready ({msg_t})")
                         self._llm_slot_states[int(snum_t)] = ready_state
                         if int(snum_t) in self._llm_menu_en_vars:
@@ -6228,15 +6314,27 @@ class DevSysAdminHubApp(tk.Tk):
                         final_msg = f"LocalLLM server started: {msg_t}"
                     elif ok_t and action_t == "stopped":
                         self._started_portable_llm = False
-                        self._llm_slot_states[int(snum_t)] = ("red", "Offline (stopped)")
-                        final_msg = "LocalLLM server stopped. Click Offline switch to start it again."
+                        try:
+                            bk.set_app_kv("local_llm_user_stopped", "1", db_path=self._db_path)
+                        except Exception:
+                            pass
+                        stopped_state = ("red", "Offline (stopped)")
+                        self._llm_slot_states[int(snum_t)] = stopped_state
+                        if int(snum_t) in self._llm_menu_en_vars:
+                            self._llm_menu_en_vars[int(snum_t)].set(False)
+                        self._persist_llm_slot_enabled(
+                            int(snum_t), False, preserve_state=stopped_state, trigger_probe=False,
+                        )
+                        final_msg = "LocalLLM server stopped. Toggle switch to start it again."
                         self._refresh_context_strip()
+                        self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_t))
                     else:
                         short_err = str(msg_t or "Unknown error").replace("\n", " ").strip()[:240]
                         self._llm_slot_states[int(snum_t)] = ("red", f"Offline: {short_err}")
                         final_msg = f"LocalLLM error: {short_err}"
                         self._refresh_context_strip()
+                        self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_t))
                     self._sync_embedded_cline_llm(restart_if_running=False)
                     if final_msg:
@@ -6244,7 +6342,7 @@ class DevSysAdminHubApp(tk.Tk):
                         self.help_var.set(final_msg)
                     if (not ok_t) and (not self._start_hidden):
                         messagebox.showerror("LocalLLM Server Error", str(msg_t), parent=self)
-                    if ok_t and (not self._start_hidden):
+                    if ok_t and action_t == "started" and (not self._start_hidden):
                         self._probe_all_llm_slots(force=True)
                 elif kind == "thinking_progress":
                     self._update_thinking_progress(payload if isinstance(payload, dict) else {"phase": "done"})
@@ -6272,6 +6370,7 @@ class DevSysAdminHubApp(tk.Tk):
                         self._llm_in_use_slot = None
                     self._sync_llm_in_use_badges()
                     self._sync_llm_ready_from_slot_states()
+                    self._refresh_llm_dropdown()
                     self._update_send_state(set_activity=False)
                     self._sync_console_toolbar_visibility()
                 elif kind in ("llm_known_servers", "llm_known_servers_scan"):

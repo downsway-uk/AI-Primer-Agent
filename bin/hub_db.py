@@ -781,7 +781,6 @@ def upsert_task(
                     llm_provider = CASE WHEN ? != '' THEN ? ELSE llm_provider END,
                     llm_model = CASE WHEN ? != '' THEN ? ELSE llm_model END,
                     llm_base_url = CASE WHEN ? != '' THEN ? ELSE llm_base_url END,
-                    is_deleted = 0, deleted_at = '',
                     updated_by = ?, updated_from = ?, updated_at = ?
                 WHERE id = ?
                 """,

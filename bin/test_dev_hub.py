@@ -792,6 +792,36 @@ def test_10_auto_router_ollama_schema_and_thinking_filter() -> str:
         kept_b, n_kept = ar.rg.prune_unused_local_tools({"messages": [{"role": "user", "content": "Use team_create"}], "tools": sample_tools}, is_cloud=False)
         assert n_kept == 0 and len(kept_b["tools"]) == 4
 
+        # Zero active/online LLMs: build_failover_ladder MUST NOT route to red/amber offline slots, and AutoRouterServer responds cleanly!
+        off_slots = [
+            {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:1/v1", "model": "m1", "context_window": 32768, "enabled": 1},
+            {"slot": 2, "name": "LAN", "tier": "LAN", "provider": "openai", "base_url": "http://127.0.0.1:2/v1", "model": "m2", "context_window": 32768, "enabled": 1},
+        ]
+        lad_off, why_off, _et_off, _is_off = ar.build_failover_ladder(
+            {"messages": [{"role": "user", "content": "Hello"}]},
+            off_slots,
+            {1: ("red", "Offline (stopped)"), 2: ("amber", "Model unavailable")},
+        )
+        assert lad_off == [] and "no active (online)" in why_off.lower(), (lad_off, why_off)
+        rtr_off = ar.AutoRouterServer(
+            slots_provider=lambda: off_slots,
+            states_provider=lambda: {1: ("red", "Offline (stopped)"), 2: ("amber", "Model unavailable")},
+            show_thinking_provider=lambda: False,
+        )
+        rtr_off.start()
+        try:
+            req_off = urllib.request.Request(
+                f"{rtr_off.base_url}/chat/completions",
+                data=json.dumps({"model": "auto-router", "messages": [{"role": "user", "content": "Hello"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_off, timeout=5.0) as resp_off:
+                doc_off = json.loads(resp_off.read().decode("utf-8"))
+            reply_off = str(doc_off["choices"][0]["message"]["content"])
+            assert "No active (online) LLM" in reply_off, doc_off
+        finally:
+            rtr_off.stop()
+
         for mode_exp, want_calls in ((True, 1), (False, 1)):
             exp_calls: list[int] = []
             rtr_ctx = ar.AutoRouterServer(
@@ -1336,6 +1366,49 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             app._llm_slots[2]["enabled"] = 1
             app._refresh_context_strip()
             assert bool(cl_map[3].winfo_manager())
+            # Deactivating LocalLLM via toggle switch MUST persist enabled=0 + local_llm_user_stopped='1' (never flipping back on)
+            app._llm_slot_states[1] = ("green", "Ready")
+            app._llm_slots[0]["enabled"] = 1
+            app._toggle_console_local_llm_server(
+                1,
+                stopper=lambda _r: True,
+                running_checker=lambda _r: False,
+                synchronous=True,
+            )
+            assert app._slot_is_enabled(1) is False, "LocalLLM remained enabled=1 after toggle OFF!"
+            assert bk.get_app_kv("local_llm_user_stopped", "0", db_path=app._db_path) == "1"
+            assert not bool(cl_map[1].winfo_manager()), "Chat UI pill remained visible after LocalLLM toggle OFF!"
+            # Toggle back ON clears user-stopped flag and persists enabled=1
+            app._toggle_console_local_llm_server(
+                1,
+                starter=lambda _r: "Started mock LocalLLM",
+                running_checker=lambda _r: True,
+                synchronous=True,
+            )
+            assert app._slot_is_enabled(1) is True
+            assert bk.get_app_kv("local_llm_user_stopped", "0", db_path=app._db_path) == "0"
+            # Auto Select dropdown MUST only list active (enabled + online) LLM servers/models, and handle 0 active cleanly!
+            app._llm_slot_states[1] = ("green", "Ready")
+            app._llm_slot_states[2] = ("red", "Offline")
+            app._llm_slot_states[3] = ("amber", "Model unavailable")
+            app._refresh_context_strip()
+            app._refresh_llm_dropdown()
+            assert app.get_selected_llm_slots() == [1], app.get_selected_llm_slots()
+            assert set(app._llm_choice_map.values()) == {None, 1}, app._llm_choice_map
+            assert app.llm_choice_var.get() == "Auto Select"
+            # When ALL LLMs are offline/disabled -> 0 active LLMs handled cleanly
+            app._llm_slot_states[1] = ("red", "Offline (stopped)")
+            app._refresh_context_strip()
+            app._refresh_llm_dropdown()
+            assert app.get_selected_llm_slots() == []
+            assert app._has_any_online_llm() is False
+            assert app.llm_choice_var.get() == "No Active LLMs"
+            assert app._llm_choice_map == {}
+            # Restoring Slot 1 online repopulates Auto Select automatically
+            app._llm_slot_states[1] = ("green", "Ready")
+            app._refresh_context_strip()
+            app._refresh_llm_dropdown()
+            assert app.get_selected_llm_slots() == [1] and app.llm_choice_var.get() == "Auto Select"
         finally:
             app._llm_slot_states = orig_states_cu
         # Open Change LLM form for Slot 1 and verify 'Chat URL:' sits directly above 'API URL:' (no 'Base URL:')
@@ -1670,6 +1743,35 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             sf.select_node(rem_hid)
             assert sf._remove_selected_child(confirm=False) is True
             assert sf.hierarchy_tree.exists("wsfld_0") and len(sf._hidden_items) == 0
+            # Verify Removed Task + Service + Folder stay hidden across disk re-sync AND fresh Project Explorer restart!
+            t_rem_dir = str(pdir / "Tasks" / "PersistHiddenTask")
+            t_rem = bk.upsert_task_db(str(pdir), t_rem_dir, title="PersistHiddenTask", db_path=app._db_path)
+            bk.soft_delete_entity("task", int(t_rem["id"]), db_path=app._db_path)
+            # Disk sync calling upsert_task_db MUST NOT resurrect the soft-deleted task!
+            bk.upsert_task_db(str(pdir), t_rem_dir, title="PersistHiddenTask", db_path=app._db_path)
+            pr_after_sync = [p for p in bk.query_projects_db(db_path=app._db_path) if Path(p["folder_path"]).resolve() == pdir.resolve()][0]
+            assert not any(int(x["id"]) == int(t_rem["id"]) for x in pr_after_sync.get("tasks") or []), "upsert_task resurrected soft-deleted task!"
+            # Persist a workspace folder & service in DB, open Project Explorer, remove both, then reload -> both MUST stay hidden!
+            ws_rows = [t for t in bk.list_targets_db(db_path=app._db_path) if t.get("target_type") == "computer"]
+            assert ws_rows
+            ws_id0 = int(ws_rows[0]["id"])
+            bk.upsert_child_folder_db(ws_id0, str(pdir / "PersistRemovedFld"), db_path=app._db_path)
+            bk.upsert_child_service_db(ws_id0, "PersistRemovedSvc", service_app="PersistRemovedSvc", port=9876, db_path=app._db_path)
+            sf = app.show_console_setup_form()
+            app.update_idletasks()
+            assert sf.hierarchy_tree.exists("wsfld_0") and sf.hierarchy_tree.exists("svc_0")
+            try:
+                sf.select_node("wsfld_0")
+                assert sf._remove_selected_child(confirm=False) is True
+                sf.select_node("svc_0")
+                assert sf._remove_selected_child(confirm=False) is True
+                sf_reloaded = app.show_console_setup_form()
+                app.update_idletasks()
+                assert not sf_reloaded.hierarchy_tree.exists("wsfld_0"), "Removed folder reappeared after Project Explorer restart!"
+                assert not sf_reloaded.hierarchy_tree.exists("svc_0"), "Removed service reappeared after Project Explorer restart!"
+                assert len(sf_reloaded._hidden_items) >= 2
+            finally:
+                bk.set_app_kv("project_setup_hidden_items", "[]", db_path=app._db_path)
 
             pr_db = bk.upsert_project_db(str(pdir), title="SoftDelProj", platform="IT Services", db_path=app._db_path)
             tk_db = bk.upsert_task_db(str(pdir), str(pdir / "Tasks" / "T1"), title="SoftDelTask", db_path=app._db_path)

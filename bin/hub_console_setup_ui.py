@@ -119,6 +119,49 @@ class SharedConsoleSetupForm(tk.Frame):
         }
         self._services: list[dict[str, Any]] = hpb.normalize_service_entries((st.get("workspace") or {}).get("services") or [])
         self._tasks: list[dict[str, Any]] = list(st.get("tasks") or [])
+        # Filter previously removed/hidden tasks, services & folders persisted in self._hidden_items across restarts
+        hidden_task_uids = {str(hi.get("task_uid") or "") for hi in self._hidden_items if hi.get("kind") == "task" and hi.get("task_uid")}
+        hidden_task_db_ids = {int(hi["db_id"]) for hi in self._hidden_items if hi.get("kind") == "task" and hi.get("db_id") is not None}
+        hidden_enh_ids = {int(hi["enh_id"]) for hi in self._hidden_items if hi.get("kind") == "task" and hi.get("enh_id") is not None}
+        for t_rec in self._tasks:
+            if (
+                str(t_rec.get("uid") or "") in hidden_task_uids
+                or (t_rec.get("db_id") is not None and int(t_rec["db_id"]) in hidden_task_db_ids)
+                or (t_rec.get("enh_id") is not None and int(t_rec["enh_id"]) in hidden_enh_ids)
+            ):
+                t_rec["hidden"] = True
+        hidden_svcs = {
+            (str((hi.get("service") or {}).get("name") or hi.get("label") or "").strip().lower(), int((hi.get("service") or {}).get("port") or 0))
+            for hi in self._hidden_items if hi.get("kind") == "service"
+        }
+        if hidden_svcs:
+            self._services = [
+                sv for sv in self._services
+                if (str(sv.get("name") or "").strip().lower(), int(sv.get("port") or 0)) not in hidden_svcs
+            ]
+        hidden_flds_by_parent: dict[str, set[str]] = {}
+        for hi in self._hidden_items:
+            if hi.get("kind") == "folder":
+                hp_p = str(hi.get("path") or hi.get("label") or "").strip().lower().rstrip("\\/")
+                if hp_p:
+                    hidden_flds_by_parent.setdefault(str(hi.get("parent") or "workspace"), set()).add(hp_p)
+        if hidden_flds_by_parent:
+            if "workspace" in hidden_flds_by_parent and isinstance(st.get("workspace"), dict):
+                st["workspace"] = dict(st["workspace"], folders=[
+                    f for f in (st["workspace"].get("folders") or [])
+                    if str(f).strip().lower().rstrip("\\/") not in hidden_flds_by_parent["workspace"]
+                ])
+            if "project" in hidden_flds_by_parent and isinstance(st.get("project"), dict):
+                st["project"] = dict(st["project"], extra_folders=[
+                    f for f in (st["project"].get("extra_folders") or [])
+                    if str(f).strip().lower().rstrip("\\/") not in hidden_flds_by_parent["project"]
+                ])
+            if "task" in hidden_flds_by_parent:
+                for t_rec in self._tasks:
+                    t_rec["folders"] = [
+                        f for f in (t_rec.get("folders") or [])
+                        if str(f).strip().lower().rstrip("\\/") not in hidden_flds_by_parent["task"]
+                    ]
         if not self._tasks and (st.get("task") or {}).get("title"):
             t0 = dict(st["task"])
             self._tasks.append({

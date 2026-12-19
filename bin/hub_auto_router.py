@@ -908,21 +908,30 @@ def build_failover_ladder(
     if not enabled:
         return [], "No enabled LLM slots configured.", est_tokens, (sens_level != "none")
 
+    def _is_known_offline(s: dict[str, Any]) -> bool:
+        st = slot_states.get(int(s["slot"]))
+        return st is not None and st[0] in ("red", "amber")
+
     def _is_healthy(s: dict[str, Any]) -> bool:
         sn = int(s["slot"])
         if cd.get(sn, 0.0) > now:
             return False
-        st = slot_states.get(sn)
-        if st is None:
-            return True
-        return st[0] == "green"
+        return not _is_known_offline(s)
 
     def _slot_ctx(s: dict[str, Any]) -> int:
         return int(bk._effective_slot_context(s, live_ctx_map) or 32768)
 
-    eligible = [s for s in enabled if _is_healthy(s)]
+    online_enabled = [s for s in enabled if not _is_known_offline(s)]
+    if not online_enabled:
+        return (
+            [],
+            "No active (online) LLM servers/models are currently available. Start LocalLLM or enable an online LLM server in Active Project.",
+            est_tokens,
+            (sens_level != "none"),
+        )
+    eligible = [s for s in online_enabled if _is_healthy(s)]
     if not eligible:
-        eligible = [s for s in enabled if cd.get(int(s["slot"]), 0.0) <= now] or list(enabled)
+        eligible = [s for s in online_enabled if cd.get(int(s["slot"]), 0.0) <= now] or list(online_enabled)
 
     redact_cloud_tools = False
     is_sensitive = sens_level == "strict"
@@ -1624,6 +1633,19 @@ class AutoRouterServer:
                     ctx_mgmt_note += f" [compacted {cinfo['before_tokens']:,}→{cinfo['after_tokens']:,} tok]"
                     ladder, reason, est_tokens, is_sens = build_failover_ladder(body, slots, states, cooldown_until=cd_snap)
         if not ladder:
+            self._emit_status(reason)
+            low_r = (reason or "").lower()
+            if "no active (online)" in low_r or "no enabled llm" in low_r:
+                friendly = (
+                    "No active (online) LLM server/model is currently available.\n\n"
+                    "To continue:\n"
+                    "- Turn ON the LocalLLM toggle switch in the Active Project strip, OR\n"
+                    "- Enable/configure an online LAN or Cloud LLM server via 'Change' in Active Project."
+                )
+                self._send_synthetic_chat_reply(
+                    handler, AUTO_ROUTER_MODEL_ID, friendly, want_stream=bool(body.get("stream")), slot_num=0,
+                )
+                return
             handler._send_json(503, {"error": {"message": reason, "type": "auto_router_unavailable"}})
             return
         if ctx_mgmt_note:

@@ -1742,9 +1742,27 @@ def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
                 stopped = True
         except Exception:
             pass
+    if IS_WINDOWS and port and _test_tcp("127.0.0.1", int(port), timeout=0.35):
+        # Fallback: find the exact process listening on 127.0.0.1:<port> and terminate it if it is llama-server
+        try:
+            ps_port = (
+                f"$conns = Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue; "
+                "foreach ($c in $conns) { "
+                "$p = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue; "
+                "if ($p -and $p.ProcessName -like '*llama-server*') { "
+                "Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Write-Output $p.Id } }"
+            )
+            res3 = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command", ps_port],
+                capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
+            )
+            if (res3.stdout or "").strip():
+                stopped = True
+        except Exception:
+            pass
     pf = pid_file_path(root)
-    if stopped and port:
-        dl = time.time() + 3.0
+    if port:
+        dl = time.time() + 4.0
         while time.time() < dl and _test_tcp("127.0.0.1", int(port), timeout=0.25):
             time.sleep(0.15)
     try:
