@@ -1269,11 +1269,12 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             # Verify 100% portable data/log/state paths resolve inside APP_ROOT
             assert str(proj._hub_state_path()).lower().startswith(str(IDE_ROOT / "Data").lower()), proj._hub_state_path()
             assert str(bk.hlog.default_log_dir()).lower().startswith(str(IDE_ROOT / "Logs").lower()), bk.hlog.default_log_dir()
-            # Verify LocalLLM shutdown prompt on close WITH a real LocalLLM slot (tuple unpack regression) & loading-PID check
+            # Verify LocalLLM shutdown prompt on close WITH a real LocalLLM slot (tuple unpack regression), loading-PID check & already-running managed LocalLLM regression
             orig_st_flag = app._started_portable_llm
             orig_slots_snap = list(app._llm_slots)
             orig_is_run = pllm.is_portable_llm_running
             orig_is_alive = pllm.is_portable_llm_process_alive
+            orig_is_managed = pllm.is_managed_portable_llm_running
             orig_stop_fn = pllm.stop_portable_llm
             try:
                 app._llm_slots = [
@@ -1281,6 +1282,7 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
                 ]
                 stopped_calls: list[int] = []
                 asked_prompts: list[tuple[str, str]] = []
+                pllm.is_managed_portable_llm_running = lambda _r, port=None: False
                 app._started_portable_llm = False
                 assert app._prompt_local_llm_shutdown_on_close(ask_fn=lambda t, b: (asked_prompts.append((t, b)), True)[1]) == "not_started_by_app"
                 assert len(asked_prompts) == 0
@@ -1298,10 +1300,21 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
                 res_yes = app._prompt_local_llm_shutdown_on_close(ask_fn=lambda t, b: (asked_prompts.append((t, b)), True)[1])
                 assert res_yes == "stopped" and stopped_calls == [8080] and app._started_portable_llm is False
                 assert len(asked_prompts) == 2 and "LocalLLM" in asked_prompts[0][1]
+                # Case C (Regression): Managed LocalLLM was ALREADY running before this session (_started_portable_llm=False) -> MUST still prompt!
+                app._started_portable_llm = False
+                pllm.is_managed_portable_llm_running = lambda _r, port=None: True
+                pllm.is_portable_llm_running = lambda _r, port=0: True
+                pllm.is_portable_llm_process_alive = lambda _r: False
+                res_already_no = app._prompt_local_llm_shutdown_on_close(ask_fn=lambda t, b: (asked_prompts.append((t, b)), False)[1])
+                assert res_already_no == "kept_running" and stopped_calls == [8080] and len(asked_prompts) == 3
+                assert "currently running" in asked_prompts[2][1] and "8080" in asked_prompts[2][1]
+                res_already_yes = app._prompt_local_llm_shutdown_on_close(ask_fn=lambda t, b: (asked_prompts.append((t, b)), True)[1])
+                assert res_already_yes == "stopped" and stopped_calls == [8080, 8080] and len(asked_prompts) == 4
             finally:
                 app._llm_slots = orig_slots_snap
                 pllm.is_portable_llm_running = orig_is_run
                 pllm.is_portable_llm_process_alive = orig_is_alive
+                pllm.is_managed_portable_llm_running = orig_is_managed
                 pllm.stop_portable_llm = orig_stop_fn
                 app._started_portable_llm = orig_st_flag
             # Verify WM_DELETE_WINDOW ('X' button) _on_close() ALWAYS invokes prompt, cleans temp files & destroys window cleanly
@@ -1791,25 +1804,31 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
         src_g = Path(td_gh) / "runtime_proj"
         dst_g = Path(td_gh) / "github_proj"
         (src_g / "bin").mkdir(parents=True)
+        (src_g / "Scripts").mkdir(parents=True)
         (src_g / "Data").mkdir(parents=True)
         (src_g / "Releases").mkdir(parents=True)
         (src_g / "bin" / "app.py").write_text("print('AI Primer Agent')\n", encoding="utf-8")
+        (src_g / "Scripts" / "build_exe.ps1").write_text("# build\n", encoding="utf-8")
+        (src_g / "QUICKSTART.txt").write_text("AI Primer Agent Quick Start\n", encoding="utf-8")
+        (src_g / "AI_Primer_Agent.exe").write_bytes(b"MZ-app-stub")
+        (src_g / "AI_Primer_Agent_Setup.exe").write_bytes(b"MZ-setup-stub")
+        (src_g / "AI_Primer_Agent_Offline_Setup.exe").write_bytes(b"MZ-offline-stub")
         (src_g / "Data" / "vault.dpapi").write_bytes(b"secret-blob")
-        (src_g / "Releases" / "AI_Primer_Agent_Setup.exe").write_bytes(b"MZ-setup-stub")
-        (src_g / "Releases" / "AI_Primer_Agent.exe").write_bytes(b"MZ-app-stub")
-        (src_g / "Releases" / "AI_Primer_Agent_Offline_Setup.exe").write_bytes(b"MZ-offline-stub")
+        (src_g / "Releases" / "legacy.exe").write_bytes(b"MZ-legacy-stub")
         sync_res = bk.sync_workspace_to_github_folder(
             src_g, dst_g, remote_url="https://github.com/downsway-uk/AI-Primer-Agent", app_root=IDE_ROOT,
         )
         assert sync_res["ok"] and (dst_g / "bin" / "app.py").is_file() and not (dst_g / "Data" / "vault.dpapi").exists(), sync_res
-        assert (dst_g / "Releases" / "AI_Primer_Agent.exe").is_file()
-        assert not (dst_g / "Releases" / "AI_Primer_Agent_Setup.exe").exists()
-        assert not (dst_g / "Releases" / "AI_Primer_Agent_Offline_Setup.exe").exists()
+        assert (dst_g / "AI_Primer_Agent.exe").is_file() and (dst_g / "QUICKSTART.txt").is_file()
+        assert (dst_g / "Scripts" / "build_exe.ps1").is_file()
+        assert not (dst_g / "AI_Primer_Agent_Setup.exe").exists()
+        assert not (dst_g / "AI_Primer_Agent_Offline_Setup.exe").exists()
+        assert not (dst_g / "Releases").exists()
         # CRITICAL regression guard: an NTFS junction/symlink inside dst MUST NEVER be traversed during prune!
         ext_target = Path(td_gh) / "external_protected_workspace"
         ext_target.mkdir(parents=True)
         (ext_target / "precious.txt").write_text("DO_NOT_DELETE", encoding="utf-8")
-        stray_junc_parent = dst_g / "Releases" / "Projects"
+        stray_junc_parent = dst_g / "Scripts" / "Projects"
         stray_junc_parent.mkdir(parents=True, exist_ok=True)
         stray_junc = stray_junc_parent / "ExternalLink"
         if sys.platform == "win32":

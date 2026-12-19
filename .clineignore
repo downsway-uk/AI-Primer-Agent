@@ -7,7 +7,6 @@ Data/
 History/
 LocalLLM/
 Logs/
-Scripts/
 hub.db
 __pycache__/
 **/__pycache__/

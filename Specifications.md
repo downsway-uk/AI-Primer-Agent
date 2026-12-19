@@ -25,11 +25,9 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   README.md                     # Entry point, quickstart, architecture & zero-liability disclaimer
   Specifications.md             # Full specification contract (SPEC-01..SPEC-50)
   Testing.md                    # Automated pre-release gate & 66-test Regression Pack (TEST-01..TEST-15)
-  AI_Primer_Agent.exe           # Standalone compiled single-file portable Windows GUI (~15.8 MB)
-  AI_Primer_Agent.bat           # Double-click GUI launcher (relocate_suite.ps1 -> AI_Primer_Agent.exe)
-  AI_Primer_Agent_Setup.exe     # Lightweight Online Portable Setup Wizard (~15.8 MB; -OfflineBundle optional)
-  AI_Dev_Setup.ps1              # Primary PowerShell 5.1 portable orchestration script
-  sync_to_github.ps1 / build_exe.ps1 / build_full_bundle.ps1 / dev_hub.ps1 / relocate_suite.ps1
+  AI_Primer_Agent.exe           # Standalone compiled single-file portable Windows GUI (~15.8 MB, built-in setup)
+  QUICKSTART.txt                # Plain-text portable quick start guide & license/disclaimer notice
+  Scripts\                      # All workspace scripts (build_exe.ps1, build_full_bundle.ps1, sync_to_github.ps1, relocate_suite.ps1, dev_hub.ps1, AI_Primer_Agent.bat, AI_Dev_Setup.ps1, Manage-ClineSessions.ps1)
   bin\                          # 32 active Core Python modules + Node relay + JSON fixtures (35 total .py incl. SysAdmin\bin\)
     dev_hub.py                  # Single-window tabless Tkinter Core GUI (Console + Active Project + Project Explorer)
     hub_console_setup_ui.py     # Master-detail Project Explorer tree, Details forms, GitHub panel & dynamic pick-lists
@@ -585,10 +583,10 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   - Adds `_effective_console_chat_url()` hiding the `Chat UI ↗` pill immediately whenever an LLM slot is offline, disabled, or while `LocalLLM` is starting/stopping, and runs `_sync_llm_chat_link()` immediately on toggle and *after* updating `self._llm_slot_states` during health probes.
 
 ### SPEC-52 — Single Unified `AI_Primer_Agent.exe` with Built-In First-Run Setup, Execution-Folder Root, Localhost/LAN LLM Auto-Discovery & Default Root Project
-- **Single-Binary Distribution (`bin\dev_hub.py`, `bin\hub_setup_ui.py`, `build_exe.ps1`, `bin\hub_github.py`):**
-  - Dispenses with the separate `AI_Primer_Agent_Setup.exe` binary; all first-run setup logic runs directly inside `AI_Primer_Agent.exe` whenever `needs_first_run_setup(IDE_ROOT)` detects missing core tools (`thonny`, `nodejs`, `cline`) or no configured enabled `LLM 1` in `Data\hub.db` (also callable anytime via `--setup`, bypassable via `--skip-setup`).
+- **Single-Binary Distribution (`bin\dev_hub.py`, `bin\hub_setup_ui.py`, `Scripts\build_exe.ps1`, `bin\hub_github.py`):**
+  - Dispenses with the `Releases\` folder and separate `AI_Primer_Agent_Setup.exe` binary; all first-run setup logic runs directly inside root `AI_Primer_Agent.exe` whenever `needs_first_run_setup(IDE_ROOT)` detects missing core tools (`thonny`, `nodejs`, `cline`) or no configured enabled `LLM 1` in `Data\hub.db` (also callable anytime via `--setup`, bypassable via `--skip-setup`).
   - Defaults the portable root folder directly to the execution directory (`default_install_dir() -> _hp.get_app_root()`, never hardcoding `C:\`), displaying only a gentle non-blocking tip when run directly from `Downloads`, `Desktop`, or `Temp`.
-  - `build_exe.ps1` compiles the single unified `Releases\AI_Primer_Agent.exe`, smoke-tests both `--smoke-test` and `--setup --smoke-test`, removes any legacy `Releases\AI_Primer_Agent_Setup.exe`, and syncs to root; `bin\hub_github.py` whitelists strictly `Releases/AI_Primer_Agent.exe` and `Releases/README.txt`.
+  - `Scripts\build_exe.ps1` compiles the single unified `AI_Primer_Agent.exe` directly into the workspace root (alongside `QUICKSTART.txt`), smoke-tests both `--smoke-test` and `--setup --smoke-test`, and removes any legacy `AI_Primer_Agent_Setup.exe`; `bin\hub_github.py` whitelists root `AI_Primer_Agent.exe` and `QUICKSTART.txt` while excluding `Releases/` and other `*.exe` files. All workspace scripts (`*.ps1`, `*.bat`) live cleanly under `Scripts\`.
 - **Safe Localhost & LAN LLM Auto-Discovery + Required `LLM 1` (`bin\hub_llm_discovery.py`, `bin\hub_setup_ui.py`):**
   - `discover_llm_servers()` probes localhost (`:8080`, `:11438`, `:11434`, `:1234`, `:8000`) and active private LAN ARP neighbors (`list_arp_lan_hosts()`, zero broadcast sweeps) in parallel via `/v1/models`, `/api/tags`, and `/health`.
   - Step 2 of `SetupWizardApp` requires configuring **`LLM 1`** before launching via one of 3 paths: (a) an auto-detected or custom localhost/LAN server + model (`probe_custom_llm_endpoint()`), (b) deploying `LocalLLM` (`llama.cpp`) on the local PC and downloading a hardware-matched model, Hugging Face GGUF search result, or custom `.gguf` URL, or (c) a Cloud provider API key stored encrypted in Windows DPAPI (`Data\vault.dpapi`). Users can add `LLM 2` / `LLM 3` anytime later in the main Console.

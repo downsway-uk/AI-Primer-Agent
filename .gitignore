@@ -7,16 +7,14 @@ Logs/
 History/
 Backups/
 Archive/
-Releases/*
-!Releases/AI_Primer_Agent.exe
-!Releases/README.txt
+Releases/
 .cline/
 .suite_root.txt
 .portable_install
 
-# Compiled executables & installers (except the single portable Releases/AI_Primer_Agent.exe)
+# Compiled executables & installers (except the single portable root AI_Primer_Agent.exe)
 *.exe
-!Releases/AI_Primer_Agent.exe
+!AI_Primer_Agent.exe
 *.msi
 *.7z
 *.zip

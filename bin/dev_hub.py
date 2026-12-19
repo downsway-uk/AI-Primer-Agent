@@ -545,6 +545,10 @@ class DevSysAdminHubApp(tk.Tk):
             )
             if code == "started":
                 self._started_portable_llm = True
+            elif code == "already_running":
+                _mf, _sp = pllm.resolve_slot_local_llm_target(local_slot, root) if local_slot else (None, None)
+                if pllm.is_managed_portable_llm_running(root, port=_sp):
+                    self._started_portable_llm = True
             if not self._closing:
                 self._q.put(("portable_llm_startup", (snum, code, msg)))
 
@@ -624,26 +628,33 @@ class DevSysAdminHubApp(tk.Tk):
             pass
 
     def _prompt_local_llm_shutdown_on_close(self, *, ask_fn=None) -> str:
-        """If LocalLLM was started by this app and is still running, ask the user before closing and act on Yes/No."""
-        if not self._started_portable_llm:
-            return "not_started_by_app"
+        """If managed LocalLLM is running (started this session or already running), ask before closing."""
         root = Path(self.port_dir_v.get().strip() or str(bk.IDE_ROOT))
         local_slot = next((s for s in (self._llm_slots or []) if pllm.is_portable_llm_slot(s, root)), None)
         _model_fname, slot_port = pllm.resolve_slot_local_llm_target(local_slot, root) if local_slot else (None, None)
         manifest = pllm.load_manifest(root)
         port = int(slot_port or manifest.get("port") or pllm.DEFAULT_PORT)
-        is_up = pllm.is_portable_llm_running(root, port=port) or pllm.is_portable_llm_process_alive(root)
+        started_here = bool(self._started_portable_llm)
+        managed_up = bool(pllm.is_managed_portable_llm_running(root, port=port))
+        if (not started_here) and (not managed_up):
+            return "not_started_by_app"
+        is_up = managed_up or pllm.is_portable_llm_running(root, port=port) or pllm.is_portable_llm_process_alive(root)
         if not is_up:
             self._started_portable_llm = False
             return "already_stopped"
         if self._start_hidden and ask_fn is None:
             return "skipped_hidden"
         model_lbl = str((local_slot or {}).get("model") or manifest.get("active_alias") or "LocalLLM")
-        prompt_txt = (
+        lead_line = (
             f"LocalLLM ({model_lbl} on port {port}) was started by AI Primer Agent and is currently running.\n\n"
-            "Do you want to shut down the LocalLLM server before closing the application?\n\n"
-            "• Click Yes to stop LocalLLM and close.\n"
-            "• Click No to leave LocalLLM running in the background and close."
+            if started_here
+            else f"LocalLLM ({model_lbl} on port {port}) is currently running.\n\n"
+        )
+        prompt_txt = (
+            lead_line
+            + "Do you want to shut down the LocalLLM server before closing the application?\n\n"
+            + "• Click Yes to stop LocalLLM and close.\n"
+            + "• Click No to leave LocalLLM running in the background and close."
         )
         if ask_fn is None:
             try:
@@ -660,13 +671,18 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             shut_down = False
         if shut_down:
+            stopped_ok = False
             try:
-                if not pllm.stop_portable_llm(root, port=port):
-                    inst.stop_server({"id": "portable_llm"}, root)
+                stopped_ok = bool(pllm.stop_portable_llm(root, port=port))
+                if not stopped_ok:
+                    stopped_ok = bool(inst.stop_server({"id": "portable_llm"}, root))
             except Exception:
-                pass
+                stopped_ok = False
             self._started_portable_llm = False
-            self._audit_event("llm", "shutdown_local_llm", "ok", {"port": port, "decision": "yes"})
+            self._audit_event(
+                "llm", "shutdown_local_llm", "ok" if stopped_ok else "warn",
+                {"port": port, "decision": "yes", "stopped": bool(stopped_ok)},
+            )
             return "stopped"
         self._audit_event("llm", "shutdown_local_llm", "ok", {"port": port, "decision": "no_keep_running"})
         return "kept_running"
@@ -2985,6 +3001,7 @@ class DevSysAdminHubApp(tk.Tk):
                                 root,
                                 model_filename=model_fname,
                                 port=slot_port,
+                                on_spawned=lambda: setattr(self, "_started_portable_llm", True),
                             )
                         self._started_portable_llm = True
                         deadline = time.time() + max(1.0, float(wait_ready_sec))

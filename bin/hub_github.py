@@ -52,14 +52,13 @@ _SYNTHETIC_MARKER_RE = re.compile(
     r"(?i)(?:test|dummy|fake|mock|example|sample|placeholder|changeme|redacted|your[_-]?api[_-]?key|supersecret|hiddenpassword|xxxxx|000000|sk-live-secret1234|tok_super_secret_1234)"
 )
 
-_ALLOWED_RELEASE_FILES = frozenset({
+_ALLOWED_ROOT_EXES = frozenset({
     "ai_primer_agent.exe",
-    "readme.txt",
 })
 
 SYNC_EXCLUDE_TOP_DIRS = {
     ".git", ".cline", ".vscode", "archive", "backups", "cline", "data", "history",
-    "localllm", "logs", "node_modules", "software", "__pycache__",
+    "localllm", "logs", "node_modules", "releases", "software", "__pycache__",
 }
 SYNC_EXCLUDE_ANY_DIRS = {
     ".git", "__pycache__", "node_modules", "__archive", "archive", "logs", "history", "backups", "tmp",
@@ -82,16 +81,14 @@ Logs/
 History/
 Backups/
 Archive/
-Releases/*
-!Releases/AI_Primer_Agent.exe
-!Releases/README.txt
+Releases/
 .cline/
 .suite_root.txt
 .portable_install
 
-# Compiled executables & installers (except the single portable Releases/AI_Primer_Agent.exe)
+# Compiled executables & installers (except the single portable root AI_Primer_Agent.exe)
 *.exe
-!Releases/AI_Primer_Agent.exe
+!AI_Primer_Agent.exe
 *.msi
 *.7z
 *.zip
@@ -331,7 +328,7 @@ def init_or_configure_git_repo(
         gi.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
     else:
         cur_gi = gi.read_text(encoding="utf-8", errors="ignore")
-        if ("Releases/\n" in cur_gi) or ("!Releases/AI_Primer_Agent_Setup.exe" in cur_gi):
+        if ("Releases/*\n" in cur_gi) or ("!Releases/AI_Primer_Agent.exe" in cur_gi) or ("!Releases/AI_Primer_Agent_Setup.exe" in cur_gi):
             gi.write_text(DEFAULT_GITIGNORE, encoding="utf-8")
     ga = p / ".gitattributes"
     if not ga.is_file():
@@ -393,12 +390,12 @@ def _should_copy_to_github(rel_parts: tuple[str, ...], filename: str) -> bool:
         return False
     low_parts = [p.lower() for p in rel_parts]
     low_fn = filename.lower()
-    if low_parts[0] == "releases":
-        return len(low_parts) == 2 and low_fn in _ALLOWED_RELEASE_FILES
     if low_parts[0] in SYNC_EXCLUDE_TOP_DIRS:
         return False
     if any(p in SYNC_EXCLUDE_ANY_DIRS for p in low_parts[:-1]):
         return False
+    if len(low_parts) == 1 and low_fn in _ALLOWED_ROOT_EXES:
+        return True
     if low_fn in SYNC_EXCLUDE_FILENAMES or low_fn.endswith(SYNC_EXCLUDE_SUFFIXES):
         return False
     if low_fn.startswith("enhancements ") and low_fn.endswith(".txt"):

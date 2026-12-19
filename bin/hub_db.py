@@ -1660,7 +1660,7 @@ _AREA_SOURCE_HINTS: dict[str, list[str]] = {
     "Errors and Enhancements": ["bin/hub_enhancements_ui.py", "bin/hub_db.py"],
     "Errors & Enhancements": ["bin/hub_enhancements_ui.py", "bin/hub_db.py"],
     "Enhancements Tab": ["bin/hub_enhancements_ui.py", "bin/hub_db.py"],
-    "Installer / Build / Startup / Exit": ["bin/hub_paths.py", "bin/dev_hub.py", "build_exe.ps1", "build_full_bundle.ps1"],
+    "Installer / Build / Startup / Exit": ["bin/hub_paths.py", "bin/dev_hub.py", "Scripts/build_exe.ps1", "Scripts/build_full_bundle.ps1"],
     "Other": ["bin/dev_hub.py", "bin/hub_backend.py"],
 }
 
@@ -2027,7 +2027,7 @@ def export_enhancements_for_cline(
         "   - `bin/test_dev_hub.py` (core unit/integration/UI test suite)",
         "   - `bin/hub_regression_runner.py` (silent regression test pack)",
         "4. Run `Thonny\\python.exe -u bin\\test_dev_hub.py --offline-only` to **100% PASS (0 failed)**.",
-        "5. Mark resolved items `Closed` in SQLite via `hub_db.close_enhancement(<id>)` (which automatically stamps `closed_at`), update living docs (`Specifications.md`, `Testing.md`, `Project.md`), and rebuild `AI_Primer_Agent.exe` + `AI_Primer_Agent_Setup.exe` via `build_exe.ps1`.",
+        "5. Mark resolved items `Closed` in SQLite via `hub_db.close_enhancement(<id>)` (which automatically stamps `closed_at`), update living docs (`Specifications.md`, `Testing.md`, `Project.md`), and rebuild `AI_Primer_Agent.exe` via `Scripts/build_exe.ps1`.",
         "",
         "## Summary Table",
         "",

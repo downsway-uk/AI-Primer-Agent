@@ -100,14 +100,20 @@ function Copy-FolderFast {
     }
 }
 
+$script_dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
 $root_dir = if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
-    Split-Path -Parent $MyInvocation.MyCommand.Path
+    if ((Split-Path -Leaf $script_dir) -ieq "Scripts") {
+        Split-Path -Parent $script_dir
+    } else {
+        $script_dir
+    }
 } else {
     $WorkspaceRoot
 }
 
 $out_dir = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    Join-Path $root_dir "Releases"
+    $root_dir
 } else {
     $OutputDir
 }
@@ -120,7 +126,13 @@ $app_exe = Join-Path $out_dir "AI_Primer_Agent.exe"
 
 if ($RebuildExe -or (-not (Test-Path -LiteralPath $app_exe))) {
     Write-Host "[*] Building core standalone EXE (AI_Primer_Agent.exe) first..." -ForegroundColor Cyan
-    & (Join-Path $root_dir "build_exe.ps1") -WorkspaceRoot $root_dir -OutputDir $out_dir -SkipSuite
+    $build_exe_ps1 = Join-Path $root_dir "Scripts\build_exe.ps1"
+
+    if (-not (Test-Path -LiteralPath $build_exe_ps1)) {
+        $build_exe_ps1 = Join-Path $root_dir "build_exe.ps1"
+    }
+
+    & $build_exe_ps1 -WorkspaceRoot $root_dir -OutputDir $out_dir -SkipSuite
 
     if ($LASTEXITCODE -ne 0) {
         throw "build_exe.ps1 failed (exit $LASTEXITCODE)."
@@ -140,17 +152,23 @@ if (-not $OfflineBundle) {
     Write-Host "[*] Building lightweight Online Portable Setup ($setup_exe)..." -ForegroundColor Cyan
     Copy-Item -LiteralPath $app_exe -Destination $setup_exe -Force
 
-    $root_reloc = Join-Path $root_dir "relocate_suite.ps1"
-    if (Test-Path -LiteralPath $root_reloc) {
-        Copy-Item -LiteralPath $root_reloc -Destination (Join-Path $out_dir "relocate_suite.ps1") -Force
+    $out_scripts = Join-Path $out_dir "Scripts"
+    New-Item -ItemType Directory -Path $out_scripts -Force | Out-Null
+
+    $root_reloc = Join-Path $root_dir "Scripts\relocate_suite.ps1"
+    if (-not (Test-Path -LiteralPath $root_reloc)) {
+        $root_reloc = Join-Path $root_dir "relocate_suite.ps1"
+    }
+    if ((Test-Path -LiteralPath $root_reloc) -and ($root_reloc -ine (Join-Path $out_scripts "relocate_suite.ps1"))) {
+        Copy-Item -LiteralPath $root_reloc -Destination (Join-Path $out_scripts "relocate_suite.ps1") -Force
     }
 
     $root_lic = Join-Path $root_dir "LICENSE"
-    if (Test-Path -LiteralPath $root_lic) {
+    if ((Test-Path -LiteralPath $root_lic) -and ($root_lic -ine (Join-Path $out_dir "LICENSE"))) {
         Copy-Item -LiteralPath $root_lic -Destination (Join-Path $out_dir "LICENSE") -Force
     }
 
-    [System.IO.File]::WriteAllText((Join-Path $out_dir "AI_Primer_Agent.bat"), $launch_bat_online, [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText((Join-Path $out_scripts "AI_Primer_Agent.bat"), $launch_bat_online, [System.Text.Encoding]::ASCII)
 
     # Verify Online Setup EXE in a clean temp folder (--smoke-test)
     $smoke_dir = Join-Path $env:TEMP ("aaa_setup_smoke_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -202,27 +220,25 @@ fullest extent permitted by applicable law. Users bear sole responsibility for r
 code/commands and maintaining backups before executing any actions.
 "@
 
-    [System.IO.File]::WriteAllText((Join-Path $out_dir "README.txt"), $readme_txt, $utf8_nobom)
+    [System.IO.File]::WriteAllText((Join-Path $out_dir "QUICKSTART.txt"), $readme_txt, $utf8_nobom)
 
     if ($out_dir -ine $root_dir) {
-        Write-Host "[*] Syncing latest AI_Primer_Agent.* & relocate_suite.ps1 to $root_dir..." -ForegroundColor Cyan
+        Write-Host "[*] Syncing latest AI_Primer_Agent.exe & QUICKSTART.txt to $root_dir..." -ForegroundColor Cyan
 
         foreach ($sync_item in (Get-ChildItem -LiteralPath $out_dir -File -ErrorAction SilentlyContinue | Where-Object {
-            ($_.Name -ieq "AI_Primer_Agent.bat") -or
             ($_.Name -ieq "AI_Primer_Agent.exe") -or
-            ($_.Name -ieq "AI_Primer_Agent_Setup.exe") -or
-            ($_.Name -ieq "relocate_suite.ps1")
+            ($_.Name -ieq "QUICKSTART.txt")
         })) {
             $dst_sync = Join-Path $root_dir $sync_item.Name
 
             try {
                 Copy-Item -LiteralPath $sync_item.FullName -Destination $dst_sync -Force -ErrorAction Stop
             } catch {
-                Write-Host "[WARN] Could not overwrite '$dst_sync' (file in use - close running app and copy from Releases\): $($_.Exception.Message)" -ForegroundColor Yellow
+                Write-Host "[WARN] Could not overwrite '$dst_sync': $($_.Exception.Message)" -ForegroundColor Yellow
             }
         }
 
-        Write-Host "[PASS] Synced latest launchers & executables to $root_dir." -ForegroundColor Green
+        Write-Host "[PASS] Synced latest executable & QUICKSTART.txt to $root_dir." -ForegroundColor Green
     }
 
     return
@@ -438,13 +454,18 @@ exit /b 0
 '@
 
 $utf8_nobom = New-Object System.Text.UTF8Encoding($false)
-$root_relocate = Join-Path $root_dir "relocate_suite.ps1"
-if (Test-Path -LiteralPath $root_relocate) {
-    Copy-Item -LiteralPath $root_relocate -Destination (Join-Path $stage_dir "relocate_suite.ps1") -Force
-} else {
-    [System.IO.File]::WriteAllText((Join-Path $stage_dir "relocate_suite.ps1"), $relocate_ps1, $utf8_nobom)
+$stage_scripts = Join-Path $stage_dir "Scripts"
+New-Item -ItemType Directory -Path $stage_scripts -Force | Out-Null
+$root_relocate = Join-Path $root_dir "Scripts\relocate_suite.ps1"
+if (-not (Test-Path -LiteralPath $root_relocate)) {
+    $root_relocate = Join-Path $root_dir "relocate_suite.ps1"
 }
-[System.IO.File]::WriteAllText((Join-Path $stage_dir "AI_Primer_Agent.bat"), $launch_bat, [System.Text.Encoding]::ASCII)
+if (Test-Path -LiteralPath $root_relocate) {
+    Copy-Item -LiteralPath $root_relocate -Destination (Join-Path $stage_scripts "relocate_suite.ps1") -Force
+} else {
+    [System.IO.File]::WriteAllText((Join-Path $stage_scripts "relocate_suite.ps1"), $relocate_ps1, $utf8_nobom)
+}
+[System.IO.File]::WriteAllText((Join-Path $stage_scripts "AI_Primer_Agent.bat"), $launch_bat, [System.Text.Encoding]::ASCII)
 
 $components = @(
     @{ Id = "git";                 Dir = "Git";        InSoftware = $true  },
@@ -581,8 +602,10 @@ try {
 }
 
 Write-Host "[*] Refreshing unpacked 3rd-party portable sub-folders, Data\hub.db & launcher in $out_dir..." -ForegroundColor Cyan
-Copy-Item -LiteralPath (Join-Path $stage_dir "relocate_suite.ps1") -Destination (Join-Path $out_dir "relocate_suite.ps1") -Force
-Copy-Item -LiteralPath (Join-Path $stage_dir "AI_Primer_Agent.bat") -Destination (Join-Path $out_dir "AI_Primer_Agent.bat") -Force
+$out_scripts = Join-Path $out_dir "Scripts"
+New-Item -ItemType Directory -Path $out_scripts -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $stage_scripts "relocate_suite.ps1") -Destination (Join-Path $out_scripts "relocate_suite.ps1") -Force
+Copy-Item -LiteralPath (Join-Path $stage_scripts "AI_Primer_Agent.bat") -Destination (Join-Path $out_scripts "AI_Primer_Agent.bat") -Force
 Copy-Item -LiteralPath (Join-Path $stage_dir ".portable_install") -Destination (Join-Path $out_dir ".portable_install") -Force
 New-Item -ItemType Directory -Path (Join-Path $out_dir "Data") -Force | Out-Null
 Copy-Item -LiteralPath $stage_db -Destination (Join-Path $out_dir "Data\hub.db") -Force
@@ -633,9 +656,11 @@ try {
     Copy-Item -LiteralPath $app_exe -Destination (Join-Path $stage_dir "AI_Primer_Agent.exe") -Force
     if (Test-Path -LiteralPath (Join-Path $root_dir "LICENSE")) {
         Copy-Item -LiteralPath (Join-Path $root_dir "LICENSE") -Destination (Join-Path $stage_dir "LICENSE") -Force
-        Copy-Item -LiteralPath (Join-Path $root_dir "LICENSE") -Destination (Join-Path $out_dir "LICENSE") -Force
+        if ((Join-Path $root_dir "LICENSE") -ine (Join-Path $out_dir "LICENSE")) {
+            Copy-Item -LiteralPath (Join-Path $root_dir "LICENSE") -Destination (Join-Path $out_dir "LICENSE") -Force
+        }
     }
-    [System.IO.File]::WriteAllText((Join-Path $stage_dir "AI_Primer_Agent.bat"), $launch_bat, [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText((Join-Path $stage_scripts "AI_Primer_Agent.bat"), $launch_bat, [System.Text.Encoding]::ASCII)
     Copy-Item -LiteralPath (Join-Path $out_dir "Data\hub.db") -Destination (Join-Path $st_data "hub.db") -Force
 
     if (Test-Path -LiteralPath $setup_exe) { Remove-Item -LiteralPath $setup_exe -Force }
@@ -676,27 +701,25 @@ fullest extent permitted by applicable law. Users bear sole responsibility for r
 code/commands and maintaining backups before executing any actions.
 "@
 
-[System.IO.File]::WriteAllText((Join-Path $out_dir "README.txt"), $readme_txt, $utf8_nobom)
+[System.IO.File]::WriteAllText((Join-Path $out_dir "QUICKSTART.txt"), $readme_txt, $utf8_nobom)
 
 if ($out_dir -ine $root_dir) {
-    Write-Host "[*] Syncing latest AI_Primer_Agent.* & relocate_suite.ps1 to $root_dir..." -ForegroundColor Cyan
+    Write-Host "[*] Syncing latest AI_Primer_Agent.exe & QUICKSTART.txt to $root_dir..." -ForegroundColor Cyan
 
     foreach ($sync_item in (Get-ChildItem -LiteralPath $out_dir -File -ErrorAction SilentlyContinue | Where-Object {
-        ($_.Name -ieq "AI_Primer_Agent.bat") -or
         ($_.Name -ieq "AI_Primer_Agent.exe") -or
-        ($_.Name -ieq "AI_Primer_Agent_Setup.exe") -or
-        ($_.Name -ieq "relocate_suite.ps1")
+        ($_.Name -ieq "QUICKSTART.txt")
     })) {
         $dst_sync = Join-Path $root_dir $sync_item.Name
 
         try {
             Copy-Item -LiteralPath $sync_item.FullName -Destination $dst_sync -Force -ErrorAction Stop
         } catch {
-            Write-Host "[WARN] Could not overwrite '$dst_sync' (file in use - close running app and copy from Releases\): $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Host "[WARN] Could not overwrite '$dst_sync': $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
 
-    Write-Host "[PASS] Synced latest launchers & executables to $root_dir." -ForegroundColor Green
+    Write-Host "[PASS] Synced latest executable & QUICKSTART.txt to $root_dir." -ForegroundColor Green
 }
 
 

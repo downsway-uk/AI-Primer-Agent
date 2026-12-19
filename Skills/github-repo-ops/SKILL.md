@@ -21,17 +21,17 @@ Before staging, committing, or pushing any repository:
 
 ## Workspace-to-GitHub-Desktop Sync Workflow
 When developing in a live runtime folder (e.g., `C:\Development\AI\AI Agents\AI Primer Agent`) and publishing via a clean GitHub Desktop folder (e.g., `C:\Development\GitHub\AI-Primer-Agent`):
-1. Run `.\sync_to_github.ps1` (or click **Sync to GitHub Folder** in **Project Explorer -> Project Details**) to mirror strictly clean source code, scripts, `Skills\`, `Projects\Templates\`, and public docs while preserving `.git\`.
+1. Run `.\Scripts\sync_to_github.ps1` (or click **Sync to GitHub Folder** in **Project Explorer -> Project Details**) to mirror strictly clean source code, `Scripts\`, `Skills\`, `Projects\Templates\`, root `AI_Primer_Agent.exe` / `QUICKSTART.txt`, and public docs while preserving `.git\`.
 2. Run **Secret Audit** to confirm `0` secrets and `0` oversized files.
 3. Review changes in **GitHub Desktop** (or `git diff`) before committing and pushing.
 
-## Publishing Compiled Binaries (`.exe` / `_Setup.exe`)
-Never commit large compiled installers (`AI_Primer_Agent_Setup.exe`, ~475 MB) to Git history. Publish them as **GitHub Release assets** (up to 2 GB per asset):
+## Publishing Compiled Binaries (`.exe` / Offline Archives)
+Never commit large offline installers (`AI_Primer_Agent_Offline_Setup.exe`, ~475 MB) to Git history. Publish them as **GitHub Release assets** (up to 2 GB per asset):
 ```powershell
 & 'Software\GitHubCLI\bin\gh.exe' auth status
 & 'Software\GitHubCLI\bin\gh.exe' release create v2.0.0 `
-    'Releases\AI_Primer_Agent.exe' `
-    'Releases\AI_Primer_Agent_Setup.exe' `
+    'AI_Primer_Agent.exe' `
+    'QUICKSTART.txt' `
     --title 'AI Primer Agent v2.0.0' `
-    --notes 'Portable standalone EXE and self-contained offline Setup installer.'
+    --notes 'Single portable AI_Primer_Agent.exe with built-in first-run setup.'
 ```

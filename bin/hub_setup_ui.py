@@ -217,7 +217,7 @@ def stage_core_suite_files(
         if _hp.is_frozen():
             exe_src = Path(sys.executable).resolve()
         else:
-            for cand in (app_src / "Releases" / "AI_Primer_Agent.exe", app_src / "AI_Primer_Agent.exe"):
+            for cand in (app_src / "AI_Primer_Agent.exe", app_src / "Releases" / "AI_Primer_Agent.exe"):
                 if cand.is_file():
                     exe_src = cand
                     break
@@ -265,14 +265,28 @@ def stage_core_suite_files(
                 except OSError:
                     pass
 
-    for doc_name in ("relocate_suite.ps1", "LICENSE", "README.md"):
+    for doc_name in ("LICENSE", "README.md", "QUICKSTART.txt"):
         doc_src = bundle / doc_name
         if not doc_src.is_file():
             doc_src = app_src / doc_name
         if doc_src.is_file() and doc_src.resolve() != (dst / doc_name).resolve():
             shutil.copy2(doc_src, dst / doc_name)
 
-    (dst / "AI_Primer_Agent.bat").write_text(_LAUNCH_BAT, encoding="ascii")
+    scripts_dst = dst / "Scripts"
+    scripts_dst.mkdir(parents=True, exist_ok=True)
+    for rel_cand in (
+        bundle / "Scripts" / "relocate_suite.ps1",
+        app_src / "Scripts" / "relocate_suite.ps1",
+        bundle / "relocate_suite.ps1",
+        app_src / "relocate_suite.ps1",
+    ):
+        if rel_cand.is_file():
+            rel_tgt = scripts_dst / "relocate_suite.ps1"
+            if rel_cand.resolve() != rel_tgt.resolve():
+                shutil.copy2(rel_cand, rel_tgt)
+            break
+
+    (scripts_dst / "AI_Primer_Agent.bat").write_text(_LAUNCH_BAT, encoding="ascii")
     (dst / ".portable_install").write_text("self-contained-online-setup", encoding="utf-8")
     (dst / ".suite_root.txt").write_text(str(dst), encoding="utf-8")
 

@@ -392,16 +392,16 @@ Template workspace for remote WordPress diagnostics, maintenance, and hardening 
 
     # --- SysAdmin\Windows ---
     $win_rules = @'
-# Template Rules: Remote Windows SysAdmin (SSH + PowerShell)
+# Template Rules: Remote Windows SysAdmin (Dual-Mode: PuTTY/Plink or OpenSSH + PowerShell)
 
 ## Connection & Shell Execution
-- Read `../inventory.md` first to verify the Windows target SSH alias and risk tier.
-- For multi-line PowerShell or any command using `$variables`, pipelines, or quotes, ALWAYS run via `../bin/win-ssh.sh <alias> '<powershell>'` (UTF-16LE Base64) to avoid Git Bash quoting corruption.
+- **Temporary Client PCs (Zero-Key Mode):** Launch `connect_windows.ps1` from a non-elevated terminal to establish a shared PuTTY session (`C:\Development\AI\AI Agents\AI Primer Agent\PuTTY\putty.exe` + `plink.exe`). Run all remote PowerShell via `.\win-plink.ps1 -HostAddress <ip> -User <user> -Command '<powershell>'` (UTF-16LE Base64). Do NOT edit `~/.ssh/config`, `inventory.md`, or install SSH keys on temporary client targets.
+- **Managed / Repeatable Hosts (Key-Based OpenSSH):** Read `../inventory.md` first to verify the Windows target SSH alias and risk tier. For multi-line PowerShell or commands using `$variables`, pipelines, or quotes, ALWAYS run via `../bin/win-ssh.sh <alias> '<powershell>'` (UTF-16LE Base64).
 
 ## Strict Safety & Two-Phase Repair
 - Start with read-only diagnostics (`Get-Service`, `Get-WinEvent -MaxEvents 25`, `Get-NetAdapter`, `Get-Volume`).
 - Summarize the root cause, exact repair command, and rollback step before requesting approval for any mutating command.
-- Targets keep `sshd` stopped when idle; if SSH fails within 10s, notify the user to run `Start-Service sshd` on the target. Offer to run `Stop-Service sshd` when finished.
+- Targets keep `sshd` stopped when idle; if connection fails, notify the user to run `Start-Service sshd` on the target. Offer to run `Stop-Service sshd` when finished.
 
 ## Token & Context Discipline
 - Truncate output on the remote host (`Select-Object -First 30`, `-MaxEvents 25`, `Format-Table -AutoSize`).
@@ -415,16 +415,14 @@ Template workspace for remote WordPress diagnostics, maintenance, and hardening 
     $win_readme = @'
 # SysAdmin - Windows Targets
 
-Template workspace for remote diagnostics and repair of Windows 10/11 and Windows Server targets over native OpenSSH + PowerShell.
+Template workspace for remote diagnostics and repair of Windows 10/11 and Windows Server targets using either:
+1. **Temporary Client PCs (Zero-Key PuTTY/Plink):** Run `connect_windows.ps1` (non-elevated) and execute PowerShell via `win-plink.ps1` (uses `C:\Development\AI\AI Agents\AI Primer Agent\PuTTY`).
+2. **Managed Hosts (Key-Based OpenSSH):** Use `../bin/win-ssh.sh <host_alias> '<powershell>'` with `../inventory.md`.
 
 ## Target Quick Reference (On Windows Target)
 - Turn SSH ON  : `Start-Service sshd` (elevated PowerShell)
 - Turn SSH OFF : `Stop-Service sshd`
-- Admin keys   : `C:\ProgramData\ssh\administrators_authorized_keys` (ACLs restricted to `SYSTEM` and `Administrators`)
-
-## Running PowerShell Safely from Git Bash
-
-    ../bin/win-ssh.sh <host_alias> 'Get-Service sshd | Select-Object Name, Status, StartType'
+- Admin keys (managed hosts only): `C:\ProgramData\ssh\administrators_authorized_keys` (ACLs restricted to `SYSTEM` and `Administrators`)
 '@
 
     Write-TemplateFileIfMissing -FilePath (Join-Path $win_dir ".clinerules") -Content $win_rules -Label "SysAdmin\Windows .clinerules" | Out-Null
@@ -432,19 +430,20 @@ Template workspace for remote diagnostics and repair of Windows 10/11 and Window
 
     # --- SysAdmin\MacOS ---
     $mac_rules = @'
-# Template Rules: Remote macOS SysAdmin (SSH + Zsh/Bash)
+# Template Rules: Remote macOS SysAdmin (Dual-Mode: PuTTY/Plink or OpenSSH + Zsh/Bash)
 
 ## Connection & Discovery
-- Read `../inventory.md` first to verify the macOS target SSH alias and risk tier.
-- Connect via native OpenSSH (`ssh <alias> "<cmd>"`). Never launch interactive tools (`top`, `less`, `vim`, `nano`).
+- **Temporary Client Macs (Zero-Key Mode):** Launch `connect_macos_v2.ps1` from a non-elevated terminal to open a shared PuTTY session (`C:\Development\AI\AI Agents\AI Primer Agent\PuTTY\putty.exe` + `plink.exe -ssh -share -batch -T -noagent`). Wrap remote commands in SINGLE quotes (and prefix `MSYS_NO_PATHCONV=1` in Git Bash). Do NOT edit `~/.ssh/config`, `inventory.md`, or install SSH keys on temporary client Macs.
+- **Managed / Repeatable Macs (Key-Based OpenSSH):** Read `../inventory.md` first to verify the macOS target SSH alias and risk tier. Connect via native OpenSSH (`ssh <alias> "<cmd>"`).
+- Never launch interactive tools (`top`, `less`, `vim`, `nano`). Remember `log` is a `zsh` builtin; always invoke `/usr/bin/log` for unified logs.
 
 ## Strict Safety & Two-Phase Repair
-- Start with read-only diagnostics (`sw_vers`, `uptime`, `df -h`, `pmset -g`, `scutil --nc list`, `log show --last 15m | tail -n 60`).
+- Start with read-only diagnostics (`sw_vers`, `uptime`, `df -h`, `pmset -g`, `scutil --nc list`, `/usr/bin/log show --last 15m --style compact | tail -n 60`).
 - Summarize the root cause, proposed repair command, and rollback step before requesting approval for any mutating command or `sudo` operation.
-- Targets keep Remote Login off when idle; if SSH fails within 10s, ask the user to toggle Remote Login ON (and verify Firewall Stealth Mode is OFF if ping/SSH times out).
+- Targets keep Remote Login off when idle; if SSH fails, ask the user to toggle Remote Login ON (and verify Firewall Stealth Mode is OFF if ping/SSH times out, and enable Full Disk Access for remote users if Mail/TCC folders are needed).
 
 ## Token & Context Discipline
-- Truncate all remote output before it crosses SSH (`| tail -n 60`, `| head -n 50`).
+- Truncate all remote output before it crosses SSH/Plink (`| tail -n 60`, `| head -n 50`).
 
 ## Task Documentation & Logging (Mandatory)
 - Log every session under `Tasks/<Meaningful Task Name>/YYYY-MM-DD - <Meaningful Task Name>.md`.
@@ -457,14 +456,14 @@ Template workspace for remote diagnostics and repair of Windows 10/11 and Window
 
 Template workspace for remote diagnostics and repair of macOS computers over built-in Remote Login (SSH).
 
+## Modes
+1. **Temporary Client Macs (Zero-Key PuTTY/Plink):** Run `connect_macos_v2.ps1` from a non-elevated terminal (uses `C:\Development\AI\AI Agents\AI Primer Agent\PuTTY\putty.exe` and `plink.exe`).
+2. **Managed Macs (Key-Based OpenSSH):** Register alias in `%USERPROFILE%\.ssh\config` and `../inventory.md`; initial password login uses `ssh -o BatchMode=no <mac-user>@<mac-ip>`.
+
 ## Target Quick Reference (On macOS Target)
-1. Enable SSH: **System Settings -> General -> Sharing -> Remote Login** -> ON (`Only these users`; enable **Allow full disk access for remote users** if system logs are needed).
+1. Enable SSH: **System Settings -> General -> Sharing -> Remote Login** -> ON (`Only these users`; enable **Allow full disk access for remote users** if Mail/TCC folders or system logs are needed).
 2. If `ping` or SSH times out: **System Settings -> Network -> Firewall -> Options** -> turn **Enable stealth mode** OFF and ensure **Automatically allow built-in software to receive incoming connections** is ON.
-3. Initial password login from Windows (bypassing `BatchMode yes`):
-
-       ssh -o BatchMode=no <mac-user>@<mac-ip>
-
-4. Turn SSH OFF after the session by flipping **Remote Login** OFF in System Settings.
+3. Turn SSH (and Remote Login Full Disk Access) OFF after the session.
 '@
 
     Write-TemplateFileIfMissing -FilePath (Join-Path $mac_dir ".clinerules") -Content $mac_rules -Label "SysAdmin\MacOS .clinerules" | Out-Null
@@ -472,11 +471,12 @@ Template workspace for remote diagnostics and repair of macOS computers over bui
 
     # --- SysAdmin\Linux ---
     $lin_rules = @'
-# Template Rules: Remote Linux SysAdmin (SSH + Bash)
+# Template Rules: Remote Linux SysAdmin (Dual-Mode: PuTTY/Plink or OpenSSH + Bash)
 
 ## Connection & Discovery
-- Read `../inventory.md` first to verify the Linux target SSH alias, distro, and risk tier.
-- Connect via native OpenSSH (`ssh <alias> "<cmd>"`). Never launch interactive tools (`top`, `htop`, `tail -f`, `less`, `vim`, `nano`).
+- **Temporary Client Machines (Zero-Key Mode):** Launch `connect_linux.ps1` from a non-elevated terminal to open a shared PuTTY session (`C:\Development\AI\AI Agents\AI Primer Agent\PuTTY\putty.exe` + `plink.exe -ssh -share -batch -T -noagent`). Wrap remote commands in SINGLE quotes (and prefix `MSYS_NO_PATHCONV=1` in Git Bash). Do NOT edit `~/.ssh/config`, `inventory.md`, or install SSH keys on temporary targets.
+- **Managed / Repeatable Hosts (Key-Based OpenSSH):** Read `../inventory.md` first to verify the Linux target SSH alias, distro, and risk tier. Connect via native OpenSSH (`ssh <alias> "<cmd>"`).
+- Never launch interactive tools (`top`, `htop`, `tail -f`, `less`, `vim`, `nano`).
 
 ## Strict Safety & Two-Phase Repair
 - Start with read-only diagnostics (`uname -a`, `uptime`, `df -h`, `free -h`, `systemctl --failed`, `journalctl -p err -n 50 --no-pager`, `docker ps`).
@@ -494,12 +494,16 @@ Template workspace for remote diagnostics and repair of macOS computers over bui
     $lin_readme = @'
 # SysAdmin - Linux Targets
 
-Template workspace for remote diagnostics and repair of Linux servers, workstations, and SBCs (Manjaro, Debian/Ubuntu, Proxmox, Raspberry Pi, Jetson) over OpenSSH + Bash.
+Template workspace for remote diagnostics and repair of Linux servers, workstations, and SBCs (Manjaro, Debian/Ubuntu, Proxmox, Raspberry Pi, Jetson).
+
+## Modes
+1. **Temporary Targets (Zero-Key PuTTY/Plink):** Run `connect_linux.ps1` from a non-elevated terminal (uses `C:\Development\AI\AI Agents\AI Primer Agent\PuTTY\putty.exe` and `plink.exe`).
+2. **Managed Hosts (Key-Based OpenSSH):** Register alias in `%USERPROFILE%\.ssh\config` and `../inventory.md`.
 
 ## Target Quick Reference (On Linux Target)
 - Turn SSH ON  : `sudo systemctl start ssh` (or `sshd` on Arch/Manjaro/RHEL)
 - Turn SSH OFF : `sudo systemctl stop ssh` (or `sshd`)
-- Key file     : `~/.ssh/authorized_keys` (`chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys`)
+- Key file (managed hosts only): `~/.ssh/authorized_keys` (`chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys`)
 '@
 
     Write-TemplateFileIfMissing -FilePath (Join-Path $lin_dir ".clinerules") -Content $lin_rules -Label "SysAdmin\Linux .clinerules" | Out-Null
@@ -513,7 +517,7 @@ function Ensure-WorkspaceTemplates {
     )
 
     $excel_vba_dir = Join-Path $DevRoot "Excel_VBA"
-    $sysadmin_dir    = Join-Path $DevRoot "SysAdmin"
+    $sysadmin_dir    = Join-Path $IdeToolsRoot "SysAdmin"
     $netbeans_dir  = Join-Path $IdeToolsRoot "NetBeans"
     $thonny_dir    = Join-Path $IdeToolsRoot "Thonny"
 
@@ -553,7 +557,7 @@ Root directory for Excel VBA projects managed with Portable VSCodium, Cline, and
 ## Creating a New Project
 Run Deployment 3 to scaffold a project subfolder (`src/`, `Backups/`, `Tasks/`, `vba-config.toml`, `scripts/backup_workbook.ps1`, `.clineignore`, `.clinerules`):
 
-    C:\Development\AI\AI Agents\AI Primer Agent\AI_Dev_Setup.ps1 -Mode Deployment3
+    C:\Development\AI\AI Agents\AI Primer Agent\Scripts\AI_Dev_Setup.ps1 -Mode Deployment3
 
 ## One-Time Excel Prerequisite
 In Excel: **File -> Options -> Trust Center -> Trust Center Settings -> Macro Settings** -> enable **Trust access to the VBA project object model**, then verify with `excel-vba check`.
@@ -637,10 +641,10 @@ function Test-WorkspaceTemplatesReady {
 
     $template_dirs = @(
         (Join-Path $DevRoot "Excel_VBA"),
-        (Join-Path $DevRoot "SysAdmin\Wordpress"),
-        (Join-Path $DevRoot "SysAdmin\Windows"),
-        (Join-Path $DevRoot "SysAdmin\MacOS"),
-        (Join-Path $DevRoot "SysAdmin\Linux"),
+        (Join-Path $IdeToolsRoot "SysAdmin\Wordpress"),
+        (Join-Path $IdeToolsRoot "SysAdmin\Windows"),
+        (Join-Path $IdeToolsRoot "SysAdmin\MacOS"),
+        (Join-Path $IdeToolsRoot "SysAdmin\Linux"),
         (Join-Path $IdeToolsRoot "NetBeans"),
         (Join-Path $IdeToolsRoot "Thonny")
     )
@@ -2603,6 +2607,10 @@ function Invoke-IdeSuiteWorkflow {
     $tpl_check = Test-WorkspaceTemplatesReady -DevRoot $dev_root -IdeToolsRoot $IdeToolsRoot
     $failures += Write-CheckResult -Passed $tpl_check.Passed -Name "Workspace Templates" -Detail $tpl_check.Detail
 
+    $putty_dir = Join-Path $IdeToolsRoot "PuTTY"
+    $putty_ok  = (Test-Path -Path (Join-Path $putty_dir "putty.exe")) -and (Test-Path -Path (Join-Path $putty_dir "plink.exe"))
+    $failures += Write-CheckResult -Passed $putty_ok -Name "Portable PuTTY & Plink" -Detail $(if ($putty_ok) { "$putty_dir (putty.exe & plink.exe verified)" } else { "Missing putty.exe or plink.exe in $putty_dir" })
+
     if ($failures -gt 0) {
         throw "Shared Core Portable IDE Suite finished with $failures failed verification check(s)."
     }
@@ -3258,7 +3266,9 @@ function Invoke-Deployment2SysAdmin {
 
     Write-Host "`n=== Deployment 2: Remote Diagnostics & Repair (SSH + PowerShell/Bash) ===" -ForegroundColor Cyan
 
-    $ops_root = Read-ConfirmedValue -PromptLabel "SysAdmin workspace folder" -DefaultValue "C:\Development\SysAdmin"
+    $default_ops_root = Join-Path $IdeToolsRoot "SysAdmin"
+
+    $ops_root = Read-ConfirmedValue -PromptLabel "SysAdmin workspace folder" -DefaultValue $default_ops_root
 
     $tasks_dir   = Join-Path $ops_root "Tasks"
     $bin_dir     = Join-Path $ops_root "bin"
@@ -3402,20 +3412,19 @@ Update this table with your SSH aliases from `%USERPROFILE%\.ssh\config`. Cline 
 
     $rules_path = Join-Path $ops_root ".clinerules"
     $rules_text = @'
-# Deployment 2: Remote Diagnostics & Repair Rules (Managed by AI_Dev_Setup.ps1)
+# Deployment 2: Remote Diagnostics & Repair Rules (Dual-Mode: PuTTY/Plink + OpenSSH)
 
 ## Control Plane & Host Discovery
-- Read `inventory.md` first to confirm the target's SSH alias, OS (`Linux`, `macOS`, `Windows`), shell, and risk tier before running any command.
-- Connect using native OpenSSH via Git Bash (`ssh <alias> "<cmd>"`).
-- For multi-line PowerShell or commands containing `$variables`/quotes on Windows targets, ALWAYS use `./bin/win-ssh.sh <alias> '<powershell>'` to avoid shell-escaping corruption.
+- **Temporary Client Machines (Zero-Key Mode):** Launch the OS pre-flight script (`MacOS\connect_macos_v2.ps1`, `Linux\connect_linux.ps1`, or `Windows\connect_windows.ps1`) from a non-elevated terminal to open a shared PuTTY session using `C:\Development\AI\AI Agents\AI Primer Agent\PuTTY\putty.exe` and `plink.exe`. Execute Unix commands with `plink.exe -ssh -share -batch -T -noagent` (single-quoted remote commands, `MSYS_NO_PATHCONV=1` in Git Bash) and Windows PowerShell via `Windows\win-plink.ps1` (UTF-16LE Base64). Do NOT edit `%USERPROFILE%\.ssh\config`, `inventory.md`, or install SSH keys on temporary client machines.
+- **Managed / Repeatable Hosts (Key-Based OpenSSH):** Read `inventory.md` first to confirm the target's SSH alias, OS (`Linux`, `macOS`, `Windows`), shell, and risk tier before running any command. Connect using native OpenSSH (`ssh <alias> "<cmd>"`), and use `./bin/win-ssh.sh <alias> '<powershell>'` for Windows PowerShell.
 
 ## Strict Safety & Two-Phase Repair
 - **Read-Only First:** Always start with non-mutating diagnostic commands. Summarize the root cause, proposed repair command, and rollback step BEFORE requesting approval for any mutating command (editing configs, restarting services, modifying registry/firewall rules).
-- **Never Run Interactive Programs:** Never execute `top`, `htop`, `tail -f`, `less`, `vim`, `nano`, or bare `ssh <alias>` without a terminating remote command.
-- **On-Demand Target Security:** Targets keep SSH stopped when idle. If `ssh` returns `Connection refused` or times out in 10 seconds, report that SSH is turned off (or USB link is unplugged) and wait for the user to enable it. Offer to stop `sshd` at the end of a Windows/Linux repair session when appropriate.
+- **Never Run Interactive Programs:** Never execute `top`, `htop`, `tail -f`, `less`, `vim`, `nano`, or bare `ssh`/`plink` without a terminating remote command. On macOS `zsh`, invoke `/usr/bin/log` (never bare `log`, which is a `zsh` builtin).
+- **On-Demand Target Security:** Targets keep SSH stopped when idle. If connection fails, report that SSH is turned off and wait for the user to enable it. Offer to turn SSH / Remote Login (and Remote Login Full Disk Access on macOS) OFF when finished.
 
 ## Token & Context Discipline
-- **Truncate at the Source:** Cap every remote command's output BEFORE it crosses SSH (e.g., `| tail -n 60`, `journalctl -n 50 --no-pager`, `Get-WinEvent -MaxEvents 25`, `Select-Object -First 30`). Never dump entire log files.
+- **Truncate at the Source:** Cap every remote command's output BEFORE it crosses SSH/Plink (e.g., `| tail -n 60`, `journalctl -n 50 --no-pager`, `Get-WinEvent -MaxEvents 25`, `Select-Object -First 30`). Never dump entire log files.
 
 ## Task Documentation & Logging (Mandatory)
 - Every diagnostic or repair session MUST be logged under `Tasks/<Meaningful Task Name>/YYYY-MM-DD - <Meaningful Task Name>.md`.
@@ -3423,10 +3432,9 @@ Update this table with your SSH aliases from `%USERPROFILE%\.ssh\config`. Cline 
 - Only read or write files inside the *current* task's subfolder. Do not scan unrelated historical folders under `Tasks/`.
 '@
 
-    Write-Utf8NoBom -FilePath $rules_path -Content $rules_text
-    Write-Host "  Updated SysAdmin .clinerules & .clineignore in: $ops_root" -ForegroundColor Green
+    Write-TemplateFileIfMissing -FilePath $rules_path -Content $rules_text -Label "SysAdmin .clinerules" | Out-Null
 
-    Write-Host "`n[D2 5/5] Verifying Deployment 2 (Remote SSH SysAdmin)..." -ForegroundColor Cyan
+    Write-Host "`n[D2 5/5] Verifying Deployment 2 (Remote SSH & PuTTY/Plink SysAdmin)..." -ForegroundColor Cyan
 
     $failures = 0
 
@@ -3435,6 +3443,16 @@ Update this table with your SSH aliases from `%USERPROFILE%\.ssh\config`. Cline 
 
     $cfg_ok = (Test-Path -Path $ssh_config) -and ((Get-Content -Path $ssh_config -Raw) -match "BatchMode yes")
     $failures += Write-CheckResult -Passed $cfg_ok -Name "OpenSSH Config" -Detail $(if ($cfg_ok) { "$ssh_config (BatchMode yes, ConnectTimeout 10)" } else { "Missing fail-fast settings" })
+
+    $putty_dir = Join-Path $IdeToolsRoot "PuTTY"
+    $putty_ok  = (Test-Path -Path (Join-Path $putty_dir "putty.exe")) -and (Test-Path -Path (Join-Path $putty_dir "plink.exe"))
+    $failures += Write-CheckResult -Passed $putty_ok -Name "Portable PuTTY & Plink" -Detail $(if ($putty_ok) { "$putty_dir (putty.exe & plink.exe verified)" } else { "Missing putty.exe or plink.exe in $putty_dir" })
+
+    $mac_preflight_ok = (Test-Path -Path (Join-Path $ops_root "MacOS\connect_macos_v2.ps1")) -or (Test-Path -Path (Join-Path $ops_root "MacOS\connect_macos.ps1"))
+    $lin_preflight_ok = Test-Path -Path (Join-Path $ops_root "Linux\connect_linux.ps1")
+    $win_preflight_ok = (Test-Path -Path (Join-Path $ops_root "Windows\connect_windows.ps1")) -and (Test-Path -Path (Join-Path $ops_root "Windows\win-plink.ps1"))
+    $preflight_ok     = $mac_preflight_ok -and $lin_preflight_ok -and $win_preflight_ok
+    $failures += Write-CheckResult -Passed $preflight_ok -Name "Zero-Key Pre-Flight Scripts" -Detail $(if ($preflight_ok) { "MacOS, Linux & Windows PuTTY/Plink scripts verified" } else { "Missing one or more connect_*.ps1 / win-plink.ps1 scripts under $ops_root" })
 
     $ws_ok = (Test-Path -Path $inventory_path) -and (Test-Path -Path $win_ssh_path) -and (Test-Path -Path $rules_path) -and (Test-Path -Path $tasks_dir)
     $failures += Write-CheckResult -Passed $ws_ok -Name "SysAdmin Workspace" -Detail $(if ($ws_ok) { "$ops_root (inventory.md, bin/win-ssh.sh, .clinerules, Tasks/, OS templates)" } else { "Missing SysAdmin files" })

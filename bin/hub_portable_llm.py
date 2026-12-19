@@ -1228,25 +1228,128 @@ def is_portable_llm_ready(portable_root: Path, port: int | None = None, timeout:
     return False
 
 
+def _win32_find_pids_by_exe(exe_path: Path) -> list[int]:
+    """Return running PIDs whose full executable image path matches exe_path (pure Win32 ctypes)."""
+    if not IS_WINDOWS:
+        return []
+    try:
+        target_full = os.path.normcase(os.path.normpath(str(exe_path.resolve())))
+        target_name = os.path.normcase(exe_path.name)
+    except Exception:
+        return []
+    if not target_name:
+        return []
+    k32 = ctypes.windll.kernel32
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32), ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_uint32), ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32), ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32), ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = ctypes.c_int
+    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.restype = ctypes.c_int
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+    k32.QueryFullProcessImageNameW.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return []
+    hits: list[int] = []
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            if os.path.normcase(pe.szExeFile) == target_name:
+                pid = int(pe.th32ProcessID)
+                h = k32.OpenProcess(0x1000, 0, pid)
+                if h:
+                    try:
+                        buf = ctypes.create_unicode_buffer(1024)
+                        size = ctypes.c_uint32(len(buf))
+                        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                            if os.path.normcase(os.path.normpath(buf.value)) == target_full:
+                                hits.append(pid)
+                    finally:
+                        k32.CloseHandle(h)
+            ok = k32.Process32NextW(snap, ctypes.byref(pe))
+    except Exception:
+        pass
+    finally:
+        k32.CloseHandle(snap)
+    return sorted(set(hits))
+
+
+def _win32_terminate_pid(pid: int, wait_ms: int = 3000) -> bool:
+    """Force-terminate a Windows process directly via Win32 TerminateProcess (zero subprocess dependency)."""
+    if not IS_WINDOWS or int(pid or 0) <= 0:
+        return False
+    if not _hp._is_pid_alive(int(pid)):
+        return True
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateProcess.restype = ctypes.c_int
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    h = k32.OpenProcess(0x0001 | 0x00100000, 0, int(pid))
+    if not h:
+        return not _hp._is_pid_alive(int(pid))
+    try:
+        k32.TerminateProcess(h, 1)
+        k32.WaitForSingleObject(h, int(wait_ms))
+    finally:
+        k32.CloseHandle(h)
+    return not _hp._is_pid_alive(int(pid))
+
+
 def is_portable_llm_process_alive(portable_root: Path) -> bool:
     """Return True if the PID stored in LocalLLM\\server.pid is still alive."""
     pid = _read_pid(Path(portable_root))
-    if pid <= 0:
-        return False
+    return bool(pid > 0 and _hp._is_pid_alive(pid))
+
+
+def find_managed_llama_pids(portable_root: Path, port: int | None = None) -> list[int]:
+    """Find running PIDs belonging to this workspace's managed LocalLLM (llama-server.exe)."""
+    root = Path(portable_root)
+    pids: set[int] = set()
+    pid = _read_pid(root)
+    if pid > 0 and _hp._is_pid_alive(pid):
+        pids.add(pid)
     if IS_WINDOWS:
-        try:
-            res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                capture_output=True, text=True, timeout=4, creationflags=_NO_WIN,
-            )
-            return str(pid) in (res.stdout or "")
-        except Exception:
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+        exe_pids = _win32_find_pids_by_exe(llama_server_exe(root))
+        if exe_pids:
+            if port is None or _test_tcp("127.0.0.1", int(port), timeout=0.35):
+                pids.update(exe_pids)
+            else:
+                try:
+                    man_port = int(load_manifest(root).get("port") or 0)
+                except Exception:
+                    man_port = 0
+                if man_port and man_port == int(port):
+                    pids.update(exe_pids)
+    return sorted(pids)
+
+
+def is_managed_portable_llm_running(portable_root: Path, port: int | None = None) -> bool:
+    """Return True when this workspace's managed LocalLLM llama-server process is currently running."""
+    return bool(find_managed_llama_pids(portable_root, port=port))
 
 
 _LLAMA_FLAGS_CACHE: dict[str, set[str]] = {}
@@ -1259,19 +1362,26 @@ def _detect_llama_server_flags(exe: Path) -> set[str]:
     if key in _LLAMA_FLAGS_CACHE:
         return _LLAMA_FLAGS_CACHE[key]
     supported: set[str] = set()
+    ok_probe = False
     try:
-        res = subprocess.run(
-            [str(exe), "--help"],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore",
-            timeout=6, creationflags=_NO_WIN,
-        )
+        sub_env = _hp.clean_subprocess_env()
+        with _hp.isolated_child_dll_dir():
+            res = subprocess.run(
+                [str(exe), "--help"],
+                cwd=str(exe.parent),
+                env=sub_env,
+                capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                timeout=10, creationflags=_NO_WIN,
+            )
         txt = (res.stdout or "") + "\n" + (res.stderr or "")
+        ok_probe = (res.returncode == 0 and len(txt) > 200)
         for flag in ("--flash-attn", "--cache-type-k", "--cache-type-v", "--fit", "--no-reasoning-preserve", "--models-preset"):
             if flag in txt:
                 supported.add(flag)
     except Exception:
         pass
-    _LLAMA_FLAGS_CACHE[key] = supported
+    if supported or ok_probe:
+        _LLAMA_FLAGS_CACHE[key] = supported
     return supported
 
 
@@ -1561,6 +1671,7 @@ def start_portable_llm(
     port: int | None = None,
     ctx_size: int | None = None,
     gpu_device: str | None = None,
+    on_spawned: Callable[[], None] | None = None,
 ) -> str:
     """Start portable llama-server silently bound to 127.0.0.1 with --jinja tool-calling and selected GPU."""
     root = Path(portable_root)
@@ -1685,6 +1796,11 @@ def start_portable_llm(
         log_fh.close()
 
     pid_file_path(root).write_text(str(proc.pid), encoding="utf-8")
+    if on_spawned is not None:
+        try:
+            on_spawned()
+        except Exception:
+            pass
 
     deadline = time.time() + 4.0
     while time.time() < deadline:
@@ -1706,21 +1822,30 @@ def start_portable_llm(
 def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
     """Terminate the managed LocalLLM llama-server process cleanly if running."""
     root = Path(portable_root)
-    pid = _read_pid(root)
+    sub_env = _hp.clean_subprocess_env()
+    target_pids: set[int] = set(find_managed_llama_pids(root, port=port))
+    pid_from_file = _read_pid(root)
+    if pid_from_file > 0:
+        target_pids.add(pid_from_file)
     stopped = False
-    if pid > 0:
+    for pid in sorted(target_pids):
         try:
             if IS_WINDOWS:
-                res = subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
-                )
-                stopped = res.returncode == 0
+                with _hp.isolated_child_dll_dir():
+                    res = subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        env=sub_env, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
+                    )
+                if res.returncode == 0:
+                    stopped = True
+                if _hp._is_pid_alive(pid) and _win32_terminate_pid(pid):
+                    stopped = True
             else:
                 os.kill(pid, 15)
                 stopped = True
         except Exception:
-            pass
+            if IS_WINDOWS and _win32_terminate_pid(pid):
+                stopped = True
     if IS_WINDOWS and (not stopped or (port and _test_tcp("127.0.0.1", int(port), timeout=0.35))):
         exe_str = str(llama_server_exe(root).resolve()).lower()
         port_check = (
@@ -1734,12 +1859,15 @@ def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
                 + exe_str.replace("'", "''")
                 + "')" + port_check + ") { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Output $_.ProcessId } }"
             )
-            res2 = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
-            )
-            if (res2.stdout or "").strip():
-                stopped = True
+            with _hp.isolated_child_dll_dir():
+                res2 = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
+                    env=sub_env, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
+                )
+            for ln in (res2.stdout or "").splitlines():
+                if ln.strip().isdigit():
+                    stopped = True
+                    _win32_terminate_pid(int(ln.strip()), wait_ms=1500)
         except Exception:
             pass
     if IS_WINDOWS and port and _test_tcp("127.0.0.1", int(port), timeout=0.35):
@@ -1752,12 +1880,15 @@ def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
                 "if ($p -and $p.ProcessName -like '*llama-server*') { "
                 "Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Write-Output $p.Id } }"
             )
-            res3 = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", ps_port],
-                capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
-            )
-            if (res3.stdout or "").strip():
-                stopped = True
+            with _hp.isolated_child_dll_dir():
+                res3 = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-Command", ps_port],
+                    env=sub_env, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
+                )
+            for ln in (res3.stdout or "").splitlines():
+                if ln.strip().isdigit():
+                    stopped = True
+                    _win32_terminate_pid(int(ln.strip()), wait_ms=1500)
         except Exception:
             pass
     pf = pid_file_path(root)
@@ -1765,12 +1896,15 @@ def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
         dl = time.time() + 4.0
         while time.time() < dl and _test_tcp("127.0.0.1", int(port), timeout=0.25):
             time.sleep(0.15)
-    try:
-        if pf.is_file():
-            pf.unlink()
-    except OSError:
-        pass
-    return stopped
+    pid_alive = is_portable_llm_process_alive(root)
+    port_down = (not port) or (not _test_tcp("127.0.0.1", int(port), timeout=0.25))
+    if not pid_alive:
+        try:
+            if pf.is_file():
+                pf.unlink()
+        except OSError:
+            pass
+    return bool(stopped and port_down and (not pid_alive))
 
 
 def is_portable_llm_slot(slot: dict | None, portable_root: Path | None = None) -> bool:
@@ -1870,16 +2004,22 @@ def ensure_portable_llm_running_on_startup(
         man = load_manifest(root)
         if not (model_fname or str(man.get("active_model") or "").strip() or list_downloaded_models(root)):
             return "no_model", "No GGUF model downloaded yet for LocalLLM."
-    start_fn = starter or (lambda r: start_portable_llm(r, model_filename=model_fname, port=slot_port))
+    spawn_notified = [False]
+
+    def _notify_spawned() -> None:
+        if on_spawned is not None and not spawn_notified[0]:
+            spawn_notified[0] = True
+            try:
+                on_spawned()
+            except Exception:
+                pass
+
+    start_fn = starter or (lambda r: start_portable_llm(r, model_filename=model_fname, port=slot_port, on_spawned=_notify_spawned))
     try:
         msg = str(start_fn(root) or "LocalLLM started.")
     except Exception as ex:
         return "error", f"Failed to start LocalLLM on startup: {ex}"
-    if on_spawned is not None:
-        try:
-            on_spawned()
-        except Exception:
-            pass
+    _notify_spawned()
     deadline = time.time() + max(0.0, float(wait_ready_sec))
     while time.time() < deadline:
         if stop_event is not None and stop_event.is_set():

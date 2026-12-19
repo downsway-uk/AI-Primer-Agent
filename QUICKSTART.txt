@@ -1,0 +1,42 @@
+AI Primer Agent - Quick Start Guide
+===================================
+
+Get Up & Running in 3 Steps (Windows — No Python, Git, or Admin Rights Needed)
+------------------------------------------------------------------------------
+
+1. Place AI_Primer_Agent.exe (~15.8 MB) in any writable folder where you want
+   AI Primer Agent to live (for example, D:\AI-Primer-Agent or a folder inside
+   your user profile).
+
+2. Double-click AI_Primer_Agent.exe to launch the built-in First-Run Setup:
+   - Downloads required open-source core tools (Python, Node.js, Git,
+     GitHub CLI, and Cline) into that folder's Software\ subfolder without
+     modifying Windows system settings or requiring Administrator rights.
+   - Auto-detects running localhost / LAN LLM servers, or lets you deploy
+     LocalLLM (llama.cpp) and download a GGUF model from Hugging Face / direct
+     URL, or connect a Cloud API key (encrypted via Windows DPAPI) as LLM 1.
+
+3. Click Save LLM 1 & Launch AI Primer Agent:
+   - Initializes your execution folder as your default IT Services project
+     (automatically ignoring Software\, Data\, LocalLLM\, Logs\, and binaries).
+   - Opens directly into the Embedded Cline Console in Plan mode (Green),
+     where you can switch to Act mode (Amber), start/stop LocalLLM, open
+     Project Explorer, add LLM 2 / LLM 3, or open any project folder anytime.
+
+Workspace Layout & Useful Scripts
+---------------------------------
+- AI_Primer_Agent.exe            : Single portable executable (built-in setup)
+- QUICKSTART.txt / README.md     : Quick start guide & full project overview
+- Scripts\                       : Workspace PowerShell & batch helpers
+    Scripts\build_exe.ps1        : Rebuild AI_Primer_Agent.exe into root
+    Scripts\sync_to_github.ps1   : Sync clean source & audit before GitHub push
+    Scripts\relocate_suite.ps1   : Refresh paths if the portable folder moves
+    Scripts\build_full_bundle.ps1 -OfflineBundle : Optional air-gapped archive
+
+License & Disclaimer
+--------------------
+Free and open-source software licensed under the MIT License (see LICENSE).
+Provided "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, and with
+ZERO LIABILITY to the fullest extent permitted by applicable law. Users bear
+sole responsibility for reviewing AI-generated code/commands and maintaining
+reliable backups before executing any actions.

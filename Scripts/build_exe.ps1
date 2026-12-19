@@ -1,9 +1,7 @@
 <#
 .SYNOPSIS
     Compiles AI Primer Agent into a single portable Windows executable
-    (Releases\AI_Primer_Agent.exe) and automatically rebuilds the paired
-    lightweight online portable setup (Releases\AI_Primer_Agent_Setup.exe)
-    unless -SkipSuite is set.
+    (AI_Primer_Agent.exe) directly in the workspace root.
 #>
 param(
     [string]$WorkspaceRoot = "",
@@ -40,14 +38,20 @@ function Resolve-BuilderPython {
     throw "No Python interpreter with venv support found. Install portable Thonny first."
 }
 
+$script_dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
 $root_dir = if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
-    Split-Path -Parent $MyInvocation.MyCommand.Path
+    if ((Split-Path -Leaf $script_dir) -ieq "Scripts") {
+        Split-Path -Parent $script_dir
+    } else {
+        $script_dir
+    }
 } else {
     $WorkspaceRoot
 }
 
 $out_dir = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    Join-Path $root_dir "Releases"
+    $root_dir
 } else {
     $OutputDir
 }
@@ -222,9 +226,10 @@ $data_pairs = @(
     "$(Join-Path $bin_dir 'hub_web_search.py');bin",
     "$(Join-Path $bin_dir 'hub_docs_mcp.py');bin",
     "$(Join-Path $bin_dir 'regression_cases.json');bin",
-    "$(Join-Path $root_dir 'relocate_suite.ps1');.",
+    "$(Join-Path $root_dir 'Scripts\relocate_suite.ps1');Scripts",
     "$(Join-Path $root_dir 'LICENSE');.",
     "$(Join-Path $root_dir 'README.md');.",
+    "$(Join-Path $root_dir 'QUICKSTART.txt');.",
     "$(Join-Path $sysadmin_bin 'sysadmin-run.ps1');SysAdmin\bin",
     "$(Join-Path $sysadmin_bin 'sysadmin_backend.py');SysAdmin\bin",
     "$(Join-Path $sysadmin_bin 'sysadmin_installer.py');SysAdmin\bin",
@@ -288,7 +293,7 @@ foreach ($tb in $targets_to_build) {
 
     $pi_args += $tb.Entry
 
-    Write-Host "[*] Compiling Releases\$($tb.Name).exe ($($tb.Ed) Edition) with PyInstaller..." -ForegroundColor Cyan
+    Write-Host "[*] Compiling $out_dir\$($tb.Name).exe ($($tb.Ed) Edition) with PyInstaller..." -ForegroundColor Cyan
     & $venv_py @pi_args
 
     if ($LASTEXITCODE -ne 0) {
@@ -362,13 +367,13 @@ if (Test-Path -LiteralPath $legacy_setup) {
 $root_exe = Join-Path $root_dir "AI_Primer_Agent.exe"
 $built_exe = Join-Path $out_dir "AI_Primer_Agent.exe"
 
-if (Test-Path -LiteralPath $built_exe) {
+if ((Test-Path -LiteralPath $built_exe) -and ($built_exe -ine $root_exe)) {
     Copy-Item -LiteralPath $built_exe -Destination $root_exe -Force
     Write-Host "[PASS] Synced single unified $built_exe -> $root_exe." -ForegroundColor Green
 }
 
 if (-not $SkipSuite) {
-    Write-Host "[*] Note: First-run setup is now built directly into AI_Primer_Agent.exe (run build_full_bundle.ps1 -OfflineBundle only if an air-gapped offline archive is needed)." -ForegroundColor Cyan
+    Write-Host "[*] Note: First-run setup is now built directly into AI_Primer_Agent.exe (run Scripts\build_full_bundle.ps1 -OfflineBundle only if an air-gapped offline archive is needed)." -ForegroundColor Cyan
 }
 
 

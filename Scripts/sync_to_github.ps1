@@ -13,8 +13,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$script_dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
 $src_root = if ([string]::IsNullOrWhiteSpace($SourceDir)) {
-    Split-Path -Parent $MyInvocation.MyCommand.Path
+    if ((Split-Path -Leaf $script_dir) -ieq "Scripts") {
+        Split-Path -Parent $script_dir
+    } else {
+        $script_dir
+    }
 } else {
     $SourceDir
 }

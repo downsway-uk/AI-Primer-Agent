@@ -20,14 +20,20 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$hub_py     = Join-Path $PSScriptRoot "bin\dev_hub.py"
-$run_ps1    = Join-Path $PSScriptRoot "SysAdmin\bin\sysadmin-run.ps1"
-$backend_py = Join-Path $PSScriptRoot "SysAdmin\bin\sysadmin_backend.py"
+$root_dir = if ((Split-Path -Leaf $PSScriptRoot) -ieq "Scripts") {
+    Split-Path -Parent $PSScriptRoot
+} else {
+    $PSScriptRoot
+}
+
+$hub_py     = Join-Path $root_dir "bin\dev_hub.py"
+$run_ps1    = Join-Path $root_dir "SysAdmin\bin\sysadmin-run.ps1"
+$backend_py = Join-Path $root_dir "SysAdmin\bin\sysadmin_backend.py"
 
 function Find-PythonExe {
     $candidates = @(
-        (Join-Path $PSScriptRoot "Software\Thonny\python.exe"),
-        (Join-Path $PSScriptRoot "Thonny\python.exe"),
+        (Join-Path $root_dir "Software\Thonny\python.exe"),
+        (Join-Path $root_dir "Thonny\python.exe"),
         (Get-Command py.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
         (Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
     )

@@ -1,0 +1,10 @@
+{
+  "name": "2026-12-19 - Declutter Root Folder (Scripts & No Releases)",
+  "project": "AI Primer Agent",
+  "status": "Completed",
+  "item_type": "Enhancement",
+  "priority": "Medium",
+  "created_at": "2026-12-19",
+  "updated_at": "2026-12-19",
+  "summary": "Moved all root scripts (*.ps1, *.bat) into Scripts\\, removed Releases\\, kept AI_Primer_Agent.exe and ReadMe.txt at root, and updated all scripts, Python modules, GitHub sync, docs, and tests (15/15 PASS)."
+}

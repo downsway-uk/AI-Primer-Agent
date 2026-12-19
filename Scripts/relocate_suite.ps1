@@ -8,7 +8,14 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
-$suite_root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script_dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+$suite_root = if ((Split-Path -Leaf $script_dir) -ieq "Scripts") {
+    Split-Path -Parent $script_dir
+} else {
+    $script_dir
+}
+
 $stamp_file = Join-Path $suite_root ".suite_root.txt"
 
 $prev_root = if (Test-Path -LiteralPath $stamp_file) {

@@ -19,13 +19,13 @@
 > - **Detailed Specifications (`SPEC-01`–`SPEC-52`):** [`Specifications.md`](Specifications.md)
 > - **Automated Testing & Release Checklist (`TEST-01`–`TEST-15`):** [`Testing.md`](Testing.md)
 > - **Portable Windows Download (Single Executable — Built-In First-Run Setup):**
->   - **[Download `AI_Primer_Agent.exe` (~15.8 MB)](Releases/AI_Primer_Agent.exe?raw=1)**
+>   - **[Download `AI_Primer_Agent.exe` (~15.8 MB)](AI_Primer_Agent.exe?raw=1)**
 
 ---
 
 ## Get Up & Running in 3 Steps (Windows — No Python, Git, or Admin Rights Needed)
 
-1. **Download One File:** Click **[`AI_Primer_Agent.exe`](Releases/AI_Primer_Agent.exe?raw=1)** (~15.8 MB) and save it into any folder where you want AI Primer Agent to live (for example, `D:\AI-Primer-Agent` or a folder in your user profile).
+1. **Download One File:** Click **[`AI_Primer_Agent.exe`](AI_Primer_Agent.exe?raw=1)** (~15.8 MB) and save it into any folder where you want AI Primer Agent to live (for example, `D:\AI-Primer-Agent` or a folder in your user profile).
 2. **Run First-Time Setup Automatically:** Double-click **`AI_Primer_Agent.exe`**. On first run, it automatically opens its built-in setup screen targeting that folder:
    - Downloads the free open-source core tools it needs (Python, Node.js, Git, GitHub CLI, and Cline) into a self-contained `Software\` subfolder — no Windows system changes or Administrator rights required.
    - Automatically scans your PC and local network for any running AI (LLM) servers, or lets you deploy a local AI server and download a model from Hugging Face (or connect a Cloud API key) as **`LLM 1`**.
@@ -41,14 +41,14 @@
 ```
 
 ### Build the Portable Windows Executable
-Builds and smoke-tests the single unified `Releases\AI_Primer_Agent.exe` (with built-in first-run setup):
+Builds and smoke-tests the single unified `AI_Primer_Agent.exe` directly in the workspace root (with built-in first-run setup):
 ```powershell
-& '.\build_exe.ps1'
+& '.\Scripts\build_exe.ps1'
 ```
 
 ### Sync Clean Source to a GitHub Desktop Folder
 ```powershell
-& '.\sync_to_github.ps1' -OpenDesktop
+& '.\Scripts\sync_to_github.ps1' -OpenDesktop
 ```
 
 ### Run the Automated Verification Tests
