@@ -225,13 +225,22 @@ def stage_core_suite_files(
         shutil.copy2(exe_src, exe_dst)
         log(f"  [+] Installed {exe_dst.name} ({exe_dst.stat().st_size / 1048576:.1f} MB)")
 
-    # 2. Extract Projects\Templates, Skills, SysAdmin & runtime MCP helper scripts
-    tpl_src = bundle / "Projects" / "Templates"
-    if not tpl_src.is_dir():
-        tpl_src = app_src / "Projects" / "Templates"
-    if tpl_src.is_dir():
-        n_t = _copy_tree_non_destructive(tpl_src, dst / "Projects" / "Templates", overwrite=True)
-        log(f"  [+] Staged Projects\\Templates ({n_t} file(s))")
+    # 2. Extract Templates, Skills, SysAdmin & runtime MCP helper scripts
+    tpl_src = next(
+        (
+            cand for cand in (
+                bundle / "Templates",
+                app_src / "Templates",
+                bundle / "Projects" / "Templates",
+                app_src / "Projects" / "Templates",
+            )
+            if cand.is_dir()
+        ),
+        None,
+    )
+    if tpl_src is not None:
+        n_t = _copy_tree_non_destructive(tpl_src, dst / "Templates", overwrite=True)
+        log(f"  [+] Staged Templates ({n_t} file(s))")
 
     sk_src = bundle / "Skills"
     if not sk_src.is_dir():

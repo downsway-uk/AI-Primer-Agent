@@ -51,7 +51,8 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   LocalLLM\                     # Bundled llama-server.exe (b13331+), models\*.gguf, models_preset.ini, ddg_mcp\
   Software\                     # 11 bundled 3rd-party tools (Cline, DebugTools, ExcelCLI, Git, GitHubCLI, NodeJS, OpenSSH, Python, Thonny, WP-CLI, XAMPP)
   Skills\                       # 26 open-standard Agent Skills + MANIFEST.md (incl. cross-os-target-admin & github-repo-ops)
-  Projects\                     # Active Projects (with Junctions/Symlinks for external projects) + Templates\ (_Common + 8 Project Types)
+  Templates\                    # Shared _Common + 8 Project Type template packs
+  Projects\                     # Active Projects (with Junctions/Symlinks for external projects)
   SysAdmin\                     # Core IT Services scripts (Windows WinRM/RDP, macOS/Linux OpenSSH DPAPI, Wordpress, bin\)
   Logs\                         # Mirrored datetime-stamped cline_*.log & sanitized errors.jsonl
   Releases\                     # Paired AI_Primer_Agent.exe + AI_Primer_Agent_Setup.exe + LICENSE + README.txt
@@ -571,7 +572,7 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   - `scan_spurious_artifacts()` scans the chosen project folder root during `InlineOpenCreateProjectForm` / `create_project()` and detects pre-existing non-code distractions (past AI transcripts `Cline_History*.txt`, `.docx`/`.pdf`/`.pptx`/`.lnk`/`.exe`/`.zip` binaries, stray root `.txt`/`.md` notes, and stale/venv/build folders such as `gui--/`, `.build_venv/`, `Releases/`).
   - `InlineOpenCreateProjectForm` presents detected items as pre-checked exclusion checkboxes (so users can uncheck any file they want Cline to read) plus an optional unchecked `"Also move checked reference docs (.docx/.pdf/.txt/.md) into docs\reference\"` toggle (`organize_reference_artifacts()`).
   - `sync_project_ignore_files()` writes **`.clineignore`**, **`.gitignore`**, and **`.ignore`** in sync (preserving user edits via fenced `# HUB:AUTO_IGNORE:START/END` blocks) so ripgrep/`search_codebase`, Git, and Cline all skip virtualenvs, transcripts, binaries, secrets, and flagged root clutter from Day 1.
-- **Lean Platform-Scoped `.clinerules` & `## Quick State` Templates (`Projects\Templates\*`, `bin\hub_projects.py`):**
+- **Lean Platform-Scoped `.clinerules` & `## Quick State` Templates (`Templates\*`, `bin\hub_projects.py`):**
   - Updates all 8 platform `Project.md` templates and `render_project_md()` to include a compact `## Quick State` section at the top, remove legacy `Ai Agent Assistant` branding and leaked Hub SQLite `hub.db` rules, clarify `HUB:LLM` as Hub coding slots, and preserve customized `Description:` values on `sync_project_md()`.
   - Replaces bulk-reading all 4 docs (~30 KB) with *"Read `Project.md` (`## Quick State`) first; open `Specifications.md`, `Testing.md`, or `task_packs.json` only when needed"*, clarifies Task notes (`Tasks\<Task>\`) vs. application source folders, and scopes `render_cross_os_rules_block()` strictly to the project's active platform(s) (~8–10 lines instead of 25).
 - **Chunked KV-Cache Sticky Auto-Compactor, Context-Aware Secret Guard & Local Tool Pruning (`bin\hub_auto_router.py`, `bin\hub_router_guards.py`):**

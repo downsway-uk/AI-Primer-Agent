@@ -8,7 +8,7 @@
 
 ## Vision (Option 1 — Docker Web Edition)
 
-Package **AI Primer Agent** as a portable, cross-platform **Linux Docker container** exposing a responsive **Browser Web UI + `xterm.js` WebSocket Terminal** while reusing ~80% of the existing Python backend (`bin/hub_auto_router.py`, `bin/hub_db.py`, `bin/hub_github.py`, `bin/hub_playbooks.py`, `bin/hub_projects.py`, `bin/hub_skills.py`, `bin/hub_web_search.py`, `Skills/`, and `Projects/Templates/`).
+Package **AI Primer Agent** as a portable, cross-platform **Linux Docker container** exposing a responsive **Browser Web UI + `xterm.js` WebSocket Terminal** while reusing ~80% of the existing Python backend (`bin/hub_auto_router.py`, `bin/hub_db.py`, `bin/hub_github.py`, `bin/hub_playbooks.py`, `bin/hub_projects.py`, `bin/hub_skills.py`, `bin/hub_web_search.py`, `Skills/`, and `Templates/`).
 
 This enables two seamless deployment modes from a single image:
 1. **Local Workstation (Docker Desktop on Windows/macOS/Linux):** Mount local project folders (`-v C:\Development:/workspace`), connect to your local GPU LLM (`http://host.docker.internal:8080/v1`), LAN Ollama (`http://192.168.0.16:11434/v1`), and Cloud Gemini, and use **AI Primer Agent** in any browser (`http://127.0.0.1:8765`).

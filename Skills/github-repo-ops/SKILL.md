@@ -21,7 +21,7 @@ Before staging, committing, or pushing any repository:
 
 ## Workspace-to-GitHub-Desktop Sync Workflow
 When developing in a live runtime folder (e.g., `C:\Development\AI\AI Agents\AI Primer Agent`) and publishing via a clean GitHub Desktop folder (e.g., `C:\Development\GitHub\AI-Primer-Agent`):
-1. Run `.\Scripts\sync_to_github.ps1` (or click **Sync to GitHub Folder** in **Project Explorer -> Project Details**) to mirror strictly clean source code, `Scripts\`, `Skills\`, `Projects\Templates\`, root `AI_Primer_Agent.exe` / `QUICKSTART.txt`, and public docs while preserving `.git\`.
+1. Run `.\Scripts\sync_to_github.ps1` (or click **Sync to GitHub Folder** in **Project Explorer -> Project Details**) to mirror strictly clean source code, `Scripts\`, `Skills\`, `Templates\`, root `AI_Primer_Agent.exe` / `QUICKSTART.txt`, and public docs while preserving `.git\`.
 2. Run **Secret Audit** to confirm `0` secrets and `0` oversized files.
 3. Review changes in **GitHub Desktop** (or `git diff`) before committing and pushing.
 

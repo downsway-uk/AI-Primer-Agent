@@ -181,7 +181,7 @@ $utf8_nobom = New-Object System.Text.UTF8Encoding($false)
 $bin_dir    = Join-Path $root_dir "bin"
 $sysadmin_dir = Join-Path $root_dir "SysAdmin"
 $sysadmin_bin = Join-Path $sysadmin_dir "bin"
-$tpl_dir    = Join-Path $root_dir "Projects\Templates"
+$tpl_dir    = Join-Path $root_dir "Templates"
 $entry_py   = Join-Path $bin_dir "dev_hub.py"
 $work_dir   = Join-Path $build_tmp "work"
 $spec_dir   = Join-Path $build_tmp "spec"
@@ -244,7 +244,7 @@ $data_pairs = @(
     "$(Join-Path $sysadmin_dir 'MacOS\connect_macos_ssh.ps1');SysAdmin\MacOS",
     "$(Join-Path $sysadmin_dir 'Linux\connect_linux_ssh.ps1');SysAdmin\Linux",
     "$(Join-Path $root_dir 'Skills');Skills",
-    "$tpl_dir;Projects\Templates"
+    "$tpl_dir;Templates"
 )
 
 $targets_to_build = @(

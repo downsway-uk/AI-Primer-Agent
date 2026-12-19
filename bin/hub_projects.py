@@ -53,13 +53,13 @@ PLATFORM_TEMPLATE_DIRS: dict[str, str] = {
 
 
 def get_common_template_dir(templates_root: Path | None = None) -> Path:
-    """Return the shared cross-platform reusable template folder under Projects\\Templates\\_Common."""
+    """Return the shared cross-platform reusable template folder under Templates\\_Common."""
     base = templates_root or TEMPLATES_ROOT
     return base / COMMON_TEMPLATE_DIR_NAME
 
 
 def get_platform_template_dir(platform: str, templates_root: Path | None = None) -> Path:
-    """Return the disk template folder for the given Platform under Projects\\Templates\\."""
+    """Return the disk template folder for the given Platform under Templates\\."""
     base = templates_root or TEMPLATES_ROOT
     sub = PLATFORM_TEMPLATE_DIRS.get(platform, platform.replace("/", "-").strip() or "IT Services")
     return base / sub

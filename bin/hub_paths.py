@@ -295,13 +295,19 @@ def get_sysadmin_bin_dir() -> Path:
 
 
 def get_templates_root() -> Path:
-    """Return Projects\\Templates root, preferring user-editable APP_ROOT over bundled fallback."""
-    app_tpl = get_app_root() / "Projects" / "Templates"
+    """Return Templates root (<APP_ROOT>\\Templates), preferring user-editable APP_ROOT over bundled/legacy fallbacks."""
+    app_tpl = get_app_root() / "Templates"
     if (app_tpl / "_Common").is_dir():
         return app_tpl
-    bun_tpl = get_bundle_root() / "Projects" / "Templates"
-    if bun_tpl.is_dir():
+    bun_tpl = get_bundle_root() / "Templates"
+    if (bun_tpl / "_Common").is_dir() or bun_tpl.is_dir():
         return bun_tpl
+    leg_app = get_app_root() / "Projects" / "Templates"
+    if (leg_app / "_Common").is_dir():
+        return leg_app
+    leg_bun = get_bundle_root() / "Projects" / "Templates"
+    if leg_bun.is_dir():
+        return leg_bun
     return app_tpl
 
 

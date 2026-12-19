@@ -10,7 +10,7 @@
 
 ## Context Restoration Prompt
 
-High-level blueprint for containerizing **AI Primer Agent** into a cross-platform Linux Docker container (**Option 1: Docker Web Edition**) that reuses the parent project's core Python modules (`../bin/hub_auto_router.py`, `../bin/hub_db.py`, `../bin/hub_db_v3.py`, `../bin/hub_github.py`, `../bin/hub_playbooks.py`, `../bin/hub_projects.py`, `../bin/hub_skills.py`, `../bin/hub_web_search.py`, `../Skills/`, and `../Projects/Templates/`) while replacing the Windows-only Tkinter + `conhost.exe` UI with a lightweight **Browser Web UI + `xterm.js` PTY terminal**.
+High-level blueprint for containerizing **AI Primer Agent** into a cross-platform Linux Docker container (**Option 1: Docker Web Edition**) that reuses the parent project's core Python modules (`../bin/hub_auto_router.py`, `../bin/hub_db.py`, `../bin/hub_db_v3.py`, `../bin/hub_github.py`, `../bin/hub_playbooks.py`, `../bin/hub_projects.py`, `../bin/hub_skills.py`, `../bin/hub_web_search.py`, `../Skills/`, and `../Templates/`) while replacing the Windows-only Tkinter + `conhost.exe` UI with a lightweight **Browser Web UI + `xterm.js` PTY terminal**.
 
 No runtime code, `Dockerfile`, or container build exists yet — this folder captures the agreed requirements, architectural decisions, specifications, and test gates so implementation can resume cleanly at a later date.
 

@@ -1,0 +1,24 @@
+Outstanding
+===========
+
+Enhancement: I want the 'core' functionality to be enhanced to include the following:- 
+
+When a project is 'Opened', it should i) become a tab within the UI and ii) be able to connect to 'remote' 'workspaces' over Http://Https, RDP (Windows + Powershell) or SSH (non-Windows + bash). 
+
+Include support for deploying and access Open Interpreter on both the 'host' and also 'remote' 'workspaces'.
+
+Ideally, I would like the Cline 'tab' to become a 'hub' and able to 'talk' to remote 'Open Interpreter' sessions for information gathering, diagnosing/troubleshooting, configuring and deploying software/updates. 
+
+I want to keep all of this as simple as possible to start with. What do you think is the best approach?
+
+
+Fixed
+=====
+
+Error: When I use the toggle switch to 'deactivate' LocalLLM Server/Model, it incorrectly automatically turns on again after a second and becomes 'active' again.
+
+Error: When I use the 'Remove' button in the 'Project Explorer' left pane, 'removed' items incorrectly reappear when I next start the application - i.e. do not remain hidden.
+
+Ensure that user changes within the UI persist when the application is restarted by the user. 
+
+Error: Ensure the LLM 'Auto Select' functionality only offers the user 'active' (i.e. online) LLM Servers/Models. If there are no  'active' (i.e. online) LLM Servers/Models available, the application must deal with this scenario 'cleanly'

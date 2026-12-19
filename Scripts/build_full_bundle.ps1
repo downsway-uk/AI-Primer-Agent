@@ -546,7 +546,7 @@ for item in inst.CATALOG:
     }
 }
 
-Write-Host "[*] Staging self-contained empty Data\hub.db, Projects\Templates, Cline\hub_web_search.py & marker..." -ForegroundColor Cyan
+Write-Host "[*] Staging self-contained empty Data\hub.db, Templates, Cline\hub_web_search.py & marker..." -ForegroundColor Cyan
 [System.IO.File]::WriteAllText((Join-Path $stage_dir ".portable_install"), "self-contained-setup", $utf8_nobom)
 
 $ws_src = Join-Path $root_dir "bin\hub_web_search.py"
@@ -560,9 +560,9 @@ if (Test-Path -LiteralPath $docs_src) {
     Copy-Item -LiteralPath $docs_src -Destination (Join-Path $cline_st "hub_docs_mcp.py") -Force
 }
 
-$tpl_src = Join-Path $root_dir "Projects\Templates"
+$tpl_src = Join-Path $root_dir "Templates"
 if (Test-Path -LiteralPath $tpl_src) {
-    Copy-FolderFast -SourceDir $tpl_src -DestDir (Join-Path $stage_dir "Projects\Templates")
+    Copy-FolderFast -SourceDir $tpl_src -DestDir (Join-Path $stage_dir "Templates")
 }
 
 $stage_db_dir = Join-Path $stage_dir "Data"
@@ -609,9 +609,9 @@ Copy-Item -LiteralPath (Join-Path $stage_scripts "AI_Primer_Agent.bat") -Destina
 Copy-Item -LiteralPath (Join-Path $stage_dir ".portable_install") -Destination (Join-Path $out_dir ".portable_install") -Force
 New-Item -ItemType Directory -Path (Join-Path $out_dir "Data") -Force | Out-Null
 Copy-Item -LiteralPath $stage_db -Destination (Join-Path $out_dir "Data\hub.db") -Force
-if (Test-Path -LiteralPath (Join-Path $stage_dir "Projects\Templates")) {
-    New-Item -ItemType Directory -Path (Join-Path $out_dir "Projects\Templates") -Force | Out-Null
-    & robocopy.exe (Join-Path $stage_dir "Projects\Templates") (Join-Path $out_dir "Projects\Templates") /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+if (($out_dir -ine $root_dir) -and (Test-Path -LiteralPath (Join-Path $stage_dir "Templates"))) {
+    New-Item -ItemType Directory -Path (Join-Path $out_dir "Templates") -Force | Out-Null
+    & robocopy.exe (Join-Path $stage_dir "Templates") (Join-Path $out_dir "Templates") /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
 }
 
 foreach ($old_name in @("Ai_Agent_Assistant.bat", "Ai_Agent_Assistant.exe", "Ai_Agent_Assistant_Setup.exe", "Launch_Ai_Agent_Assistant.bat", "Ai_Agent_Assistant_Suite.exe", "Ai_Agent_Assistant_Pro.bat", "Ai_Agent_Assistant_Pro.exe", "Ai_Agent_Assistant_Pro_Setup.exe")) {

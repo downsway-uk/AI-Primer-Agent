@@ -291,6 +291,7 @@ def test_06_seven_project_types_it_services_and_templates() -> str:
     assert list(bk.PLATFORMS.keys()) == expected, list(bk.PLATFORMS.keys())
     assert bk.normalize_project_type("SysAdmin") == "IT Services"
     assert bk.normalize_project_type("powershell") == "PowerShell"
+    assert proj.TEMPLATES_ROOT.resolve() == (IDE_ROOT / "Templates").resolve(), proj.TEMPLATES_ROOT
     assert (proj.TEMPLATES_ROOT / "IT Services" / "Project.md").is_file()
     assert (proj.TEMPLATES_ROOT / "PowerShell" / "Project.md").is_file()
     for pf in expected:
@@ -1983,7 +1984,8 @@ def test_15_cli_smoke_test_gate() -> str:
             return True
         res1 = hsu.run_setup_install(inst_root, ["nodejs", "git", "cline"], log=lambda _m: None, installer_fn=_mock_install)
         assert (inst_root / "Data" / "hub.db").is_file() and (inst_root / "Data" / "mcp_docs_registry.json").is_file()
-        assert (inst_root / ".portable_install").is_file() and (inst_root / "Projects" / "Templates" / "_Common").is_dir()
+        assert (inst_root / ".portable_install").is_file() and (inst_root / "Templates" / "_Common").is_dir()
+        assert (inst_root / "Scripts" / "AI_Primer_Agent.bat").is_file() and (inst_root / "QUICKSTART.txt").is_file()
         assert (inst_root / "Software" / "Cline" / "data" / "settings" / "cline_mcp_settings.json").is_file()
         assert "git" in res1["failed"] and "nodejs" in res1["installed"] and "cline" in res1["installed"], res1
         # Resume run skips already-installed nodejs & cline cleanly

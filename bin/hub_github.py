@@ -403,7 +403,7 @@ def _should_copy_to_github(rel_parts: tuple[str, ...], filename: str) -> bool:
     if low_fn.startswith("ai_agent_assistant"):
         return False
     if low_parts[0] == "projects" and len(low_parts) >= 2:
-        if low_parts[1] not in ("templates", "ai primer agent"):
+        if low_parts[1] != "ai primer agent":
             return False
     return True
 
