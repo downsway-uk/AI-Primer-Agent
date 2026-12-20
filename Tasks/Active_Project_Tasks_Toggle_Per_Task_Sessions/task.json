@@ -1,0 +1,7 @@
+{
+  "title": "Active Project Full Header, LLMs/Tasks Toggle & Per-Task Cline Sessions (SPEC-55)",
+  "status": "Completed",
+  "brag": "Blue",
+  "created_at": "2026-12-19",
+  "summary": "Consolidated full Project details into Active Project header bar, removed Project: list row, added LLMs/Tasks toggle with optional Show Closed filter, and implemented portable per-Task Cline session persistence/hydration inside <Task Folder>\\cline_session\\."
+}

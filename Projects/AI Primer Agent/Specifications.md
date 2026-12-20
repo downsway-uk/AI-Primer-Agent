@@ -612,6 +612,18 @@ C:\Development\AI\AI Agents\AI Primer Agent\
 - **Programmatic Tree-Selection Guard (`bin\hub_console_setup_ui.py`):**
   - Suppresses asynchronous `<<TreeviewSelect>>` idle events queued by `refresh_hierarchy_tree()` / `select_node()` and avoids unmapping/repacking already-visible cards so Task form dropdown selections (`Status`, `Priority`, `Item Type`, `Application Area`, `UI Element`, `Template`) always persist cleanly.
 
+### SPEC-55 — Full `Active Project` Header Details, `LLMs` / `Tasks` Panel Toggle (`Show Closed`) & Per-Task Cline Session Persistence
+- **Full Project Details in `Active Project` Caption & Removal of `Project:` List Row (`bin\dev_hub.py`):**
+  - Displays `<Project Name> [<Project Type>]  |  <Project Root Folder>  |  <URL or Service:Port / Workspace>` (plus `|  Task: <Active Task Title>` when a Task is active) directly in the `Active Project` header bar alongside a compact **`Browse`** button, removing the redundant `Project:` row from `ctx_list_frame`.
+- **`LLMs` / `Tasks` Toggle with Optional `Show Closed` (`bin\dev_hub.py`):**
+  - Adds a compact **`LLMs` | `Tasks`** toggle in the `Active Project` header bar so the list pane below switches seamlessly between configured LLM Servers/Models and the active Project's Tasks (with an optional **`Show Closed`** checkbox shown only in `Tasks` mode, off by default).
+  - Each Task row displays its type, title, status LED, saved Cline session summary (`Session: N msg(s)` / `Saved Session` / `New Session`), and a **`Load` / `Resume` / `Active`** button.
+- **Portable Per-Task Cline Session History (`bin\hub_backend.py`, `bin\hub_db_v3.py`, `bin\hub_db.py`, `bin\dev_hub.py`, `bin\hub_github.py`, `bin\hub_projects.py`):**
+  - Adds additive `tasks.cline_session_id` column in SQLite `Data\hub.db` and stores each Task's Cline session snapshot (`<sid>.json`, `<sid>.messages.json`, and `session_meta.json` with `sessions.db` metadata) inside `<Task Folder>\cline_session\`.
+  - Automatically snapshots the active Task's session on turn completion, Task switch, project switch/close, and app shutdown, and archives it on **`New Cline Session`**.
+  - Selecting an existing Task (`activate_task_in_cline()`) hydrates its `<Task Folder>\cline_session\` back into `Software\Cline\data\` (rewriting paths if relocated) and relaunches Embedded Cline with `--id <session_id>` so its exact previous conversation history loads back in.
+  - Excludes `**/cline_session/` automatically from `.gitignore`, `.clineignore`, `.ignore`, and `bin\hub_github.py` (`SYNC_EXCLUDE_ANY_DIRS`).
+
 ---
 
 ## 4. Key Data & Configuration Paths

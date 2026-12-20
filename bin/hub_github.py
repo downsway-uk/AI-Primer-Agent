@@ -61,7 +61,7 @@ SYNC_EXCLUDE_TOP_DIRS = {
     "localllm", "logs", "node_modules", "releases", "software", "__pycache__",
 }
 SYNC_EXCLUDE_ANY_DIRS = {
-    ".git", "__pycache__", "node_modules", "__archive", "archive", "logs", "history", "backups", "tmp",
+    ".git", "__pycache__", "node_modules", "__archive", "archive", "logs", "history", "backups", "tmp", "cline_session",
 }
 SYNC_EXCLUDE_SUFFIXES = (
     ".exe", ".msi", ".7z", ".zip", ".dpapi", ".db", ".db-wal", ".db-shm",
@@ -79,6 +79,7 @@ Cline/
 LocalLLM/
 Logs/
 History/
+**/cline_session/
 Backups/
 Archive/
 Releases/

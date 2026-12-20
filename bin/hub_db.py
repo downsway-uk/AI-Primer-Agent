@@ -688,6 +688,7 @@ def upsert_task(
     priority: str | None = None,
     app_area: str | None = None,
     ui_element: str | None = None,
+    cline_session_id: str | None = None,
     db_path: Path | None = None,
 ) -> dict:
     """Insert or sync a Task, Error Report, or Enhancement Request under its Workspace, Project, and/or Parent Task."""
@@ -731,9 +732,9 @@ def upsert_task(
                     item_type, priority, app_area, ui_element,
                     title, platform, created_date, description,
                     target_date, actual_date, status, brag, comments,
-                    agent, llm_provider, llm_model, llm_base_url,
+                    agent, cline_session_id, llm_provider, llm_model, llm_base_url,
                     updated_by, updated_from, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pid, eff_ws, eff_parent_tid, td,
@@ -749,7 +750,8 @@ def upsert_task(
                     st_val,
                     brag if brag is not None else "",
                     vault.redact_secrets(comments or ""),
-                    agent or "", llm_provider or "", llm_model or "", llm_base_url or "",
+                    agent or "", str(cline_session_id or "").strip(),
+                    llm_provider or "", llm_model or "", llm_base_url or "",
                     ub, uf, now_iso,
                 ),
             )
@@ -778,6 +780,7 @@ def upsert_task(
                     brag = COALESCE(?, brag),
                     comments = COALESCE(?, comments),
                     agent = CASE WHEN ? != '' THEN ? ELSE agent END,
+                    cline_session_id = COALESCE(?, cline_session_id),
                     llm_provider = CASE WHEN ? != '' THEN ? ELSE llm_provider END,
                     llm_model = CASE WHEN ? != '' THEN ? ELSE llm_model END,
                     llm_base_url = CASE WHEN ? != '' THEN ? ELSE llm_base_url END,
@@ -795,6 +798,7 @@ def upsert_task(
                     target_date, eff_act, status, brag,
                     vault.redact_secrets(comments) if comments is not None else None,
                     agent or "", agent or "",
+                    (str(cline_session_id).strip() if cline_session_id is not None else None),
                     llm_provider or "", llm_provider or "",
                     llm_model or "", llm_model or "",
                     llm_base_url or "", llm_base_url or "",
@@ -805,13 +809,41 @@ def upsert_task(
         return dict(row) if row else {}
 
 
+def set_task_cline_session_id(
+    *,
+    task_id: int | None = None,
+    task_dir: str = "",
+    session_id: str = "",
+    db_path: Path | None = None,
+) -> bool:
+    """Persist a Task's bound Cline session ID in SQLite."""
+    init_db(db_path)
+    ub, uf, now_iso = get_audit_context()
+    sid = str(session_id or "").strip()
+    with _connect(db_path) as con:
+        if task_id is not None:
+            cur = con.execute(
+                "UPDATE tasks SET cline_session_id=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
+                (sid, ub, uf, now_iso, int(task_id)),
+            )
+            return cur.rowcount > 0
+        if task_dir:
+            td = _norm_path(task_dir)
+            cur = con.execute(
+                "UPDATE tasks SET cline_session_id=?, updated_by=?, updated_from=?, updated_at=? WHERE lower(task_dir)=lower(?)",
+                (sid, ub, uf, now_iso, td),
+            )
+            return cur.rowcount > 0
+    return False
+
+
 def update_task_fields(task_id: int, fields: dict, db_path: Path | None = None) -> dict:
     """Save updates on a Task with immutability enforcement, history audit, and ancestor schedule/completion roll-up."""
     init_db(db_path)
     allowed = (
         "workspace_id", "parent_task_id", "item_type", "priority", "app_area", "ui_element",
         "title", "description", "target_date", "actual_date", "status", "brag",
-        "comments", "platform", "agent", "llm_provider", "llm_model", "llm_base_url",
+        "comments", "platform", "agent", "cline_session_id", "llm_provider", "llm_model", "llm_base_url",
         "inherit_parent_config", "config_override_json", "is_test_locked",
         "verification_status", "verification_notes", "verified_at", "llm_slot",
     )

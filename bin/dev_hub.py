@@ -719,6 +719,10 @@ class DevSysAdminHubApp(tk.Tk):
                     self.cline_embed.stop()
                 except Exception:
                     pass
+            try:
+                self._snapshot_active_task_cline_session()
+            except Exception:
+                pass
             if not self._start_hidden:
                 try:
                     self._prompt_local_llm_shutdown_on_close()
@@ -1114,7 +1118,7 @@ class DevSysAdminHubApp(tk.Tk):
         self.console_top_panel = ttk.Frame(tab)
         self.wp_bar = ttk.Frame(self.console_top_panel)
 
-        # Pane 0: Full-width collapsible Active Project header + Project root row & LLMs below
+        # Pane 0: Full-width collapsible Active Project header (full project details + LLMs/Tasks toggle)
         self.ctx_box = ttk.Frame(self.console_paned, relief="groove", borderwidth=1)
         ctx_box = self.ctx_box
         ctx_hdr_bar = tk.Frame(ctx_box, bg=UI_HDR_BG, bd=1, relief="groove")
@@ -1130,28 +1134,64 @@ class DevSysAdminHubApp(tk.Tk):
             font=("Segoe UI", 9, "bold"), anchor="w", padx=6, pady=2,
         )
         self.ctx_status_lbl.pack(side="left")
-        self.ctx_ws_info_var = tk.StringVar(value="|  (No Project)  |  localhost (127.0.0.1)")
-        self.ctx_ws_info_lbl = tk.Label(
-            ctx_hdr_bar, textvariable=self.ctx_ws_info_var, bg=UI_HDR_BG, fg="#1f2937",
-            font=("Segoe UI", 9), anchor="w", padx=4, pady=2,
-        )
-        self.ctx_ws_info_lbl.pack(side="left")
-        # Kept as internal StringVar for diagnostics/logging only (LLM list is rendered in the pane below, NOT duplicated in the header)
-        self.ctx_active_llm_var = tk.StringVar(value="")
-        self._bind_hover(
-            self.ctx_ws_info_lbl,
-            "Active Project name, Project Type, and active Service:Port (or URL for WordPress & Websites).",
-        )
+        # Pack right-side header controls BEFORE expanding project details so buttons never clip
         ctx_hdr_r = tk.Frame(ctx_hdr_bar, bg=UI_HDR_BG)
         ctx_hdr_r.pack(side="right", padx=6, pady=1)
+        self._ctx_list_mode: str = "llms"
+        self._ctx_show_closed_tasks_var = tk.BooleanVar(value=False)
+        self._active_task_record: dict | None = None
+        self._active_task_started_at: str = ""
         self.ctx_more_lbl = tk.Label(
             ctx_hdr_r, text="", bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 8, "bold"),
             padx=4, pady=1, anchor="e",
         )
         self._ctx_more_shown: bool | None = None
-        self.ctx_more_lbl.pack(side="left", padx=(0, 2))
+        self.ctx_more_lbl.pack(side="left", padx=(0, 4))
         self.ctx_more_lbl.bind("<Button-1>", self._on_ctx_more_click)
         self._bind_hover(self.ctx_more_lbl, "More items are hidden below — scroll or click to view.")
+        self._ctx_show_closed_chk = tk.Checkbutton(
+            ctx_hdr_r, text="Show Closed", variable=self._ctx_show_closed_tasks_var,
+            command=self._refresh_context_strip,
+            bg=UI_HDR_BG, fg="#000000", activebackground=UI_HDR_BG, selectcolor="#ffffff",
+            font=("Segoe UI", 8), cursor="hand2", padx=4, pady=0,
+        )
+        self._bind_hover(self._ctx_show_closed_chk, "Include Closed / Completed tasks in the Tasks list.")
+        self._ctx_mode_llms_btn = tk.Button(
+            ctx_hdr_r, text="LLMs", command=lambda: self.set_context_list_mode("llms"),
+            font=("Segoe UI", 8, "bold"), relief="sunken", bd=1, cursor="hand2",
+            bg="#262626", fg="#ffffff", activebackground="#333333", activeforeground="#ffffff",
+            padx=8, pady=0,
+        )
+        self._ctx_mode_llms_btn.pack(side="left", padx=(0, 2))
+        self._bind_hover(self._ctx_mode_llms_btn, "Show configured LLM Servers & Models in this panel.")
+        self._ctx_mode_tasks_btn = tk.Button(
+            ctx_hdr_r, text="Tasks", command=lambda: self.set_context_list_mode("tasks"),
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000",
+            padx=8, pady=0,
+        )
+        self._ctx_mode_tasks_btn.pack(side="left", padx=(0, 6))
+        self._bind_hover(self._ctx_mode_tasks_btn, "Show active Project Tasks to load or resume each Task's own Cline session history.")
+        self._project_browse_btn = tk.Button(
+            ctx_hdr_r, text="Browse", command=self._browse_project_folder,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000",
+            padx=8, pady=0,
+        )
+        self._project_browse_btn.pack(side="left")
+        self._bind_hover(self._project_browse_btn, "Browse or change the active Project root folder.")
+        self.ctx_ws_info_var = tk.StringVar(value="|  (No Project)  |  localhost (127.0.0.1)")
+        self.ctx_ws_info_lbl = tk.Label(
+            ctx_hdr_bar, textvariable=self.ctx_ws_info_var, bg=UI_HDR_BG, fg="#1f2937",
+            font=("Segoe UI", 9), anchor="w", padx=4, pady=2,
+        )
+        self.ctx_ws_info_lbl.pack(side="left", fill="x", expand=True)
+        # Kept as internal StringVar for diagnostics/logging only (LLM list is rendered in the pane below, NOT duplicated in the header)
+        self.ctx_active_llm_var = tk.StringVar(value="")
+        self._bind_hover(
+            self.ctx_ws_info_lbl,
+            "Full Active Project details: Name, Project Type, Root Folder, active URL or Service:Port, and Active Task.",
+        )
         self.led_chk_btn = None
         self._bind_hover(self.ctx_hdr, "Active Workspace status (Green=Ready | Amber=Warning | Red=Offline).")
         self._bind_hover(self.ctx_status_lbl, "Overall workspace status (Green=Ready | Amber=Warning | Red=Offline).")
@@ -1713,17 +1753,23 @@ class DevSysAdminHubApp(tk.Tk):
         return f"LLM {slot_num}: {name} ({mdl})"
 
     def _format_active_project_header_info(self) -> str:
-        """Format Active Project header: <Project Name> [<Project Type>] | <URL (for Web/WP)> or <Service:Port / Workspace> (no LLM)."""
+        """Format full Active Project caption: <Name> [<Type>] | <Root Folder> | <URL or Service:Port> [| Task: <Title>]."""
         pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
         pname = (getattr(self, "_project_name", "") or (Path(pdir).name if pdir else "") or "(No Project Selected)").strip()
         info = self._resolve_scoped_workspace_info()
         parts = [f"{pname} [{info['ptype']}]"]
+        if pdir:
+            parts.append(pdir if Path(pdir).is_dir() else f"{pdir} (Not Found)")
         if info["is_web_proj"] and info["url"]:
             parts.append(info["url"])
         elif info["services"]:
             parts.append(", ".join(info["services"][:3]))
         elif info["ws"] and info["host_label"]:
             parts.append(info["host_label"])
+        act_t = getattr(self, "_active_task_record", None) or {}
+        act_title = str(act_t.get("title") or "").strip()
+        if act_title:
+            parts.append(f"Task: {act_title}")
         return "  |  ".join(parts)
 
     def _format_project_root_row(self) -> tuple[str, str, str]:
@@ -1776,6 +1822,10 @@ class DevSysAdminHubApp(tk.Tk):
                     pass
             if prev_phase in ("thinking", "responding") and hasattr(self, "cline_embed"):
                 self.cline_embed.flush_active_screen_log()
+                try:
+                    self._snapshot_active_task_cline_session()
+                except Exception:
+                    pass
             return
         if prev_phase == "done" and hasattr(self, "cline_embed"):
             self.cline_embed.trigger_capture_session(reason="turn_start")
@@ -2170,14 +2220,28 @@ class DevSysAdminHubApp(tk.Tk):
         return True, f"Verified & Saved {item_type} '{title}'", meta
 
     def _send_work_item_to_cline(self, item_payload: dict) -> dict:
-        """Export Task / Error / Enhancement to .md + .json, enable Plan mode, switch to Cline view, and start processing."""
+        """Export Task / Error / Enhancement to .md + .json, bind its per-Task Cline session, enable Plan mode, and start processing."""
         title = str(item_payload.get("title") or "Request").strip()
         item_type = str(item_payload.get("item_type") or "Task").strip() or "Task"
         pdir = str(item_payload.get("project_folder") or self.topic_dir_var.get() or str(IDE_ROOT)).strip()
         tdir_s = str(item_payload.get("task_dir") or "").strip()
         out_dir = Path(tdir_s) if tdir_s else (Path(pdir) / "Tasks" / re.sub(r'[<>:"/\\|?*]+', "_", title)[:80])
         res = bk.export_work_item_for_cline(out_dir, item_payload)
+        # Snapshot any outgoing Task's session and bind/hydrate this Task's own Cline session
+        task_rec = {
+            "id": item_payload.get("db_id"),
+            "task_dir": str(out_dir),
+            "title": title,
+            "item_type": item_type,
+            "status": str(item_payload.get("status") or "Open"),
+            "priority": str(item_payload.get("priority") or "Medium"),
+        }
+        prev_rec = getattr(self, "_active_task_record", None) or {}
+        same_task = bool(prev_rec.get("task_dir")) and str(prev_rec.get("task_dir")).lower() == str(out_dir).lower()
         was_running = bool(hasattr(self, "cline_embed") and self.cline_embed is not None and self.cline_embed.is_running)
+        if not same_task:
+            self.activate_task_in_cline(task_rec, confirm_if_busy=False, launch_cline=False)
+            was_running = False
         # 1. Force Plan mode (green slider + global-settings.json + Tab if Cline already running in Act mode)
         self._set_cline_mode("Plan", send_key=was_running)
         # 2. Switch view from Project Explorer to Embedded Cline Console
@@ -2312,6 +2376,7 @@ class DevSysAdminHubApp(tk.Tk):
             pass
         if hasattr(self, "enhancements_tab"):
             self.enhancements_tab.refresh_parent_options()
+        self._refresh_context_strip()
         if hasattr(self, "help_var"):
             self.help_var.set(f"Hidden {kind.title()} '{rec.get('label', kind)}' — click 'Show Hidden' to recover anytime.")
 
@@ -2336,6 +2401,7 @@ class DevSysAdminHubApp(tk.Tk):
             pass
         if hasattr(self, "enhancements_tab"):
             self.enhancements_tab.refresh_parent_options()
+        self._refresh_context_strip()
         if hasattr(self, "help_var"):
             self.help_var.set(f"Restored {kind.title()} '{rec.get('label', kind)}' cleanly.")
 
@@ -2353,6 +2419,7 @@ class DevSysAdminHubApp(tk.Tk):
                     bk.hard_delete_entity(kind, int(db_id), db_path=self._db_path)
         except Exception:
             pass
+        self._refresh_context_strip()
         if hasattr(self, "help_var"):
             self.help_var.set(f"Permanently deleted {kind.title()} '{rec.get('label', kind)}'.")
 
@@ -3850,6 +3917,14 @@ class DevSysAdminHubApp(tk.Tk):
                 self.cline_embed.stop()
             except Exception:
                 pass
+        try:
+            self._snapshot_active_task_cline_session()
+        except Exception:
+            pass
+        self._active_task_record = None
+        self._active_task_started_at = ""
+        if hasattr(self, "console_task_var"):
+            self.console_task_var.set("")
         closed_name = self._project_name or Path(pdir).name or "Project"
         self.topic_dir_var.set("")
         self._project_name = ""
@@ -3899,6 +3974,19 @@ class DevSysAdminHubApp(tk.Tk):
             db_path=self._db_path,
             sessions_db_override=sessions_db_override,
         )
+        # If a Task is active, snapshot & archive its current per-Task session so the fresh Cline session starts clean
+        act_t = getattr(self, "_active_task_record", None)
+        if act_t and str(act_t.get("task_dir") or "").strip():
+            try:
+                self._snapshot_active_task_cline_session()
+                bk.archive_task_cline_session(str(act_t["task_dir"]))
+                bk.set_task_cline_session_id_db(
+                    task_id=act_t.get("id"), task_dir=str(act_t["task_dir"]), session_id="", db_path=self._db_path,
+                )
+                act_t["cline_session_id"] = ""
+                self._active_task_started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+            except Exception:
+                pass
         self._conv_id = None
         self._synced_stamp = ""
         self._native_opened = False
@@ -3911,6 +3999,7 @@ class DevSysAdminHubApp(tk.Tk):
         self._reset_console_transcript(f"New Cline Session started (archived {res.get('turn_count', 0)} turn(s)).")
         if agent == "Cline" and hasattr(self, "cline_embed") and not self._start_hidden:
             self.cline_embed.start(pdir or str(IDE_ROOT), None, force_restart=True)
+        self._refresh_context_strip()
         self.activity_var.set(f"New Cline Session started (archived -> {Path(res['archive_md_path']).name}).")
         return res
 
@@ -4031,6 +4120,14 @@ class DevSysAdminHubApp(tk.Tk):
             self.web_srv_var.set(info["web_server"])
         if info["database"]:
             self.db_var.set(info["database"])
+        try:
+            self._snapshot_active_task_cline_session()
+        except Exception:
+            pass
+        self._active_task_record = None
+        self._active_task_started_at = ""
+        if hasattr(self, "console_task_var"):
+            self.console_task_var.set("")
         self.topic_dir_var.set(info["project_dir"])
         self._project_name = info["name"]
         self._task_name = ""
@@ -5081,15 +5178,298 @@ class DevSysAdminHubApp(tk.Tk):
         except tk.TclError:
             pass
 
+    def set_context_list_mode(self, mode: str) -> None:
+        """Toggle Active Project list pane between 'llms' (LLM Servers/Models) and 'tasks' (Project Tasks)."""
+        m = "tasks" if str(mode or "").strip().lower() == "tasks" else "llms"
+        self._ctx_list_mode = m
+        try:
+            if hasattr(self, "_ctx_mode_llms_btn") and self._ctx_mode_llms_btn.winfo_exists():
+                is_l = (m == "llms")
+                self._ctx_mode_llms_btn.configure(
+                    bg=("#262626" if is_l else "#e6e6e6"),
+                    fg=("#ffffff" if is_l else "#000000"),
+                    relief=("sunken" if is_l else "raised"),
+                )
+            if hasattr(self, "_ctx_mode_tasks_btn") and self._ctx_mode_tasks_btn.winfo_exists():
+                is_t = (m == "tasks")
+                self._ctx_mode_tasks_btn.configure(
+                    bg=("#262626" if is_t else "#e6e6e6"),
+                    fg=("#ffffff" if is_t else "#000000"),
+                    relief=("sunken" if is_t else "raised"),
+                )
+            if hasattr(self, "_ctx_show_closed_chk") and self._ctx_show_closed_chk.winfo_exists():
+                if m == "tasks":
+                    if not self._ctx_show_closed_chk.winfo_manager():
+                        self._ctx_show_closed_chk.pack(side="left", padx=(0, 6), before=self._ctx_mode_llms_btn)
+                elif self._ctx_show_closed_chk.winfo_manager():
+                    self._ctx_show_closed_chk.pack_forget()
+        except tk.TclError:
+            pass
+        self._ctx_structure_sig = None
+        self._refresh_context_strip()
+
+    def _list_active_project_tasks(self, *, include_closed: bool = False) -> list[dict]:
+        """Return active Project's visible tasks from SQLite, excluding Hidden/soft-deleted tasks & their subtasks."""
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        if not pdir:
+            return []
+        try:
+            p_res = str(Path(pdir).resolve()).lower()
+        except OSError:
+            p_res = pdir.lower()
+
+        hidden_items = self._load_setup_hidden_items()
+        hidden_ids: set[int] = set()
+        hidden_dirs: set[str] = set()
+        hidden_titles_no_id: set[str] = set()
+        for hi in hidden_items:
+            if str(hi.get("kind") or "").strip().lower() != "task":
+                continue
+            if hi.get("db_id") is not None:
+                try:
+                    hidden_ids.add(int(hi["db_id"]))
+                except (TypeError, ValueError):
+                    pass
+            else:
+                tuid = str(hi.get("task_uid") or "").strip()
+                if tuid.startswith("dbtask_"):
+                    try:
+                        hidden_ids.add(int(tuid.split("_", 1)[1]))
+                    except (TypeError, ValueError):
+                        pass
+            for dk in ("task_dir", "path"):
+                dv = str(hi.get(dk) or "").strip()
+                if dv:
+                    hidden_dirs.add(dv.lower().rstrip("\\/"))
+            if hi.get("db_id") is None and not (hi.get("task_dir") or hi.get("path")):
+                lbl = str(hi.get("title") or hi.get("label") or "").strip().lower()
+                if lbl:
+                    hidden_titles_no_id.add(lbl)
+
+        out: list[dict] = []
+        try:
+            for pr in bk.query_projects_db(db_path=self._db_path):
+                fp = str(pr.get("folder_path") or "")
+                try:
+                    fp_res = str(Path(fp).resolve()).lower()
+                except OSError:
+                    fp_res = fp.lower()
+                if fp_res != p_res:
+                    continue
+                direct_visible: list[dict] = []
+                for t in (pr.get("tasks") or []):
+                    if t.get("is_deleted"):
+                        continue
+                    tid_raw = t.get("id")
+                    tid_int = int(tid_raw) if tid_raw is not None else None
+                    tdir_norm = str(t.get("task_dir") or "").strip().lower().rstrip("\\/")
+                    t_title_l = str(t.get("title") or "").strip().lower()
+                    if (tid_int is not None and tid_int in hidden_ids) or (tdir_norm and tdir_norm in hidden_dirs) or (t_title_l and t_title_l in hidden_titles_no_id):
+                        continue
+                    direct_visible.append(dict(t))
+                # Exclude subtasks whose parent/ancestor task was hidden or soft-deleted
+                vis_by_id = {int(t["id"]): t for t in direct_visible if t.get("id") is not None}
+                for t in direct_visible:
+                    pid_cur = t.get("parent_task_id")
+                    seen: set[int] = set()
+                    ancestor_hidden = False
+                    while pid_cur not in (None, "", 0, "0"):
+                        try:
+                            pid_i = int(pid_cur)
+                        except (TypeError, ValueError):
+                            break
+                        if pid_i in seen:
+                            break
+                        seen.add(pid_i)
+                        if pid_i not in vis_by_id:
+                            ancestor_hidden = True
+                            break
+                        pid_cur = vis_by_id[pid_i].get("parent_task_id")
+                    if ancestor_hidden:
+                        continue
+                    st = str(t.get("status") or "Open").strip()
+                    if (not include_closed) and st in ("Closed", "Completed"):
+                        continue
+                    out.append(t)
+                break
+        except Exception:
+            pass
+        return out
+
+    def _snapshot_active_task_cline_session(
+        self, *, data_dir: Path | None = None, archive_existing: bool = False,
+    ) -> dict | None:
+        """Persist the active Task's Cline session files & metadata into <Task Folder>\\cline_session\\."""
+        act_t = getattr(self, "_active_task_record", None)
+        if not act_t or not str(act_t.get("task_dir") or "").strip():
+            return None
+        tdir = str(act_t["task_dir"]).strip()
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        sid = str(self._conv_id or act_t.get("cline_session_id") or "").strip()
+        res = bk.save_task_cline_session(
+            tdir, session_id=sid, cwd=pdir,
+            min_updated_at=str(getattr(self, "_active_task_started_at", "") or ""),
+            data_dir=data_dir, archive_existing=archive_existing,
+        )
+        if res.get("ok") and res.get("session_id"):
+            new_sid = str(res["session_id"])
+            self._conv_id = new_sid
+            act_t["cline_session_id"] = new_sid
+            try:
+                bk.set_task_cline_session_id_db(
+                    task_id=act_t.get("id"), task_dir=tdir, session_id=new_sid, db_path=self._db_path,
+                )
+            except Exception:
+                pass
+        return res
+
+    def activate_task_in_cline(
+        self,
+        task_rec: dict,
+        *,
+        confirm_if_busy: bool = True,
+        data_dir: Path | None = None,
+        launch_cline: bool = True,
+    ) -> dict:
+        """Load/resume a Task in Embedded Cline together with its own stored Cline session history."""
+        phase = str(getattr(self, "_thinking_state", {}).get("phase") or "done")
+        if confirm_if_busy and phase in ("thinking", "responding") and not self._start_hidden:
+            ok_sw = messagebox.askyesno(
+                "Switch Active Task?",
+                "Cline is currently processing a turn.\n\nStop the current turn and switch to this Task?",
+                parent=self,
+            )
+            if not ok_sw:
+                return {"ok": False, "cancelled": True}
+
+        try:
+            self._snapshot_active_task_cline_session(data_dir=data_dir)
+        except Exception:
+            pass
+
+        tdir = str(task_rec.get("task_dir") or "").strip()
+        title = str(task_rec.get("title") or (Path(tdir).name if tdir else "Task")).strip()
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else str(IDE_ROOT)
+        loaded = (
+            bk.load_task_cline_session(tdir, target_cwd=pdir, data_dir=data_dir)
+            if tdir else {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+        )
+        sid = str(loaded.get("session_id") or task_rec.get("cline_session_id") or "").strip()
+
+        self._active_task_record = dict(task_rec)
+        self._active_task_record["cline_session_id"] = sid
+        self._active_task_started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self._conv_id = sid or None
+        self._synced_stamp = ""
+        if hasattr(self, "console_task_var"):
+            self.console_task_var.set(title)
+
+        if launch_cline and hasattr(self, "cline_embed") and self.cline_embed is not None:
+            if not self._start_hidden:
+                self._sync_console_view_mode(launch_cline=False)
+                self.cline_embed.start(pdir or str(IDE_ROOT), self._conv_id, force_restart=True)
+            else:
+                self.cline_embed._conv_id = self._conv_id
+                self.cline_embed._cwd = pdir or str(IDE_ROOT)
+
+        self._ctx_structure_sig = None
+        self._refresh_context_strip()
+        msg = (
+            f"Resumed Task '{title}' with saved Cline session {sid} ({loaded.get('message_count', 0)} msg(s))."
+            if sid else f"Loaded Task '{title}' with a fresh Cline session."
+        )
+        if hasattr(self, "activity_var"):
+            self.activity_var.set(msg)
+        if hasattr(self, "help_var"):
+            self.help_var.set(msg)
+        return {"ok": True, "task_dir": tdir, "title": title, "session_id": sid, "loaded": loaded}
+
+    def _render_context_tasks_strip(self, p_col: str) -> None:
+        """Render the active Project's Tasks list inside ctx_list_frame (with optional Closed tasks)."""
+        show_closed = bool(self._ctx_show_closed_tasks_var.get()) if hasattr(self, "_ctx_show_closed_tasks_var") else False
+        tasks = self._list_active_project_tasks(include_closed=show_closed)
+        act_dir = str((getattr(self, "_active_task_record", None) or {}).get("task_dir") or "").strip().lower()
+        t_entries: list[tuple[dict, dict]] = [
+            (t, bk.get_task_cline_session_info(str(t.get("task_dir") or ""))) for t in tasks
+        ]
+        sig = (
+            "tasks", show_closed, act_dir,
+            tuple(
+                (int(t.get("id") or 0), str(t.get("title") or ""), str(t.get("status") or ""),
+                 str(t.get("item_type") or ""), str(si.get("session_id") or ""), int(si.get("message_count") or 0))
+                for t, si in t_entries
+            ),
+        )
+        self._led_states["local"] = p_col
+        if sig == self._ctx_structure_sig and self._led_rows:
+            self._refresh_ctx_header_summary()
+            self._update_send_state(set_activity=False)
+            return
+        self._ctx_structure_sig = sig
+        self._ctx_row_rebuilds = getattr(self, "_ctx_row_rebuilds", 0) + 1
+        for old_w in self._folder_row_widgets + self._ctx_hover_widgets:
+            self._hover_tips.pop(old_w, None)
+        self._folder_row_widgets.clear()
+        self._ctx_hover_widgets.clear()
+        self._task_buttons.clear()
+        self._llm_in_use_badges.clear()
+        self._console_llm_toggle_btns.clear()
+        for w in self.ctx_list_frame.winfo_children():
+            w.destroy()
+        self._led_rows.clear()
+        self._led_states.clear()
+        self._led_states["local"] = p_col
+        self._console_task_load_btns: dict[str, tk.Button] = {}
+        if not t_entries:
+            empty_msg = (
+                "No tasks recorded for this project yet — click 'New Task' or add one in Project Explorer."
+                if show_closed
+                else "No open tasks for this project — click 'New Task' or tick 'Show Closed'."
+            )
+            self._add_led_row("tasks_empty", "gray", empty_msg, tip=empty_msg)
+        else:
+            for t, si in t_entries:
+                tid = str(t.get("id") or t.get("task_dir") or t.get("title"))
+                tdir_s = str(t.get("task_dir") or "").strip()
+                is_active = bool(act_dir) and tdir_s.lower() == act_dir
+                st = str(t.get("status") or "Open").strip()
+                itype = str(t.get("item_type") or "Task").strip()
+                title = str(t.get("title") or Path(tdir_s).name or "Task").strip()
+                dot_col = (
+                    "blue" if st in ("Closed", "Completed")
+                    else ("red" if st == "Blocked" else ("green" if (is_active or st == "In Progress") else "amber"))
+                )
+                has_sess = bool(si.get("has_session") or str(t.get("cline_session_id") or "").strip())
+                sess_txt = (
+                    f"Session: {si['message_count']} msg(s)"
+                    if (has_sess and int(si.get("message_count") or 0) > 0)
+                    else ("Saved Session" if has_sess else "New Session")
+                )
+                act_mark = "  <== Active Task" if is_active else ""
+                row_txt = f"[{itype}] {title}  |  {st}  |  {sess_txt}{act_mark}"
+                tip_txt = f"{itype}: {title} ({st}) — {sess_txt}. Folder: {tdir_s}"
+                btn_cap = "Active" if is_active else ("Resume" if has_sess else "Load")
+                btns = self._add_led_row(
+                    f"task_{tid}", dot_col, row_txt,
+                    actions=[(btn_cap, lambda rec=dict(t): self.activate_task_in_cline(rec), f"{btn_cap} '{title}' and its own Cline session in Console.")],
+                    tip=tip_txt,
+                )
+                if btns:
+                    self._console_task_load_btns[tid] = btns[0]
+                    if is_active:
+                        btns[0].configure(state="disabled", bg="#f4f4f4", fg="#888888", relief="flat", cursor="arrow")
+                if f"task_{tid}" in self._led_rows:
+                    self._style_llm_row_label(self._led_rows[f"task_{tid}"][2], is_active)
+        self._console_target_btns: dict[int, tuple[tk.Button, ...]] = {}
+        self._refresh_ctx_header_summary()
+        self._update_send_state(set_activity=False)
+        self._sync_console_toolbar_visibility()
+        self.after_idle(self._update_ctx_more_indicator)
+
     def _update_context_strip_in_place(self, listed_llms: list[dict]) -> None:
-        """Update Project root row, Active LLM rows & header summary in place with zero widget destruction (zero flicker)."""
-        if "local" in self._led_rows:
-            p_col, p_txt, p_tip = self._format_project_root_row()
-            self._led_states["local"] = p_col
-            cv, oval, lbl = self._led_rows["local"]
-            self._set_led_row_visual(cv, oval, lbl, BRAG_DOT_HEX.get(p_col, "#9aa5b1"), p_txt, active=False, muted=False)
-            self._hover_tips[lbl] = p_tip
-            self._hover_tips[cv] = p_tip
+        """Update Active LLM rows & full Active Project header summary in place with zero widget destruction (zero flicker)."""
+        p_col, _p_txt, _p_tip = self._format_project_root_row()
+        self._led_states["local"] = p_col
         selected_nums = set(self.get_selected_llm_slots())
         is_manual = not self._llm_auto_var.get()
         in_use_slot = self._resolve_in_use_llm_slot()
@@ -5120,13 +5500,17 @@ class DevSysAdminHubApp(tk.Tk):
         if getattr(self, "_building_ui", False):
             return
         self._sync_active_skills_and_targets(sync_workspace=False)
+        p_col, _p_txt, _p_tip = self._format_project_root_row()
+        if getattr(self, "_ctx_list_mode", "llms") == "tasks":
+            self._render_context_tasks_strip(p_col)
+            return
         listed_llms = [
             s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
             if int(s["slot"]) not in self._console_hidden_llm_slots
         ]
         show_llm_remove = len(listed_llms) > 1
-        sig = (tuple(int(s["slot"]) for s in listed_llms), show_llm_remove)
-        if sig == self._ctx_structure_sig and self._led_rows:
+        sig = ("llms", tuple(int(s["slot"]) for s in listed_llms), show_llm_remove)
+        if sig == self._ctx_structure_sig and (self._led_rows or not listed_llms):
             self._update_context_strip_in_place(listed_llms)
             return
         self._ctx_structure_sig = sig
@@ -5142,18 +5526,9 @@ class DevSysAdminHubApp(tk.Tk):
             w.destroy()
         self._led_rows.clear()
         self._led_states.clear()
-
-        # Reinstated Project title & root folder line (+ Browse button) directly above LLM 1, LLM 2, ...
-        p_col, p_txt, p_tip = self._format_project_root_row()
         self._led_states["local"] = p_col
-        p_btns = self._add_led_row(
-            "local", p_col, p_txt,
-            actions=[("Browse", self._browse_project_folder, "Browse or change the active Project root folder.")],
-            tip=p_tip,
-        )
-        self._project_browse_btn = p_btns[0] if p_btns else None
 
-        # LLM RAG Indicators + Inline Change / Active Toggle Switch / Remove
+        # LLM RAG Indicators + Inline Change / Active Toggle Switch / Remove (Project details live in the Active Project header)
         selected_nums = set(self.get_selected_llm_slots())
         is_manual = not self._llm_auto_var.get()
         in_use_slot = self._resolve_in_use_llm_slot()

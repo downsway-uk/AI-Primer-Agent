@@ -5,6 +5,7 @@ Cline/
 LocalLLM/
 Logs/
 History/
+**/cline_session/
 Backups/
 Archive/
 Releases/

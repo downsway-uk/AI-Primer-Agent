@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import datetime as _dt
 import getpass
 import ipaddress
 import json
@@ -3032,6 +3033,248 @@ def send_direct_chat_message(
 
 def _sessions_db_path(data_dir: Path | None = None) -> Path:
     return sb.cline_data_dir(data_dir) / "db" / "sessions.db"
+
+
+TASK_CLINE_SESSION_DIRNAME = "cline_session"
+set_task_cline_session_id_db = db.set_task_cline_session_id
+
+
+def _count_session_messages(messages_file: Path) -> int:
+    if not messages_file.is_file():
+        return 0
+    try:
+        doc = json.loads(messages_file.read_text(encoding="utf-8", errors="ignore"))
+        if isinstance(doc, list):
+            return len(doc)
+        if isinstance(doc, dict) and isinstance(doc.get("messages"), list):
+            return len(doc["messages"])
+    except Exception:
+        pass
+    return 0
+
+
+def get_task_cline_session_info(task_dir: str | Path) -> dict:
+    """Read-only summary of any Cline session stored inside <task_dir>\\cline_session\\."""
+    if not task_dir:
+        return {"has_session": False, "session_id": "", "message_count": 0, "saved_at": ""}
+    tdir = Path(task_dir)
+    sdir = tdir / TASK_CLINE_SESSION_DIRNAME
+    meta_f = sdir / "session_meta.json"
+    if meta_f.is_file():
+        try:
+            meta = json.loads(meta_f.read_text(encoding="utf-8", errors="ignore"))
+            sid = str(meta.get("session_id") or "").strip()
+            if sid:
+                m_cnt = int(meta.get("message_count") or 0) or _count_session_messages(sdir / f"{sid}.messages.json")
+                return {
+                    "has_session": True, "session_id": sid,
+                    "message_count": m_cnt, "saved_at": str(meta.get("saved_at") or ""),
+                }
+        except Exception:
+            pass
+    tj = tdir / "task.json"
+    if tj.is_file():
+        try:
+            tdoc = json.loads(tj.read_text(encoding="utf-8-sig", errors="ignore"))
+            sid = str(tdoc.get("cline_session_id") or "").strip()
+            if sid:
+                return {"has_session": True, "session_id": sid, "message_count": 0, "saved_at": ""}
+        except Exception:
+            pass
+    return {"has_session": False, "session_id": "", "message_count": 0, "saved_at": ""}
+
+
+def _find_latest_session_row_for_cwd(
+    sessions_db: Path, *, session_id: str = "", cwd: str = "", min_updated_at: str = "",
+) -> dict | None:
+    if not sessions_db.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{sessions_db}?mode=ro", uri=True, timeout=1.5)
+        con.row_factory = sqlite3.Row
+        try:
+            if session_id:
+                row = con.execute("SELECT * FROM sessions WHERE session_id=? LIMIT 1", (session_id,)).fetchone()
+                return dict(row) if row else None
+            rows = con.execute("SELECT * FROM sessions WHERE is_subagent=0 ORDER BY updated_at DESC LIMIT 25").fetchall()
+            norm_cwd = str(Path(cwd)).lower().rstrip("\\/") if cwd else ""
+            for r in rows:
+                rd = dict(r)
+                if norm_cwd and str(rd.get("cwd") or "").lower().rstrip("\\/") != norm_cwd:
+                    continue
+                if min_updated_at and str(rd.get("updated_at") or "") < min_updated_at:
+                    continue
+                return rd
+        finally:
+            con.close()
+    except Exception:
+        return None
+    return None
+
+
+def save_task_cline_session(
+    task_dir: str | Path,
+    session_id: str = "",
+    *,
+    cwd: str = "",
+    min_updated_at: str = "",
+    data_dir: Path | None = None,
+    archive_existing: bool = False,
+) -> dict:
+    """Snapshot a Cline session from isolated portable Cline data into <task_dir>\\cline_session\\."""
+    if not task_dir:
+        return {"ok": False, "session_id": "", "message_count": 0, "error": "Missing task_dir"}
+    tdir = Path(task_dir)
+    tdir.mkdir(parents=True, exist_ok=True)
+    base_data = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+    sdb = base_data / "db" / "sessions.db"
+    sid = str(session_id or "").strip()
+    row = _find_latest_session_row_for_cwd(sdb, session_id=sid, cwd=cwd, min_updated_at=min_updated_at)
+    if not sid and row:
+        sid = str(row.get("session_id") or "").strip()
+    if not sid:
+        return {"ok": False, "session_id": "", "message_count": 0, "error": "No matching Cline session found"}
+
+    src_dir = base_data / "sessions" / sid
+    dst_dir = tdir / TASK_CLINE_SESSION_DIRNAME
+    if archive_existing and dst_dir.is_dir():
+        old_meta = dst_dir / "session_meta.json"
+        if old_meta.is_file():
+            try:
+                old_sid = str(json.loads(old_meta.read_text(encoding="utf-8", errors="ignore")).get("session_id") or "")
+            except Exception:
+                old_sid = ""
+            if old_sid and old_sid != sid:
+                arch = dst_dir / f"archive_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                arch.mkdir(parents=True, exist_ok=True)
+                for f in list(dst_dir.iterdir()):
+                    if f.is_file():
+                        shutil.move(str(f), str(arch / f.name))
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    copied_files: list[str] = []
+    if src_dir.is_dir():
+        for f in src_dir.iterdir():
+            if f.is_file():
+                shutil.copy2(f, dst_dir / f.name)
+                copied_files.append(f.name)
+    elif row:
+        for pk in ("transcript_path", "messages_path"):
+            p_str = str(row.get(pk) or "").strip()
+            if p_str and Path(p_str).is_file():
+                shutil.copy2(Path(p_str), dst_dir / Path(p_str).name)
+                copied_files.append(Path(p_str).name)
+
+    msg_count = _count_session_messages(dst_dir / f"{sid}.messages.json")
+    now_iso = _dt.datetime.now().isoformat(timespec="seconds")
+    meta = {
+        "schema_version": 1, "session_id": sid, "saved_at": now_iso,
+        "message_count": msg_count, "cwd": str(cwd or (row or {}).get("cwd") or ""),
+        "files": sorted(copied_files), "db_row": dict(row) if row else {},
+    }
+    (dst_dir / "session_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    tj = tdir / "task.json"
+    if tj.is_file():
+        try:
+            tdoc = json.loads(tj.read_text(encoding="utf-8-sig"))
+            if isinstance(tdoc, dict) and tdoc.get("cline_session_id") != sid:
+                tdoc["cline_session_id"] = sid
+                tj.write_text(json.dumps(tdoc, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+    return {"ok": True, "session_id": sid, "message_count": msg_count, "session_dir": str(dst_dir), "files": copied_files}
+
+
+def archive_task_cline_session(task_dir: str | Path) -> str:
+    """Move an existing <task_dir>\\cline_session\\ snapshot into an archive_<ts> subfolder so a fresh session starts cleanly."""
+    if not task_dir:
+        return ""
+    sdir = Path(task_dir) / TASK_CLINE_SESSION_DIRNAME
+    if not sdir.is_dir():
+        return ""
+    files = [f for f in sdir.iterdir() if f.is_file()]
+    if not files:
+        return ""
+    arch = sdir / f"archive_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    arch.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        shutil.move(str(f), str(arch / f.name))
+    return str(arch)
+
+
+def load_task_cline_session(
+    task_dir: str | Path,
+    *,
+    target_cwd: str = "",
+    data_dir: Path | None = None,
+) -> dict:
+    """Hydrate a Task's stored Cline session from <task_dir>\\cline_session\\ into isolated portable Cline data."""
+    if not task_dir:
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    tdir = Path(task_dir)
+    sdir = tdir / TASK_CLINE_SESSION_DIRNAME
+    meta_f = sdir / "session_meta.json"
+    if not meta_f.is_file():
+        info = get_task_cline_session_info(tdir)
+        if info["has_session"]:
+            return {"ok": True, "session_id": info["session_id"], "message_count": info["message_count"], "hydrated": False}
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    try:
+        meta = json.loads(meta_f.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    sid = str(meta.get("session_id") or "").strip()
+    if not sid:
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+
+    base_data = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+    dst_sess_dir = base_data / "sessions" / sid
+    dst_sess_dir.mkdir(parents=True, exist_ok=True)
+    hydrated = False
+    for f in sdir.iterdir():
+        if not f.is_file() or f.name == "session_meta.json":
+            continue
+        dst_f = dst_sess_dir / f.name
+        try:
+            if (not dst_f.exists()) or f.stat().st_mtime > dst_f.stat().st_mtime:
+                shutil.copy2(f, dst_f)
+                hydrated = True
+        except OSError:
+            pass
+
+    eff_cwd = str(target_cwd or meta.get("cwd") or "")
+    sdb = base_data / "db" / "sessions.db"
+    db_row = dict(meta.get("db_row") or {})
+    if sdb.is_file() and db_row:
+        try:
+            con = sqlite3.connect(str(sdb), timeout=2.0)
+            try:
+                cols = [str(r[1]) for r in con.execute("PRAGMA table_info(sessions)").fetchall()]
+                if cols:
+                    t_path, m_path = str(dst_sess_dir / f"{sid}.json"), str(dst_sess_dir / f"{sid}.messages.json")
+                    if eff_cwd:
+                        db_row["cwd"] = eff_cwd
+                        db_row["workspace_root"] = eff_cwd
+                    db_row["session_id"] = sid
+                    if Path(t_path).is_file():
+                        db_row["transcript_path"] = t_path
+                    if Path(m_path).is_file():
+                        db_row["messages_path"] = m_path
+                    use_cols = [c for c in cols if c in db_row]
+                    if "session_id" in use_cols:
+                        ph = ", ".join("?" for _ in use_cols)
+                        cn = ", ".join(f'"{c}"' for c in use_cols)
+                        con.execute(f"INSERT OR REPLACE INTO sessions ({cn}) VALUES ({ph})", tuple(db_row[c] for c in use_cols))
+                        con.commit()
+                        hydrated = True
+            finally:
+                con.close()
+        except Exception:
+            pass
+
+    msg_count = _count_session_messages(dst_sess_dir / f"{sid}.messages.json") or int(meta.get("message_count") or 0)
+    return {"ok": True, "session_id": sid, "message_count": msg_count, "hydrated": hydrated}
 
 
 def get_cline_session(session_id: str | None = None, cwd: str = "") -> dict | None:

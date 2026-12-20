@@ -128,6 +128,7 @@ def _render_template_file(tpl_path: Path, variables: dict[str, str]) -> str | No
 _COMMON_ARTIFACT_IGNORES = """# Logs, transcripts, release binaries & non-code artifacts (prevent search pollution)
 Logs/
 History/
+**/cline_session/
 Releases/
 **/*.log
 **/*.jsonl

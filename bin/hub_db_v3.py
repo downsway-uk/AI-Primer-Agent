@@ -131,6 +131,7 @@ _DDL_TASKS = """CREATE TABLE IF NOT EXISTS tasks (
     brag TEXT NOT NULL DEFAULT '',
     comments TEXT NOT NULL DEFAULT '',
     agent TEXT NOT NULL DEFAULT '',
+    cline_session_id TEXT NOT NULL DEFAULT '',
     llm_provider TEXT NOT NULL DEFAULT '',
     llm_model TEXT NOT NULL DEFAULT '',
     llm_base_url TEXT NOT NULL DEFAULT '',
@@ -514,6 +515,7 @@ def _ensure_additive_columns(con: sqlite3.Connection) -> None:
             ("priority", "TEXT NOT NULL DEFAULT 'Medium'"),
             ("app_area", "TEXT NOT NULL DEFAULT ''"),
             ("ui_element", "TEXT NOT NULL DEFAULT ''"),
+            ("cline_session_id", "TEXT NOT NULL DEFAULT ''"),
         ],
         "enhancements": [
             ("project_id", "INTEGER REFERENCES projects(id) ON DELETE SET NULL"),

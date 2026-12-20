@@ -5,6 +5,7 @@ Software/
 Cline/
 Data/
 History/
+**/cline_session/
 LocalLLM/
 Logs/
 hub.db

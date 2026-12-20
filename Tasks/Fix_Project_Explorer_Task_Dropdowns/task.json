@@ -1,7 +1,23 @@
 {
-  "title": "Fix Project Explorer Task Form Dropdowns Reverting Selections",
-  "status": "Completed",
-  "brag": "Blue",
-  "created_at": "2026-12-19",
-  "summary": "Fixed programmatic <<TreeviewSelect>> idle event in SharedConsoleSetupForm reverting Task Details dropdown selections (Status, Priority, Item Type, Application Area, UI Element) and added live Tk event-loop regression test in TEST-13."
+  "title": "Fix_Project_Explorer_Task_Dropdowns",
+  "entity_type": "task",
+  "project_type": "Python",
+  "sub_category": "General",
+  "template_id": "",
+  "template_title": "",
+  "workspace_os": "Windows",
+  "services": [],
+  "folders": [],
+  "values": {},
+  "brief_markdown": "# Task: Fix_Project_Explorer_Task_Dropdowns\n\n- **Project Type:** Python\n- **Sub-Category / Template:** General — General\n- **Workspace:** chris-tyler-pc (`chris-tyler-pc`, OS: Windows)\n- **Safety Mode:** `guarded_write`\n\n## Structured Requirements\n\n## Execution Instructions for Cline\nRespect the Workspace OS, Services, Folders, Safety Mode, and Active Skills above. Verify with concrete evidence before declaring completion.\n",
+  "item_type": "Task",
+  "priority": "Medium",
+  "status": "Closed",
+  "app_area": "",
+  "ui_element": "",
+  "description": "",
+  "comments": "",
+  "parent_kind": "project",
+  "parent_iid": "project",
+  "fields": {}
 }

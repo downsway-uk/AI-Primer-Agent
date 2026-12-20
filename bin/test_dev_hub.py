@@ -1455,14 +1455,11 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         app._llm_slots = orig_chat_slots
         app._refresh_context_strip()
     led_keys = list(app._led_rows.keys())
-    assert led_keys and led_keys[0] == "local", f"Project root row must be first above LLMs: {led_keys}"
+    assert "local" not in led_keys, f"'Project:' item must NOT be listed in ctx_list_frame: {led_keys}"
     assert getattr(app, "_project_browse_btn", None) is not None and str(app._project_browse_btn.cget("text")) == "Browse"
-    rem_btns = list(getattr(app, "_console_llm_remove_btns", {}).values())
-    if rem_btns:
-        bw_br, bh_br = app._project_browse_btn.master.winfo_reqwidth(), app._project_browse_btn.master.winfo_reqheight()
-        bw_rm, bh_rm = rem_btns[0].master.winfo_reqwidth(), rem_btns[0].master.winfo_reqheight()
-        assert (bw_br, bh_br) == (bw_rm, bh_rm), f"Browse ({bw_br}x{bh_br}) != Remove ({bw_rm}x{bh_rm})"
-    assert "Project:" in str(app._led_rows["local"][2].cget("text"))
+    assert app._project_browse_btn.master == app.ctx_hdr_r, "Browse button must live in the Active Project header bar"
+    assert hasattr(app, "_ctx_mode_llms_btn") and hasattr(app, "_ctx_mode_tasks_btn") and hasattr(app, "_ctx_show_closed_chk")
+    assert not app._ctx_show_closed_chk.winfo_manager(), "Show Closed checkbox must stay hidden in LLMs mode"
     assert hasattr(app, "ctx_ws_info_var") and "Active LLM" not in app.ctx_ws_info_var.get()
     with tempfile.TemporaryDirectory(prefix="t11_ws_hdr_") as wtd:
         wpdir = Path(wtd) / "WebProj"
@@ -1496,22 +1493,105 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         orig_rlp = app.cline_embed._root_logs_dir_provider
         app.cline_embed._root_logs_dir_provider = lambda: root_logs_tmp
         try:
-            # Non-WordPress Python project: shows Project Name [Python] | Service:Port (NO WordPress/URL, NO LLM!)
+            # Non-WordPress Python project: full Project details in Active Project header (Name [Type] | Folder | Service:Port; NO WordPress/LLM!)
+            app._active_task_record = None
             app._project_name = "PyProj"
             app.platform_var.set("Python")
             app.topic_dir_var.set(str(pydir))
             app._refresh_ctx_header_summary()
             py_hdr = app.ctx_ws_info_var.get()
-            assert "PyProj [Python]" in py_hdr and "FastAPI:8000" in py_hdr, py_hdr
+            assert "PyProj [Python]" in py_hdr and str(pydir) in py_hdr and "FastAPI:8000" in py_hdr, py_hdr
             assert "WordPress" not in py_hdr and "http://localhost/" not in py_hdr and "LLM" not in py_hdr, py_hdr
 
-            # WordPress & Websites project: shows Project Name [WordPress & Websites] | URL (NO LLM!)
+            # Verify LLMs <-> Tasks toggle, optional Show Closed filter & per-Task Cline Session save/hydrate/resume!
+            t_a_dir, t_b_dir, t_c_dir = pydir / "Tasks" / "TaskAlpha", pydir / "Tasks" / "TaskBeta", pydir / "Tasks" / "TaskClosed"
+            t_h1_dir, t_h2_dir, t_hsub_dir = pydir / "Tasks" / "TaskHiddenDB", pydir / "Tasks" / "TaskHiddenKV", pydir / "Tasks" / "TaskHiddenChild"
+            for td_i in (t_a_dir, t_b_dir, t_c_dir, t_h1_dir, t_h2_dir, t_hsub_dir):
+                td_i.mkdir(parents=True, exist_ok=True)
+            t_alpha = bk.upsert_task_db(str(pydir), str(t_a_dir), "TaskAlpha", "Python", status="Open", db_path=app._db_path)
+            t_beta = bk.upsert_task_db(str(pydir), str(t_b_dir), "TaskBeta", "Python", status="In Progress", db_path=app._db_path)
+            bk.upsert_task_db(str(pydir), str(t_c_dir), "TaskClosed", "Python", status="Closed", db_path=app._db_path)
+            t_hid_db = bk.upsert_task_db(str(pydir), str(t_h1_dir), "TaskHiddenDB", "Python", status="Open", db_path=app._db_path)
+            bk.soft_delete_entity("task", int(t_hid_db["id"]), db_path=app._db_path)
+            t_hid_kv = bk.upsert_task_db(str(pydir), str(t_h2_dir), "TaskHiddenKV", "Python", status="Open", db_path=app._db_path)
+            bk.upsert_task_db(str(pydir), str(t_hsub_dir), "TaskHiddenChild", "Python", status="Open", parent_task_id=int(t_hid_kv["id"]), db_path=app._db_path)
+            orig_hid_kv = bk.get_app_kv("project_setup_hidden_items", "[]", db_path=app._db_path)
+            bk.set_app_kv("project_setup_hidden_items", json.dumps([{"kind": "task", "db_id": int(t_hid_kv["id"]), "label": "TaskHiddenKV"}]), db_path=app._db_path)
+            try:
+                app.set_context_list_mode("tasks")
+                assert app._ctx_show_closed_chk.winfo_manager(), "Show Closed checkbox must appear in Tasks mode"
+                open_txts = [lbl.cget("text") for _cv, _ov, lbl in app._led_rows.values()]
+                assert any("TaskAlpha" in x for x in open_txts) and any("TaskBeta" in x for x in open_txts), open_txts
+                assert not any("TaskClosed" in x for x in open_txts), open_txts
+                for h_nm in ("TaskHiddenDB", "TaskHiddenKV", "TaskHiddenChild"):
+                    assert not any(h_nm in x for x in open_txts), f"Hidden task {h_nm} leaked into Active Project: {open_txts}"
+                app._ctx_show_closed_tasks_var.set(True)
+                app._refresh_context_strip()
+                all_txts = [lbl.cget("text") for _cv, _ov, lbl in app._led_rows.values()]
+                assert any("TaskClosed" in x for x in all_txts)
+                for h_nm in ("TaskHiddenDB", "TaskHiddenKV", "TaskHiddenChild"):
+                    assert not any(h_nm in x for x in all_txts), f"Hidden task {h_nm} leaked even with Show Closed: {all_txts}"
+                app._ctx_show_closed_tasks_var.set(False)
+                app._refresh_context_strip()
+            finally:
+                bk.set_app_kv("project_setup_hidden_items", orig_hid_kv, db_path=app._db_path)
+
+            import shutil
+            fake_cd = Path(wtd) / "fake_cline_data"
+            (fake_cd / "db").mkdir(parents=True, exist_ok=True)
+            con_s = sqlite3.connect(str(fake_cd / "db" / "sessions.db"))
+            try:
+                con_s.execute(
+                    "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, source TEXT, pid INTEGER, started_at TEXT, "
+                    "status TEXT, interactive INTEGER, provider TEXT, model TEXT, cwd TEXT, workspace_root TEXT, "
+                    "enable_tools INTEGER, enable_spawn INTEGER, enable_teams INTEGER, is_subagent INTEGER DEFAULT 0, "
+                    "transcript_path TEXT, hook_path TEXT, messages_path TEXT, updated_at TEXT)"
+                )
+
+                def _seed_s(sid: str, msgs: list[dict], upd: str) -> None:
+                    sdir = fake_cd / "sessions" / sid
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    tp, mp = sdir / f"{sid}.json", sdir / f"{sid}.messages.json"
+                    tp.write_text(json.dumps({"session_id": sid, "messages": msgs}), encoding="utf-8")
+                    mp.write_text(json.dumps(msgs), encoding="utf-8")
+                    con_s.execute(
+                        "INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (sid, "tui", 1234, upd, "active", 1, "openai", "demo", str(pydir), str(pydir), 1, 0, 0, 0, str(tp), "", str(mp), upd),
+                    )
+                    con_s.commit()
+
+                r_a1 = app.activate_task_in_cline(t_alpha, confirm_if_busy=False, data_dir=fake_cd)
+                assert r_a1["ok"] and r_a1["session_id"] == "" and "Task: TaskAlpha" in app.ctx_ws_info_var.get()
+                _seed_s("sess_alpha_001", [{"role": "user", "content": "A1"}, {"role": "assistant", "content": "A2"}], "2026-12-19T12:00:00")
+                app._conv_id = "sess_alpha_001"
+                r_b1 = app.activate_task_in_cline(t_beta, confirm_if_busy=False, data_dir=fake_cd)
+                assert r_b1["ok"] and (t_a_dir / "cline_session" / "sess_alpha_001.messages.json").is_file()
+                _seed_s("sess_beta_002", [{"role": "user", "content": "B1"}, {"role": "assistant", "content": "B2"}, {"role": "user", "content": "B3"}], "2026-12-19T12:05:00")
+                app._conv_id = "sess_beta_002"
+                shutil.rmtree(fake_cd / "sessions" / "sess_alpha_001")
+                con_s.execute("DELETE FROM sessions WHERE session_id='sess_alpha_001'")
+                con_s.commit()
+            finally:
+                con_s.close()
+            r_a2 = app.activate_task_in_cline(t_alpha, confirm_if_busy=False, data_dir=fake_cd)
+            assert r_a2["ok"] and r_a2["session_id"] == "sess_alpha_001" and r_a2["loaded"]["hydrated"] is True, r_a2
+            assert app._conv_id == "sess_alpha_001" and app.cline_embed._conv_id == "sess_alpha_001"
+            assert (fake_cd / "sessions" / "sess_alpha_001" / "sess_alpha_001.messages.json").is_file()
+            assert (t_b_dir / "cline_session" / "sess_beta_002.messages.json").is_file()
+            gh_chk = Path(wtd) / "gh_sess_chk"
+            sync_s = bk.sync_workspace_to_github_folder(pydir, gh_chk, app_root=IDE_ROOT)
+            assert sync_s["ok"] and not (gh_chk / "Tasks" / "TaskAlpha" / "cline_session").exists()
+            app._active_task_record = None
+            app.set_context_list_mode("llms")
+            assert not app._ctx_show_closed_chk.winfo_manager()
+
+            # WordPress & Websites project: shows Project Name [WordPress & Websites] | Folder | URL (NO LLM!)
             app._project_name = "WebProj"
             app.platform_var.set("WordPress & Websites")
             app.topic_dir_var.set(str(wpdir))
             app._refresh_ctx_header_summary()
             wp_hdr = app.ctx_ws_info_var.get()
-            assert "WebProj [WordPress & Websites]" in wp_hdr and "https://site.local" in wp_hdr and "LLM" not in wp_hdr, wp_hdr
+            assert "WebProj [WordPress & Websites]" in wp_hdr and str(wpdir) in wp_hdr and "https://site.local" in wp_hdr and "LLM" not in wp_hdr, wp_hdr
             ws_sum = app._format_active_workspace_summary()
             assert "192.168.0.50:443" in ws_sum and "WordPress" in ws_sum and "https://site.local" in ws_sum, ws_sum
             fake_sk = "sk-live-" + "secret9999999999999"
@@ -1537,6 +1617,8 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert "Cline <-> LLM Exchange & Debug Log" in ltxt and "HTTP 400" in ltxt and "ERROR BODY:" in ltxt
             assert "REQUEST PAYLOAD DIAGNOSTIC" in ltxt and fake_gem not in ltxt
         finally:
+            app._active_task_record = None
+            app.set_context_list_mode("llms")
             app.cline_embed._root_logs_dir_provider = orig_rlp
             app._project_name = orig_pn_t11
             app.platform_var.set(orig_pf_t11)
