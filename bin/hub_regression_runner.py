@@ -658,11 +658,11 @@ def _test_cross_os_defaults_multi_type_and_thinking_filter(root: Path) -> tuple[
     import hub_projects as hproj
     import hub_skills as hsk
 
-    # 1. Cross-OS default skills present for EVERY Project Type
-    for pf in ("IT Services", "WordPress & Websites", "Python", "PHP", "C / C++", "Excel VBA", "C# / VB.NET"):
+    # 1. Cross-OS & App Ownership default skills present for EVERY Project Type
+    for pf in ("IT Services", "WordPress & Websites", "Python", "PowerShell", "PHP", "C / C++", "Excel VBA", "C# / VB.NET"):
         sk_names = {s["name"] for s in hsk.resolve_skills_for_context(pf)}
-        if "cross-os-target-admin" not in sk_names or "sysadmin-it-discovery" not in sk_names:
-            return "Fail", f"Default Cross-OS skills missing for {pf}: {sorted(sk_names)}"
+        if not {"app-owner-onboarding", "cross-os-target-admin", "sysadmin-it-discovery"}.issubset(sk_names):
+            return "Fail", f"Default Cross-OS/Onboarding skills missing for {pf}: {sorted(sk_names)}"
 
     # 2. Project validation + default Cross-OS rules + multi-type connector supplementing
     with tempfile.TemporaryDirectory(prefix="reg_xosos_") as td:

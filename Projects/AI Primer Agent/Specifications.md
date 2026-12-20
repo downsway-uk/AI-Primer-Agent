@@ -594,6 +594,24 @@ C:\Development\AI\AI Agents\AI Primer Agent\
 - **Default Root Project (`initialize_default_root_project()`):**
   - On setup completion, initializes `<AppRoot>` itself as the default active `IT Services` Project (`Project.md`, `.clinerules`, `.clineignore`, `.gitignore`, `.ignore` with `Software/`, `Data/`, `LocalLLM/`, `Logs/`, `History/`, `Releases/`, `*.exe`, `*.gguf`, `*.dpapi`, `*.db` auto-ignored), persists `last_project_dir` in `Data\state.json`, and launches directly into the main Console in-place (`SETUP_COMPLETE_IN_PLACE_RC = 100`).
 
+### SPEC-53 — Application Ownership Onboarding & Living-Docs Drift Refresh Skill + Playbook Template
+- **Universal Agent Skill (`Skills\app-owner-onboarding\SKILL.md`, `bin\hub_skills.py`, `Skills\MANIFEST.md`):**
+  - Adds open-standard Agent Skill `app-owner-onboarding` to `Skills\`, `BASE_DEFAULT_SKILLS`, `ACTIVITY_SKILL_RULES`, `Software\Cline\skills\`, and `.cline\skills\` (27 total skills), automatically provisioned across all 8 Project Types.
+  - Supports **Workflow A (Onboard a New Application Folder)** — read-only discovery scan, ownership gap audit (missing tools/runtimes/MCPs, recommended Agent Skills, user info/decisions), non-destructive creation/sync of `.clineignore`/`.gitignore`/`.ignore`, `.clinerules`, `Project.md` (`## Quick State`), `Specifications.md`, `Testing.md`, and `README.md`, plus baseline verification — and **Workflow B (Audit & Refresh an Existing Application)** — live completeness/drift matrix (`OK` / `Missing` / `Drifted` / `Secret Risk`) with surgical non-destructive refresh and secret hygiene verification.
+- **Cross-Platform Playbook Template & Shared Task Packs (`bin\hub_playbooks.py`, `Templates\_Common\task_packs.json`):**
+  - Adds Playbook `app_owner_onboarding` (`"App Ownership: Onboard New App / Refresh Living Docs"`) available for all 8 Project Types on `task` & `task_action` entities in `Project Explorer`, with selectable workflow modes (`Onboard New Application Folder`, `Audit & Refresh Existing Project Files`, `Both`).
+  - Updates `Templates\_Common\task_packs.json` (`TP-COMMON-01` for New Application Onboarding & `TP-COMMON-07` for Existing Application Living-Docs Audit & Drift Refresh).
+
+### SPEC-54 — Project Explorer Key Identity Field Locking Once Tasks Exist & Reliable Task Dropdowns
+- **Key `Project Details` & `Workspace Details` Lock (`bin\hub_console_setup_ui.py`):**
+  - Automatically locks key structural identity controls once one or more active (non-hidden, ancestor-visible) Tasks / Error Reports / Enhancement Requests exist in the Project:
+    - **`Project Details` locked fields:** `Project Name`, `Project Type`, `Project Folder` + `Browse...`, `Project Template`, and the AI Project Template generator row (while keeping `Application Description`, `Software / Tools Used`, `How to Check / Test`, `GitHub Repository` controls, and `Verify / Save` freely editable).
+    - **`Project Details` action bar polish & GitHub button gating:** Removes the redundant standalone `Secret Audit` button (`Sync to GitHub` runs the secret & >50 MB pre-push audit automatically) and the redundant bottom-right `Add Folder` button (leaving `+ Folder` in the left-pane toolbar), placing **`Sync to GitHub`** and **`GitHub Desktop`** directly side by side. **`Sync to GitHub`** is enabled ONLY when `GitHub Folder` is specified and exists on disk (strictly updating the existing folder without creating missing directories), and **`GitHub Desktop`** is enabled ONLY when GitHub Desktop is installed (`find_github_desktop_exe()`).
+    - **`Workspace Details` locked fields:** `Workspace Name`, `Host / IP`, `Workspace OS`, `Protocol / Port` + `This PC`, and `Site / App URL` (while keeping `Services` / `Add Service`, `Workspace Folders` / `Add Folder`, and `Verify / Save` freely editable).
+  - Displays a compact inline banner at the top of the card when active tasks exist with an **`Unlock Key Fields`** button prompting a confirmation warning before intentional edits (switching to **`Re-Lock`**); saving via **`Verify / Save`** automatically re-locks key fields, and removing/hiding all active tasks unlocks them automatically (re-locking if restored).
+- **Programmatic Tree-Selection Guard (`bin\hub_console_setup_ui.py`):**
+  - Suppresses asynchronous `<<TreeviewSelect>>` idle events queued by `refresh_hierarchy_tree()` / `select_node()` and avoids unmapping/repacking already-visible cards so Task form dropdown selections (`Status`, `Priority`, `Item Type`, `Application Area`, `UI Element`, `Template`) always persist cleanly.
+
 ---
 
 ## 4. Key Data & Configuration Paths

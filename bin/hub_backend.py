@@ -46,6 +46,7 @@ get_github_repo_status = hgh.get_repo_status
 scan_github_folder = hgh.scan_for_secrets_and_large_files
 sync_workspace_to_github_folder = hgh.sync_workspace_to_github_folder
 init_or_configure_git_repo = hgh.init_or_configure_git_repo
+find_github_desktop_exe = hgh.find_github_desktop_exe
 open_in_github_desktop = hgh.open_in_github_desktop
 
 detect_host_os_label = hdt.detect_host_os_label

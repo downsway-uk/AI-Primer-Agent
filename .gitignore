@@ -46,3 +46,11 @@ node_modules/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# HUB:AUTO_IGNORE:START
+# Detected pre-existing non-code / reference / build artifacts
+.suite_root.txt
+AI_Primer_Agent.exe
+Issues.txt
+QUICKSTART.txt
+# HUB:AUTO_IGNORE:END

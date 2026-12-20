@@ -1,39 +1,61 @@
-# Project Rules: AI Primer Agent (C:\Development\AI\AI Agents\AI Primer Agent)
+# Project Rules: AI Primer Agent (`C:\Development\AI\AI Agents\AI Primer Agent`)
 
-## Project Scope
-- **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\Projects\AI Primer Agent`
-- **Source Root:** `C:\Development\AI\AI Agents\AI Primer Agent` (35 active Python modules under `bin\` & `SysAdmin\bin\`, including `bin\dev_hub.py`, `bin\hub_github.py`, `bin\hub_enhancements_ui.py`, `bin\hub_backend.py`, `bin\hub_auto_router.py`, `bin\hub_router_guards.py`, `bin\hub_web_search.py`, `bin\hub_docs_mcp.py`, `bin\verify_docs_mcp.py`, `bin\hub_mcp_schema_proxy.py`, `bin\hub_console_setup_ui.py`, `bin\hub_setup_ui.py`, `bin\hub_template_engine.py`, `bin\hub_projects.py`, `bin\hub_project_wizard_ui.py`, `bin\hub_playbooks.py`, `bin\hub_playbook_ui.py`, `bin\hub_skills.py`, `bin\hub_vault.py`, `bin\hub_db.py`, `bin\hub_db_v3.py`, `bin\hub_db_targets.py`, `bin\hub_embedded_cline.py`, `bin\hub_debug_tools.py`, `bin\hub_logger.py`, `bin\hub_installer.py`, `bin\hub_portable_llm.py`, `bin\hub_paths.py`, `bin\gemini_relay.py`, `bin\gemini_relay_node.cjs`, `bin\test_dev_hub.py`, `bin\hub_regression_runner.py`, `bin\hub_regression_llm_matrix.py`, `bin\regression_cases.json`). Archived Pro modules live in `Archive\Pro_Edition_Deprecated\` and must never be imported by Core modules.
-- **Portable Releases:** `C:\Development\AI\AI Agents\AI Primer Agent\Releases\` (`AI_Primer_Agent.exe` + lightweight Online `AI_Primer_Agent_Setup.exe`, built together via `build_exe.ps1` -> `build_full_bundle.ps1`)
-- **GitHub Repository:** `C:\Development\GitHub\AI-Primer-Agent` (`https://github.com/downsway-uk/AI-Primer-Agent.git`, MIT License in `LICENSE`)
-- **IT Services Scripts:** `C:\Development\AI\AI Agents\AI Primer Agent\SysAdmin` (native Windows OpenSSH DPAPI, WinRM, and RDP `:3389` via `connect_rdp.ps1` exclusively; PuTTY/Plink & VSCodium retired)
-- **Project Type:** Python
-- Read `Project.md`, `Specifications.md`, and `Testing.md` first at the start of every task to restore full architecture context, specifications (`SPEC-01`–`SPEC-50`), and automated test coverage (`TEST-01`–`TEST-15` Core Suite + 66-test silent Regression Pack).
+## Workspace Scope
+- Runtime workspace root: `C:\Development\AI\AI Agents\AI Primer Agent`
+- Clean GitHub Desktop repo folder: `C:\Development\GitHub\AI-Primer-Agent` (origin: `https://github.com/downsway-uk/AI-Primer-Agent.git`, companion to `https://github.com/downsway-uk/AI-Primer`)
+- **Single-Edition Product (`bin\`):**
+  - **`AI Primer Agent` (Tabless Core App — Embedded `Cline` Console + `Project Explorer` with merged `Task / Error / Enhancement` form & integrated GitHub repo management, 6-table SQLite Core DB, `Show Thinking` default `On`, `Plan` [Green] / `Act` [Amber] slider synced to `Software\Cline\data\settings\global-settings.json`, MIT License):** `bin\dev_hub.py`, `bin\hub_github.py`, `bin\hub_enhancements_ui.py`, `bin\hub_backend.py`, `bin\hub_auto_router.py`, `bin\hub_router_guards.py`, `bin\hub_web_search.py`, `bin\hub_docs_mcp.py`, `bin\verify_docs_mcp.py`, `bin\hub_mcp_schema_proxy.py`, `bin\hub_console_setup_ui.py`, `bin\hub_setup_ui.py`, `bin\hub_template_engine.py`, `bin\hub_projects.py`, `bin\hub_project_wizard_ui.py`, `bin\hub_playbooks.py`, `bin\hub_playbook_ui.py`, `bin\hub_skills.py`, `bin\hub_vault.py`, `bin\hub_db.py`, `bin\hub_db_v3.py`, `bin\hub_db_targets.py`, `bin\hub_embedded_cline.py`, `bin\hub_debug_tools.py`, `bin\hub_logger.py`, `bin\hub_installer.py`, `bin\hub_portable_llm.py`, `bin\hub_paths.py`, `bin\hub_regression_runner.py`, `bin\hub_regression_llm_matrix.py` (single unified root `AI_Primer_Agent.exe` + `QUICKSTART.txt`, built via `Scripts\build_exe.ps1`). Deprecated Pro modules & legacy Lite code are archived under `Archive\Pro_Edition_Deprecated\`.
+  - Supports **8 Project Types** (`IT Services`, `WordPress & Websites`, `Python`, `PowerShell`, `PHP`, `C / C++`, `Excel VBA`, `C# / VB.NET`) with embedded Core **IT Services** (localhost + remote SSH/WinRM/RDP `:3389` + WordPress/log/software ops), silent automatic Agent Skills (including universal `app-owner-onboarding`, `cross-os-target-admin`, `github-repo-ops`, default Windows `powershell-scripting`, and default non-Windows `bash-scripting`), portable Git + GitHub CLI (`Software\GitHubCLI\bin\gh.exe`), and hardware-best `.\LocalLLM\models` startup auto-default.
+- Projects & Topic Templates roots: `Projects\` (`Projects\AI Primer Agent\`, external project junctions/symlinks) and `Templates\` (`Templates\_Common\`, `Templates\<Project Type>\`).
+- Scripts folder (`Scripts\`): houses all workspace scripts (`Scripts\build_exe.ps1`, `Scripts\build_full_bundle.ps1`, `Scripts\sync_to_github.ps1`, `Scripts\relocate_suite.ps1`, `Scripts\dev_hub.ps1`, `Scripts\AI_Primer_Agent.bat`, `Scripts\AI_Dev_Setup.ps1`, `Scripts\Manage-ClineSessions.ps1`). Root holds only `AI_Primer_Agent.exe`, `QUICKSTART.txt`, core docs, and dotfiles (no `Releases\` folder).
+- Standalone IT Services scripts folder: `SysAdmin` (contains `Wordpress/`, `Windows/` including `connect_winrm.ps1` & `connect_rdp.ps1`, `MacOS/`, `Linux/`, `bin/`, `Tasks/`, `inventory.md`)
+- PuTTY & Plink (`putty.exe`/`plink.exe`) and VSCodium are **retired**; remote sessions use native Windows OpenSSH (`ssh.exe` + DPAPI), WinRM, and native Windows RDP (`connect_rdp.ps1` / `mstsc.exe :3389`) exclusively.
+- Read `Project.md` (and `Specifications.md` / `Testing.md`) first at the start of any new task to restore full architecture context, active folders, specifications, and test gate requirements.
+- Keep `Project.md`, `Specifications.md`, `Testing.md`, `.clinerules`, and `.clineignore` up to date whenever requirements, architecture, or ignore rules change. Never store usernames, passwords, API keys, or private keys in `Project.md`, `Testing.md`, `.clinerules`, `.clineignore`, `Tasks\`, or any GitHub folder.
 
-## Engineering & Security Standards (Mandatory)
-- **Zero External Python Dependencies:** Use Python 3 stdlib (`tkinter`, `sqlite3`, `urllib`, `ctypes` DPAPI) compatible with portable `Software\Thonny\python.exe` / `pythonw.exe` and frozen PyInstaller builds.
-- **6-Table Core SQLite 3.7+ Store (`Data\hub.db`):** Strictly 6 standard tables (`projects`, `workspaces`, `tasks`, `llms`, `settings`, `enhancements`) with zero views/triggers, `PRAGMA foreign_keys = ON`, and recoverable soft-delete (`is_deleted` / `deleted_at`) on `projects`, `workspaces`, and `tasks`.
-- **PowerShell 5.1 Compatibility:** Keep `.ps1` scripts ASCII-safe, UTF-8 without BOM, and verify syntax via `[System.Management.Automation.Language.Parser]::ParseFile(...)`.
-- **Strict Secret Isolation:** All usernames, passwords, and API keys stay strictly in per-user Windows DPAPI (`Data\vault.dpapi` + temporary DPAPI XMLs) and never enter `Project.md`, `Testing.md`, `.clinerules`, `.clineignore`, `Tasks\`, `hub.db`, `hub_events.jsonl`, or CLI arguments.
-- **Antivirus-Safe Design:** Must operate reliably alongside installed antivirus/security software (e.g. Kaspersky) without asking the user to alter AV settings (uses `System32\curl.exe --ssl-no-revoke`, loopback relays, Node.js Gemini relay, and LocalLLM port `11438`).
-- **Paired Release Build Rule:** Whenever `Releases\AI_Primer_Agent.exe` is built (`build_exe.ps1`), `Releases\AI_Primer_Agent_Setup.exe` MUST also be rebuilt automatically (`build_full_bundle.ps1`).
-- **Pre-Release Test Gate:** Before handoff, update `Specifications.md`, `Testing.md`, `Project.md`, `README.md`, and `bin\test_dev_hub.py` as needed and verify **100% PASS** (`Software\Thonny\python.exe -u bin\test_dev_hub.py --offline-only`).
-- **Task Documentation:** Log work under `Projects\AI Primer Agent\Tasks\<YYYY-MM-DD - Task Name>\` (`task.md` + `task.json`) with Goal, Findings, Exact Files Changed, and Verification Results.
+## PowerShell & Coding Standards (Mandatory)
+- **PowerShell 5.1 Compatibility:** Keep all `.ps1` scripts strictly ASCII-safe (no smart quotes, em-dashes, or Unicode symbols). Write config/text files as UTF-8 without BOM (`Write-Utf8NoBom`).
+- **Native Argument Quoting:** Never splat empty string arguments (`""`) to native executables in PowerShell 5.1 (e.g., `ssh-keygen -N ""` fails with `Too many arguments`). Use `Start-Process` with a single explicit `-ArgumentList` string instead.
+- **Formatting & Naming:**
+  - Blank lines before and after multi-line control blocks (`if`/`else`, `foreach`, `while`, `switch` and `case` sub-blocks, `try`/`finally`).
+  - Blank lines between variable assignment groups with dissimilar name prefixes.
+  - Use `snake_case` for local variables and `PascalCase` for parameters, functions, and non-local variables.
+- **Syntax Verification:** After editing any `.ps1` file, validate syntax with `[System.Management.Automation.Language.Parser]::ParseFile(...)` before finishing.
+- **Non-Destructive Scaffolding:** Never overwrite pre-existing user-edited `.clinerules`, `README.md`, `inventory.md`, or `vba-config.toml` files; only create them if missing.
+- **Conditional Shortcuts:** Never create Desktop shortcuts for programs that are already installed (check both pre-existing portable binaries and Windows Uninstall registry keys).
+
+## Remote SysAdmin Architecture
+1. **Default Temporary Client Machines (Zero Keys on Target, No PuTTY Required):**
+   - **macOS & Linux:** Use built-in Windows `ssh.exe` + `SSH_ASKPASS` + temporary per-user Windows DPAPI credentials (`connect_macos_ssh.ps1`, `connect_linux_ssh.ps1`, and shared `SysAdmin\bin\ssh-dpapi.ps1` + `ssh-askpass.cmd`/`ssh-askpass.ps1`). Purge temporary credentials when done via `-Disconnect`.
+   - **Windows Servers & Workstations:** Use WinRM / PowerShell Remoting (`connect_winrm.ps1` + `win-rm.ps1`) with Kerberos SSO (`-UseCurrentUser`) or temporary per-user DPAPI credentials (`-Disconnect` to purge), enforcing elevated Administrator privileges.
+   - Do not modify `%USERPROFILE%\.ssh\config`, `inventory.md`, or `~/.ssh/authorized_keys` on temporary client machines.
+2. **Managed / Repeatable Hosts (Key-Based OpenSSH):**
+   - Use native OpenSSH with `id_ed25519_ops` and fail-fast `%USERPROFILE%\.ssh\config` (`BatchMode yes`, `ConnectTimeout 10`).
+   - Initial one-time password logins over Windows `ssh.exe` require `-o BatchMode=no`.
+   - **macOS Troubleshooting Note (macOS Tahoe+):** Enable **System Settings -> General -> Sharing -> Remote Login** first. If `ping` or SSH times out, check **System Settings -> Network -> Firewall -> Options**: turn **Enable stealth mode** OFF and ensure **Automatically allow built-in software to receive incoming connections** is ON.
+
+## Safety & Verification Rules
+- Never auto-approve remote `ssh`, `win-rm.ps1`, or `ssh-dpapi.ps1` commands.
+- Never push local development tooling (`novamira`, `Tasks/`, `WP_ENVIRONMENT_TYPE='local'`, `AIOS_NO_FIREWALL`) to live WordPress hosting.
+- Keep `get_ssl.ps1` isolated for live GoDaddy cPanel SSL operations.
+- Prefer targeted diffs (`replace_in_file`) over rewriting entire large scripts.
+
+## Living Contracts & Pre-Release Test Gate (Mandatory)
+- Maintain **`LICENSE`** (MIT), **`Project.md`**, **`README.md`**, **`Specifications.md`** (`SPEC-01`–`SPEC-54`), and **`Testing.md`** (`TEST-01`–`TEST-15` Core Suite + 66-test silent Regression Pack) alongside **`bin\test_dev_hub.py`** and **`bin\hub_regression_runner.py`**.
+- Application code must work reliably alongside installed antivirus/security software (e.g., Kaspersky) without asking the user to modify AV settings, or fail cleanly with user-friendly instructions.
+- **Single Unified Build:** Rebuild the standalone root `AI_Primer_Agent.exe` (with built-in first-run setup) via `Scripts\build_exe.ps1` (optional air-gapped archive via `Scripts\build_full_bundle.ps1 -OfflineBundle`).
+- Before offering any new or updated version of `AI_Primer_Agent.exe` to the user, update `Specifications.md` / `Testing.md` / `Project.md` / `README.md` / `bin\test_dev_hub.py` / `bin\hub_regression_runner.py` as needed and execute `bin\test_dev_hub.py` to **100% PASS**.
+
+## Task Documentation & Logging (Mandatory)
+- Log every enhancement, fix, or investigation as a Project Task under `Tasks\<Task Folder>\` (`task.md` + `task.json`, compatible with the Hub's Tasks loader; keep historical `YYYY-MM-DD - <Task Name>.md` logs intact where present).
+- Include: 1) Goal / Symptom, 2) Findings / Root Cause, 3) Changes Made (exact file paths), 4) Verification Results, and redact any personal usernames, passwords, or API keys.
+- Only read or write files inside the current task subfolder; do not scan unrelated historical folders under `Tasks/`.
 
 <!-- HUB:CROSS_OS_OPS:START -->
-## Default Cross-OS Target Administration Rules (Windows, macOS, Linux & Localhost)
-- **Clean, Compact & Succinct Coding (Mandatory):** All coding must be **clean, compact, and succinct** — write clear, idiomatic, minimal code without dead code, redundant wrappers, or unnecessary boilerplate.
-- **Default OS Scripting Skill/Tool:**
-  - **Windows hosts/targets:** Use **PowerShell** (`powershell-scripting` skill; `pwsh` / `powershell.exe`) as the default scripting skill/tool.
-  - **Non-Windows hosts/targets (Linux, macOS, Unix, containers):** Use **Bash scripting** (`bash-scripting` skill; `bash` / POSIX `sh`) as the default scripting skill/tool.
-- **Target Connectivity & Shells:** Provided the user supplies appropriate login/admin credentials for the target, you may connect to **localhost** or any **Windows**, **macOS**, or **Linux** target and run **PowerShell** (Windows) or **Bash** (macOS/Linux):
-  - **Localhost:** Run local PowerShell (`powershell.exe` / `pwsh`) on Windows or Bash directly on non-Windows hosts.
-  - **Remote Windows (WinRM / PowerShell):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<ps>"` or `SysAdmin\Windows\connect_winrm.ps1` / `win-rm.ps1` (Kerberos SSO or temporary DPAPI credentials).
-  - **Remote macOS / Linux (OpenSSH / Bash):** Use `SysAdmin\bin\sysadmin-run.ps1 -Target <alias> -Command "<bash>"` or `SysAdmin\MacOS\connect_macos_ssh.ps1` / `SysAdmin\Linux\connect_linux_ssh.ps1` (`SysAdmin\bin\ssh-dpapi.ps1` + `SSH_ASKPASS`; leave zero SSH keys on temporary client hosts).
-- **Default Operational Capabilities (Read-Only First & Output Truncated at Source):**
-  1. **System & Application Logs:** Interrogate Windows Event Logs (`Get-WinEvent`), IIS/Apache/PHP/app logs, Linux `journalctl` / `/var/log/*`, and macOS `log show` / `/var/log`.
-  2. **Target Configuration & Networking:** Inspect NICs, IPs, routes, DNS, listening ports, firewalls, services/daemons, and scheduled tasks/cron.
-  3. **Debugging Scripts & Program Code:** Validate syntax (`Parser::ParseFile`, `bash -n`, `py_compile`, `php -l`, `dotnet build`), trace execution, and use portable MCP debuggers (`mcp-debugger`, `xdebug` :9003, `chrome-devtools`).
-  4. **Deploying Config Changes & Installing Software:** Always present root cause, backup step, exact change/install command (`winget`/MSI/PowerShell, `brew`/`softwareupdate`, `apt`/`dnf`/`systemctl`), and rollback step before mutating a target, then verify post-change health.
-- **Authoritative Documentation First (`docs-hub` MCP):** Proactively query the matching `docs-hub` tool (`docs_ms_learn`, `docs_ietf_rfc`, `docs_apple`, `docs_context7`, `docs_tldr`, `docs_linux_wiki`, `docs_cve_intel`, `docs_wordpress`, `docs_python`, `docs_php`, `docs_mdn`) before guessing OS/protocol/CVE/API specifics.
-- **Strict Security:** Never print, log, or commit passwords, API keys, private keys, or DPAPI blobs; never send credentials to Cloud LLMs.
+## Default Cross-OS Target Administration Rules
+- **Clean, Compact & Succinct Coding (Mandatory):** All code must be clean, compact, and succinct — clear, idiomatic, minimal, with zero dead code or boilerplate.
+- **Default OS Shell:** Use **PowerShell** (`powershell-scripting`) on Windows and **Bash** (`bash-scripting`) on Linux/macOS.
+- **Output & Session Discipline:** Cap directory/log commands (`-Depth 2`, `Select-Object -First 30`, `| head -n 60`); avoid re-reading unchanged files already in context; keep one focused phase per Cline session (<40 messages).
+- **Authoritative Docs (only when `docs-hub` MCP is enabled):** Python 3 stdlib/APIs -> `docs_python` | Third-party libs -> `docs_context7`.
+- **Strict Security:** Never print, log, or commit passwords, API keys, private keys, or DPAPI blobs; never send secrets to Cloud LLMs.
 <!-- HUB:CROSS_OS_OPS:END -->

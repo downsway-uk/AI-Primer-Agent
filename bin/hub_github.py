@@ -163,6 +163,12 @@ def find_github_desktop_exe() -> str:
         for cand in sorted(base.glob("app-*/GitHubDesktop.exe"), reverse=True):
             if cand.is_file():
                 return str(cand)
+    for pf_env in ("ProgramFiles", "ProgramFiles(x86)"):
+        pf = os.environ.get(pf_env, "")
+        if pf:
+            cand = Path(pf) / "GitHub Desktop" / "GitHubDesktop.exe"
+            if cand.is_file():
+                return str(cand)
     return ""
 
 
@@ -414,12 +420,15 @@ def sync_workspace_to_github_folder(
     *,
     remote_url: str = "",
     app_root: Path | None = None,
+    require_existing_dest: bool = False,
 ) -> dict[str, Any]:
     """Mirror clean public-safe source, skills, templates, scripts & docs into github_dir while preserving .git/."""
     src = Path(source_dir).resolve()
     dst = Path(github_dir).resolve()
     if not src.is_dir():
         return {"ok": False, "summary": f"Source folder not found: {src}"}
+    if require_existing_dest and not dst.is_dir():
+        return {"ok": False, "summary": f"GitHub Folder does not exist: {dst}"}
     if src == dst:
         return {"ok": False, "summary": "Source and GitHub folders are identical — use git directly."}
 

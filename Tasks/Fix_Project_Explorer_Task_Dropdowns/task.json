@@ -1,0 +1,7 @@
+{
+  "title": "Fix Project Explorer Task Form Dropdowns Reverting Selections",
+  "status": "Completed",
+  "brag": "Blue",
+  "created_at": "2026-12-19",
+  "summary": "Fixed programmatic <<TreeviewSelect>> idle event in SharedConsoleSetupForm reverting Task Details dropdown selections (Status, Priority, Item Type, Application Area, UI Element) and added live Tk event-loop regression test in TEST-13."
+}

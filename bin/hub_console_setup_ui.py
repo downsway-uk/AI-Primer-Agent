@@ -98,6 +98,10 @@ class SharedConsoleSetupForm(tk.Frame):
         self._debounce_id: str | None = None
         self._loading = True
         self._selected_node_id: str = "project"
+        self._suppress_tree_select: bool = False
+        self._ignore_tree_select_iid: str | None = None
+        self._visible_card_key: str | None = None
+        self._key_fields_unlocked: dict[str, bool] = {"project": False, "workspace": False}
         self._node_meta: dict[str, dict[str, Any]] = {}
         self._show_hidden: bool = False
         self._hidden_branches: set[str] = set()
@@ -757,6 +761,24 @@ class SharedConsoleSetupForm(tk.Frame):
         if not hasattr(self, "hierarchy_tree") or not self.hierarchy_tree.winfo_exists():
             return
         cur_sel = select_id or self._selected_node_id or self._default_initial_node()
+        prev_sup = self._suppress_tree_select
+        self._suppress_tree_select = True
+        try:
+            self._populate_hierarchy_tree_nodes()
+        finally:
+            self._suppress_tree_select = prev_sup
+
+        self._update_hidden_btn_caption()
+        fallback = "project" if self.hierarchy_tree.exists("project") else (
+            next(iter(self.hierarchy_tree.get_children()), "llm")
+        )
+        self.select_node(
+            cur_sel if (cur_sel == "llm" or self.hierarchy_tree.exists(cur_sel)) else fallback,
+            load_form=False,
+        )
+        self._apply_key_field_locks()
+
+    def _populate_hierarchy_tree_nodes(self) -> None:
         self.hierarchy_tree.delete(*self.hierarchy_tree.get_children())
         self._node_meta.clear()
 
@@ -836,23 +858,17 @@ class SharedConsoleSetupForm(tk.Frame):
             else:
                 self._insert_tasks_under("project", _ico)
 
-        self._update_hidden_btn_caption()
-        fallback = "project" if self.hierarchy_tree.exists("project") else (
-            next(iter(self.hierarchy_tree.get_children()), "llm")
-        )
-        self.select_node(
-            cur_sel if (cur_sel == "llm" or self.hierarchy_tree.exists(cur_sel)) else fallback,
-            load_form=False,
-        )
-
     def _sync_task_ui_elements_for_area(self) -> None:
         if not hasattr(self, "task_elem_cb"):
             return
         area = self.t_area_v.get().strip()
         elems = tuple(sorted(bk.ENHANCEMENT_AREA_ELEMENTS.get(area, ("General",)), key=lambda s: s.lower())) if area else ("",)
         self.task_elem_cb.configure(values=elems)
-        if area and (not self.t_elem_v.get().strip() or self.t_elem_v.get().strip() not in elems):
-            self.t_elem_v.set(elems[0])
+        if area:
+            if not self.t_elem_v.get().strip() or self.t_elem_v.get().strip() not in elems:
+                self.t_elem_v.set(elems[0])
+        elif self.t_elem_v.get().strip():
+            self.t_elem_v.set("")
 
     def _sync_task_card_header(self) -> None:
         if not hasattr(self, "_task_card") or not self._task_card.winfo_exists():
@@ -930,12 +946,16 @@ class SharedConsoleSetupForm(tk.Frame):
         self._selected_node_id = node_id
         if node_id == "llm":
             if self.hierarchy_tree.selection():
+                self._ignore_tree_select_iid = ""
                 self.hierarchy_tree.selection_remove(*self.hierarchy_tree.selection())
             card_key = "llm"
         else:
             if not self.hierarchy_tree.exists(node_id):
                 return
             if self.hierarchy_tree.selection() != (node_id,):
+                # ttk.Treeview.selection_set queues <<TreeviewSelect>> asynchronously on idle;
+                # record the programmatic target so _on_tree_select does not overwrite unsaved form edits.
+                self._ignore_tree_select_iid = node_id
                 self.hierarchy_tree.selection_set(node_id)
                 self.hierarchy_tree.focus(node_id)
             meta = self._node_meta.get(node_id) or {"kind": "project", "card": "project"}
@@ -944,16 +964,32 @@ class SharedConsoleSetupForm(tk.Frame):
                 t_rec = next((t for t in self._tasks if t.get("uid") == meta["task_uid"]), None)
                 if t_rec is not None:
                     self._load_task_record_into_form(t_rec)
-        for k, card in self._detail_cards.items():
-            card.pack_forget()
-            if k == card_key:
-                card.pack(fill="both", expand=True, padx=4, pady=2)
+        if self._visible_card_key != card_key:
+            for k, card in self._detail_cards.items():
+                if k != card_key and card.winfo_manager():
+                    card.pack_forget()
+            target_card = self._detail_cards.get(card_key)
+            if target_card is not None and not target_card.winfo_manager():
+                target_card.pack(fill="both", expand=True, padx=4, pady=2)
+            self._visible_card_key = card_key
         self._sync_tree_toolbar()
 
     def _on_tree_select(self, _e=None) -> None:
+        if self._suppress_tree_select:
+            return
         sel = self.hierarchy_tree.selection()
-        if sel:
-            self.select_node(sel[0])
+        if not sel:
+            return
+        nid = sel[0]
+        if self._ignore_tree_select_iid is not None and nid == self._ignore_tree_select_iid:
+            self._ignore_tree_select_iid = None
+            return
+        self._ignore_tree_select_iid = None
+        if nid == self._selected_node_id:
+            meta = self._node_meta.get(nid) or {}
+            if meta.get("kind") == "task" and meta.get("task_uid") == self._active_task_uid and not self._creating_new_task:
+                return
+        self.select_node(nid)
 
     def _update_hidden_btn_caption(self) -> None:
         if not hasattr(self, "tree_hidden_btn"):
@@ -1346,33 +1382,41 @@ class SharedConsoleSetupForm(tk.Frame):
         c2.columnconfigure(1, weight=2)
         c2.columnconfigure(2, minsize=col2_w)
         c2.columnconfigure(3, weight=3)
-        c2.rowconfigure(3, weight=1)
+        c2.rowconfigure(4, weight=1)
 
-        self._mk_wrapped_caption(c2, "Workspace Name *:").grid(row=0, column=0, sticky="w", pady=9)
+        self._ws_lock_bar, self._ws_lock_lbl, self.ws_unlock_btn = self._build_lock_banner(c2, "workspace")
+        self._ws_lock_bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        self._ws_lock_bar.grid_remove()
+
+        self._mk_wrapped_caption(c2, "Workspace Name *:").grid(row=1, column=0, sticky="w", pady=9)
         self.ws_name_ent = ttk.Entry(c2, textvariable=self.wn_v, width=22)
-        self.ws_name_ent.grid(row=0, column=1, sticky="ew", padx=(8, 18), pady=9)
-        self._mk_wrapped_caption(c2, "Host / IP *:", wrap=self._spx(110)).grid(row=0, column=2, sticky="w", pady=9)
-        ttk.Entry(c2, textvariable=self.wh_v, width=22).grid(row=0, column=3, sticky="ew", padx=(8, 0), pady=9)
+        self.ws_name_ent.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=9)
+        self._mk_wrapped_caption(c2, "Host / IP *:", wrap=self._spx(110)).grid(row=1, column=2, sticky="w", pady=9)
+        self.ws_host_ent = ttk.Entry(c2, textvariable=self.wh_v, width=22)
+        self.ws_host_ent.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=9)
 
-        self._mk_wrapped_caption(c2, "Workspace OS *:").grid(row=1, column=0, sticky="w", pady=9)
+        self._mk_wrapped_caption(c2, "Workspace OS *:").grid(row=2, column=0, sticky="w", pady=9)
         self.ws_os_cb = ttk.Combobox(c2, textvariable=self.wo_v, values=("Linux", "macOS", "Windows 10", "Windows 11", "Windows Server"), state="readonly", width=19)
-        self.ws_os_cb.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=9)
+        self.ws_os_cb.grid(row=2, column=1, sticky="ew", padx=(8, 18), pady=9)
         self.ws_os_cb.bind("<<ComboboxSelected>>", self._on_workspace_os_change)
-        self._mk_wrapped_caption(c2, "Protocol / Port:", wrap=self._spx(110)).grid(row=1, column=2, sticky="w", pady=9)
+        self._mk_wrapped_caption(c2, "Protocol / Port:", wrap=self._spx(110)).grid(row=2, column=2, sticky="w", pady=9)
         pr_f = ttk.Frame(c2)
-        pr_f.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=9)
+        pr_f.grid(row=2, column=3, sticky="ew", padx=(8, 0), pady=9)
         w_this_pc, self.ws_this_pc_btn = self._make_fixed_action_btn(pr_f, "This PC", self._set_this_pc, px_w=w_bw, px_h=w_bh)
         w_this_pc.pack(side="right", padx=(8, 0))
-        ttk.Combobox(pr_f, textvariable=self.wp_v, values=("http", "https", "local", "rdp", "ssh-dpapi", "winrm"), state="readonly", width=10).pack(side="left", fill="x", expand=True)
-        ttk.Entry(pr_f, textvariable=self.wpt_v, width=6).pack(side="left", padx=(6, 0))
+        self.ws_proto_cb = ttk.Combobox(pr_f, textvariable=self.wp_v, values=("http", "https", "local", "rdp", "ssh-dpapi", "winrm"), state="readonly", width=10)
+        self.ws_proto_cb.pack(side="left", fill="x", expand=True)
+        self.ws_port_ent = ttk.Entry(pr_f, textvariable=self.wpt_v, width=6)
+        self.ws_port_ent.pack(side="left", padx=(6, 0))
 
-        self._mk_wrapped_caption(c2, "Site / App URL:").grid(row=2, column=0, sticky="w", pady=9)
+        self._mk_wrapped_caption(c2, "Site / App URL:").grid(row=3, column=0, sticky="w", pady=9)
         self.ws_url_ent = ttk.Entry(c2, textvariable=self.wu_v, width=48)
-        self.ws_url_ent.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
+        self.ws_url_ent.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
 
-        self._mk_wrapped_caption(c2, "Services:").grid(row=3, column=0, sticky="nw", pady=(12, 9))
+        self._mk_wrapped_caption(c2, "Services:").grid(row=4, column=0, sticky="nw", pady=(12, 9))
         svc_col = ttk.Frame(c2)
-        svc_col.grid(row=3, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=9)
+        svc_col.grid(row=4, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=9)
+        self._ws_services_col = svc_col
         s_top = ttk.Frame(svc_col)
         s_top.pack(fill="x")
         w_add_svc, self.add_svc_btn = self._make_fixed_action_btn(s_top, "Add Service", self._add_selected_service, px_w=w_bw, px_h=w_bh)
@@ -1392,9 +1436,9 @@ class SharedConsoleSetupForm(tk.Frame):
         self._svc_list_frame._keep_bg = True
         self._svc_list_frame.pack(fill="both", expand=True, pady=(8, 0))
 
-        self._mk_wrapped_caption(c2, "Workspace Folders:").grid(row=4, column=0, sticky="w", pady=9)
+        self._mk_wrapped_caption(c2, "Workspace Folders:").grid(row=5, column=0, sticky="w", pady=9)
         fr_f = ttk.Frame(c2)
-        fr_f.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
+        fr_f.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
         w_ws_addf, self.ws_add_folder_btn = self._make_fixed_action_btn(
             fr_f, "Add Folder", lambda: self._append_folder_to(self.wf_v, "Add Workspace Folder", "workspace"), px_w=w_bw, px_h=w_bh,
         )
@@ -1403,7 +1447,7 @@ class SharedConsoleSetupForm(tk.Frame):
         self.ws_folders_ent.pack(side="left", fill="x", expand=True)
 
         ws_foot = ttk.Frame(c2)
-        ws_foot.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(16, 2))
+        ws_foot.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(16, 2))
         w_ws_save, self.verify_ws_btn = self._make_fixed_action_btn(ws_foot, "Verify / Save", self._verify_save_workspace, px_w=w_bw, px_h=w_bh, accent=True)
         w_ws_save.pack(side="right")
         ws_wraps: list[tk.Frame] = [w_this_pc, w_add_svc, w_ws_addf]
@@ -1466,7 +1510,7 @@ class SharedConsoleSetupForm(tk.Frame):
         col0_w = self._spx(136)
         col2_w = self._spx(136)
         p_bw, p_bh = self._measure_uniform_btn_size(
-            ("Browse...", "Add Folder", "Sync to GitHub", "Secret Audit", "GitHub Desktop", "Verify / Save"),
+            ("Browse...", "Sync to GitHub", "GitHub Desktop", "Verify / Save"),
             min_w=116,
             min_h=30,
         )
@@ -1476,19 +1520,23 @@ class SharedConsoleSetupForm(tk.Frame):
         c3.columnconfigure(1, weight=1, uniform="pcol")
         c3.columnconfigure(2, minsize=col2_w)
         c3.columnconfigure(3, weight=1, uniform="pcol")
-        c3.rowconfigure(5, weight=1)
+        c3.rowconfigure(6, weight=1)
 
-        self._mk_wrapped_caption(c3, "Project Name *:").grid(row=0, column=0, sticky="w", pady=8)
+        self._proj_lock_bar, self._proj_lock_lbl, self.proj_unlock_btn = self._build_lock_banner(c3, "project")
+        self._proj_lock_bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 8))
+        self._proj_lock_bar.grid_remove()
+
+        self._mk_wrapped_caption(c3, "Project Name *:").grid(row=1, column=0, sticky="w", pady=8)
         self.proj_name_ent = ttk.Entry(c3, textvariable=self.pn_v, width=26)
-        self.proj_name_ent.grid(row=0, column=1, sticky="ew", padx=(8, 18), pady=8)
-        self._mk_wrapped_caption(c3, "Project Type *:").grid(row=0, column=2, sticky="w", pady=8)
+        self.proj_name_ent.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=8)
+        self._mk_wrapped_caption(c3, "Project Type *:").grid(row=1, column=2, sticky="w", pady=8)
         pt_cb = ttk.Combobox(c3, textvariable=self.pt_v, values=list(PLATFORMS), state="readonly", width=22)
-        pt_cb.grid(row=0, column=3, sticky="ew", padx=(8, 0), pady=8)
+        pt_cb.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=8)
         self.proj_type_cb = pt_cb
 
-        self._mk_wrapped_caption(c3, "Project Folder *:").grid(row=1, column=0, sticky="w", pady=8)
+        self._mk_wrapped_caption(c3, "Project Folder *:").grid(row=2, column=0, sticky="w", pady=8)
         pd_row = ttk.Frame(c3)
-        pd_row.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
+        pd_row.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
         w_p_browse, self.proj_browse_btn = self._make_fixed_action_btn(
             pd_row, "Browse...", self._pick_project_dir, px_w=p_bw, px_h=p_bh,
         )
@@ -1496,10 +1544,10 @@ class SharedConsoleSetupForm(tk.Frame):
         self.proj_dir_ent = ttk.Entry(pd_row, textvariable=self.pd_v, width=42)
         self.proj_dir_ent.pack(side="left", fill="x", expand=True)
 
-        self._mk_wrapped_caption(c3, "Project Template:").grid(row=2, column=0, sticky="w", pady=8)
+        self._mk_wrapped_caption(c3, "Project Template:").grid(row=3, column=0, sticky="w", pady=8)
         self.ptpl_cb = ttk.Combobox(c3, textvariable=self.ptpl_v, state="readonly", width=44)
-        self.ptpl_cb.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
-        self.ptpl_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_template_selected("project"))
+        self.ptpl_cb.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
+        self.ptpl_cb.bind("<<ComboboxSelected>>", lambda _e: None if self.is_key_fields_locked("project") else self._on_template_selected("project"))
 
         self._proj_ai_row = ttk.Frame(c3)
         self._mk_wrapped_caption(self._proj_ai_row, "Describe Project:").pack(side="left")
@@ -1507,12 +1555,14 @@ class SharedConsoleSetupForm(tk.Frame):
             self._proj_ai_row, "Generate Template", lambda: self._run_ai_template("project"), px_w=p_bw, px_h=p_bh,
         )
         w_p_gen.pack(side="right", padx=(6, 0))
-        ttk.Checkbutton(self._proj_ai_row, text="Save", variable=self.proj_ai_save_v).pack(side="right", padx=(6, 0))
-        ttk.Entry(self._proj_ai_row, textvariable=self.proj_ai_desc_v, width=32).pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.proj_ai_save_chk = ttk.Checkbutton(self._proj_ai_row, text="Save", variable=self.proj_ai_save_v)
+        self.proj_ai_save_chk.pack(side="right", padx=(6, 0))
+        self.proj_ai_desc_ent = ttk.Entry(self._proj_ai_row, textvariable=self.proj_ai_desc_v, width=32)
+        self.proj_ai_desc_ent.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
         self._proj_ai_status_lbl = ttk.Label(c3, textvariable=self.proj_ai_status_v, font=("Segoe UI", 8))
         self._proj_fields_frame = ttk.Frame(c3)
-        self._proj_fields_frame.grid(row=5, column=0, columnspan=4, sticky="nsew", pady=(4, 6))
+        self._proj_fields_frame.grid(row=6, column=0, columnspan=4, sticky="nsew", pady=(4, 6))
         self._proj_fields_frame.columnconfigure(0, minsize=col0_w)
         self._proj_fields_frame.columnconfigure(1, weight=1, uniform="pcol")
         self._proj_fields_frame.columnconfigure(2, minsize=col2_w)
@@ -1530,18 +1580,18 @@ class SharedConsoleSetupForm(tk.Frame):
     ) -> None:
         # GitHub Repository rows placed directly on the same 4-column grid (no nested frame offset, no hide/unhide)
         gh_hdr = ttk.Frame(c3)
-        gh_hdr.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(10, 4))
+        gh_hdr.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(10, 4))
         ttk.Label(gh_hdr, text="GitHub Repository", font=("Segoe UI", 9, "bold"), foreground="#0c2d57").pack(side="left")
         ttk.Separator(gh_hdr, orient="horizontal").pack(side="left", fill="x", expand=True, padx=(10, 0))
         self._gh_box = gh_hdr
 
-        self._mk_wrapped_caption(c3, "GitHub Repo URL:").grid(row=7, column=0, sticky="w", pady=7)
+        self._mk_wrapped_caption(c3, "GitHub Repo URL:").grid(row=8, column=0, sticky="w", pady=7)
         self.proj_gh_url_ent = ttk.Entry(c3, textvariable=self.pg_url_v, width=48)
-        self.proj_gh_url_ent.grid(row=7, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
+        self.proj_gh_url_ent.grid(row=8, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
 
-        self._mk_wrapped_caption(c3, "GitHub Folder:").grid(row=8, column=0, sticky="w", pady=7)
+        self._mk_wrapped_caption(c3, "GitHub Folder:").grid(row=9, column=0, sticky="w", pady=7)
         gh_dir_row = ttk.Frame(c3)
-        gh_dir_row.grid(row=8, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
+        gh_dir_row.grid(row=9, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
         w_gh_browse, self.proj_gh_browse_btn = self._make_fixed_action_btn(
             gh_dir_row, "Browse...", self._pick_github_dir, px_w=btn_w, px_h=btn_h,
         )
@@ -1549,51 +1599,45 @@ class SharedConsoleSetupForm(tk.Frame):
         self.proj_gh_dir_ent = ttk.Entry(gh_dir_row, textvariable=self.pg_dir_v, width=40)
         self.proj_gh_dir_ent.pack(side="left", fill="x", expand=True)
 
-        # Row 9: Full-width GitHub status text (never collides with or crushes action buttons)
-        self._mk_wrapped_caption(c3, "GitHub Status:").grid(row=9, column=0, sticky="w", pady=(7, 3))
+        # Row 10: Full-width GitHub status text (never collides with or crushes action buttons)
+        self._mk_wrapped_caption(c3, "GitHub Status:").grid(row=10, column=0, sticky="w", pady=(7, 3))
         self.proj_gh_status_lbl = tk.Label(
             c3, textvariable=self.pg_status_v, bg=PANE_EN_BG, fg="#334155",
             font=("Segoe UI", 8), anchor="w", justify="left",
         )
-        self.proj_gh_status_lbl.grid(row=9, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(7, 3))
+        self.proj_gh_status_lbl.grid(row=10, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(7, 3))
 
-        # Row 10: Right-aligned GitHub action buttons (guaranteed full uniform width, zero clipping)
+        # Row 11: Right-aligned GitHub action buttons — Sync to GitHub (auto-audits) | GitHub Desktop
         gh_act = ttk.Frame(c3)
-        gh_act.grid(row=10, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(2, 6))
+        gh_act.grid(row=11, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(2, 6))
+        self._gh_act_bar = gh_act
         w_gh_desk, self.proj_gh_desktop_btn = self._make_fixed_action_btn(
             gh_act, "GitHub Desktop", self._open_project_github_desktop, px_w=btn_w, px_h=btn_h,
         )
         w_gh_desk.pack(side="right")
-        w_gh_aud, self.proj_gh_audit_btn = self._make_fixed_action_btn(
-            gh_act, "Secret Audit", self._audit_project_github_folder, px_w=btn_w, px_h=btn_h,
-        )
-        w_gh_aud.pack(side="right", padx=(0, 8))
         w_gh_sync, self.proj_gh_sync_btn = self._make_fixed_action_btn(
             gh_act, "Sync to GitHub", self._sync_project_to_github, px_w=btn_w, px_h=btn_h,
         )
         w_gh_sync.pack(side="right", padx=(0, 8))
 
-        # Row 11: Clean Footer Action Bar (pack right-side buttons BEFORE expanding status badge so buttons never shrink)
+        # Row 12: Clean Footer Action Bar (pack right-side button BEFORE expanding status badge so button never shrinks)
         p_foot = ttk.Frame(c3)
-        p_foot.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+        p_foot.grid(row=12, column=0, columnspan=4, sticky="ew", pady=(10, 2))
         w_p_save, self.verify_proj_btn = self._make_fixed_action_btn(
             p_foot, "Verify / Save", self._verify_save_project, px_w=btn_w, px_h=btn_h, accent=True,
         )
         w_p_save.pack(side="right")
-        w_p_addf, self.proj_add_folder_btn = self._make_fixed_action_btn(
-            p_foot, "Add Folder", lambda: self._append_folder_to(self.pf_extra_v, "Add Project Folder", "project"), px_w=btn_w, px_h=btn_h,
-        )
-        w_p_addf.pack(side="right", padx=(0, 8))
         p_badge = tk.Label(p_foot, text="Not Verified", bg=PANE_EN_BG, fg=BRAG_HEX["amber"], font=("Segoe UI", 8, "bold"), anchor="w")
         p_badge.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self._badge_lbls["project"] = p_badge
 
         self.proj_action_btn_wraps: list[tk.Frame] = list(leading_wraps) + [
-            w_p_addf, w_gh_browse, w_gh_sync, w_gh_aud, w_gh_desk, w_p_save,
+            w_gh_browse, w_gh_sync, w_gh_desk, w_p_save,
         ]
         self._refresh_panel_badge("project")
         pt_cb.bind("<<ComboboxSelected>>", self._on_project_type_change)
         self._refresh_github_status_label()
+        self._sync_github_button_states()
 
     def _pick_github_dir(self) -> None:
         init_d = self.pg_dir_v.get().strip() or r"C:\Development\GitHub"
@@ -1601,42 +1645,67 @@ class SharedConsoleSetupForm(tk.Frame):
         if d:
             self.pg_dir_v.set(d)
             self._refresh_github_status_label()
+            self._sync_github_button_states()
             self._mark_dirty("project")
+
+    @staticmethod
+    def _set_action_btn_enabled(btn: tk.Button | None, enabled: bool) -> None:
+        if btn is None or not btn.winfo_exists():
+            return
+        target_st = "normal" if enabled else "disabled"
+        try:
+            if str(btn.cget("state")) != target_st:
+                btn.configure(state=target_st)
+            btn.configure(
+                bg=("#e6e6e6" if enabled else "#f4f4f4"),
+                fg=("#000000" if enabled else "#888888"),
+                relief=("raised" if enabled else "flat"),
+                cursor=("hand2" if enabled else "arrow"),
+            )
+        except tk.TclError:
+            pass
+
+    def _sync_github_button_states(self) -> None:
+        gdir = self.pg_dir_v.get().strip() if hasattr(self, "pg_dir_v") else ""
+        sync_ok = bool(gdir) and Path(gdir).is_dir()
+        ghd_ok = bool(bk.find_github_desktop_exe())
+        self._set_action_btn_enabled(getattr(self, "proj_gh_sync_btn", None), sync_ok)
+        self._set_action_btn_enabled(getattr(self, "proj_gh_desktop_btn", None), ghd_ok)
 
     def _refresh_github_status_label(self) -> None:
         gdir = self.pg_dir_v.get().strip()
         if not gdir:
             self.pg_status_v.set("Optional: set GitHub Repo URL & local GitHub Desktop folder.")
+            self._sync_github_button_states()
             return
         try:
             st = bk.get_github_repo_status(gdir, app_root=self._app_root)
             self.pg_status_v.set(st.get("summary") or "Ready")
         except Exception as ex:
             self.pg_status_v.set(f"Git check: {ex}")
+        self._sync_github_button_states()
 
     def _sync_project_to_github(self) -> dict[str, Any] | None:
         pdir = self.pd_v.get().strip()
         gdir = self.pg_dir_v.get().strip()
         gurl = self.pg_url_v.get().strip()
         if not pdir or not gdir:
-            self._report_panel_validation("project", False, "Set both Project Folder and GitHub Folder before syncing.")
+            self._report_panel_validation("project", False, "Set both Project Folder and an existing GitHub Folder before syncing.")
             return None
-        res = bk.sync_workspace_to_github_folder(pdir, gdir, remote_url=gurl, app_root=self._app_root)
-        self.pg_status_v.set(str(res.get("summary") or ""))
-        self._report_panel_validation("project", bool(res.get("ok")), str(res.get("summary") or ""))
-        return res
-
-    def _audit_project_github_folder(self) -> dict[str, Any] | None:
-        target = self.pg_dir_v.get().strip() or self.pd_v.get().strip()
-        if not target:
-            self._report_panel_validation("project", False, "Select a GitHub Folder or Project Folder to audit.")
+        if not Path(gdir).is_dir():
+            self._report_panel_validation("project", False, f"GitHub Folder does not exist: {gdir}")
             return None
-        res = bk.scan_github_folder(target)
+        res = bk.sync_workspace_to_github_folder(
+            pdir, gdir, remote_url=gurl, app_root=self._app_root, require_existing_dest=True,
+        )
         self.pg_status_v.set(str(res.get("summary") or ""))
         self._report_panel_validation("project", bool(res.get("ok")), str(res.get("summary") or ""))
         return res
 
     def _open_project_github_desktop(self) -> None:
+        if not bk.find_github_desktop_exe():
+            self._sync_github_button_states()
+            return
         target = self.pg_dir_v.get().strip() or self.pd_v.get().strip()
         ok, msg = bk.open_in_github_desktop(target)
         self.pg_status_v.set(msg)
@@ -1858,13 +1927,138 @@ class SharedConsoleSetupForm(tk.Frame):
                 if not hasattr(ch, "_enabled_state"):
                     cur_st = str(ch.cget("state"))
                     ch._enabled_state = "readonly" if cur_st == "readonly" else "normal"
+                target_st = ch._enabled_state if enabled else "disabled"
                 try:
-                    ch.configure(state=(ch._enabled_state if enabled else "disabled"))
+                    if str(ch.cget("state")) != target_st:
+                        ch.configure(state=target_st)
                     if isinstance(ch, tk.Text):
-                        ch.configure(bg=("#ffffff" if enabled else "#e8e8e8"), fg=(PANE_EN_FG if enabled else PANE_DIS_FG))
+                        t_bg = "#ffffff" if enabled else "#e8e8e8"
+                        t_fg = PANE_EN_FG if enabled else PANE_DIS_FG
+                        if str(ch.cget("bg")) != t_bg or str(ch.cget("fg")) != t_fg:
+                            ch.configure(bg=t_bg, fg=t_fg)
                 except tk.TclError:
                     pass
             SharedConsoleSetupForm._set_subtree_enabled(ch, enabled)
+
+    def _build_lock_banner(self, parent: tk.Misc, card_key: str) -> tuple[tk.Frame, tk.Label, tk.Button]:
+        bar = tk.Frame(parent, bg="#fff8e6", bd=1, relief="solid", padx=8, pady=4)
+        bar._keep_bg = True
+        lbl = tk.Label(bar, text="", bg="#fff8e6", fg="#7c4a03", font=("Segoe UI", 8, "bold"), anchor="w", justify="left")
+        lbl._keep_bg = True
+        btn = tk.Button(
+            bar, text="Unlock Key Fields",
+            command=lambda k=card_key: self._toggle_key_fields_lock(k),
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000", padx=8, pady=1,
+        )
+        btn._keep_bg = True
+        btn.pack(side="right", padx=(8, 0))
+        lbl.pack(side="left", fill="x", expand=True)
+        return bar, lbl, btn
+
+    def _active_tasks(self) -> list[dict[str, Any]]:
+        by_uid = {str(t.get("uid") or ""): t for t in self._tasks}
+        out: list[dict[str, Any]] = []
+        for t in self._tasks:
+            cur: dict[str, Any] | None = t
+            seen: set[str] = set()
+            is_hid = False
+            while cur is not None:
+                if cur.get("hidden"):
+                    is_hid = True
+                    break
+                p_iid = str(cur.get("parent_iid") or "")
+                if p_iid in by_uid and p_iid not in seen:
+                    seen.add(p_iid)
+                    cur = by_uid[p_iid]
+                else:
+                    break
+            if not is_hid:
+                out.append(t)
+        return out
+
+    def has_active_tasks(self) -> bool:
+        return bool(self._active_tasks())
+
+    def is_key_fields_locked(self, card_key: str) -> bool:
+        return self.has_active_tasks() and not bool(self._key_fields_unlocked.get(card_key, False))
+
+    def _key_widgets_for(self, card_key: str) -> list[tk.Widget]:
+        attrs = (
+            ("proj_name_ent", "proj_type_cb", "proj_dir_ent", "proj_browse_btn", "ptpl_cb", "proj_ai_desc_ent", "proj_ai_save_chk", "proj_ai_gen_btn")
+            if card_key == "project"
+            else ("ws_name_ent", "ws_host_ent", "ws_os_cb", "ws_proto_cb", "ws_port_ent", "ws_this_pc_btn", "ws_url_ent")
+        )
+        return [w for a in attrs if (w := getattr(self, a, None)) is not None and w.winfo_exists()]
+
+    def _toggle_key_fields_lock(self, card_key: str, *, confirm: bool = True) -> bool:
+        if not self.has_active_tasks():
+            self._key_fields_unlocked[card_key] = False
+            self._apply_key_field_locks()
+            return False
+        if not self._key_fields_unlocked.get(card_key, False):
+            if confirm:
+                label = "Project" if card_key == "project" else "Workspace"
+                ok = messagebox.askyesno(
+                    f"Unlock Key {label} Details?",
+                    f"This project already has active Task(s).\n\n"
+                    f"Changing key {label} details (Name, Type, Folder, Template, Host, or OS) "
+                    f"may affect existing task links or templates.\n\n"
+                    f"Unlock key {label} fields for intentional editing?",
+                    parent=self._app,
+                )
+                if not ok:
+                    return False
+            self._key_fields_unlocked[card_key] = True
+        else:
+            self._key_fields_unlocked[card_key] = False
+        self._apply_key_field_locks()
+        return True
+
+    def _apply_key_field_locks(self) -> None:
+        n_tasks = len(self._active_tasks())
+        has_tasks = n_tasks > 0
+        if not has_tasks:
+            self._key_fields_unlocked["project"] = False
+            self._key_fields_unlocked["workspace"] = False
+        for card_key, label, bar_attr, lbl_attr, btn_attr in (
+            ("project", "Project", "_proj_lock_bar", "_proj_lock_lbl", "proj_unlock_btn"),
+            ("workspace", "Workspace", "_ws_lock_bar", "_ws_lock_lbl", "ws_unlock_btn"),
+        ):
+            bar, lbl, btn = getattr(self, bar_attr, None), getattr(self, lbl_attr, None), getattr(self, btn_attr, None)
+            locked = has_tasks and not bool(self._key_fields_unlocked.get(card_key, False))
+            if bar is not None and bar.winfo_exists():
+                if not has_tasks:
+                    bar.grid_remove()
+                else:
+                    bar.grid()
+                    bg, fg = ("#fff8e6", "#7c4a03") if locked else ("#e8eef6", "#0c2d57")
+                    s_pl = "s" if n_tasks != 1 else ""
+                    msg = (
+                        f"Key {label} fields locked ({n_tasks} active task{s_pl}) — click 'Unlock Key Fields' to edit."
+                        if locked else f"Key {label} fields unlocked — click 'Verify / Save' to save and re-lock."
+                    )
+                    bar.configure(bg=bg)
+                    if lbl is not None and lbl.winfo_exists():
+                        lbl.configure(text=msg, bg=bg, fg=fg)
+                    if btn is not None and btn.winfo_exists():
+                        btn.configure(text=("Unlock Key Fields" if locked else "Re-Lock"), state="normal")
+            for w in self._key_widgets_for(card_key):
+                if not hasattr(w, "_enabled_state"):
+                    w._enabled_state = "readonly" if str(w.cget("state")) == "readonly" else "normal"
+                target_st = "disabled" if locked else w._enabled_state
+                try:
+                    if str(w.cget("state")) != target_st:
+                        w.configure(state=target_st)
+                    if isinstance(w, tk.Button):
+                        w.configure(
+                            bg=("#f4f4f4" if locked else "#e6e6e6"),
+                            fg=("#888888" if locked else "#000000"),
+                            relief=("flat" if locked else "raised"),
+                            cursor=("arrow" if locked else "hand2"),
+                        )
+                except tk.TclError:
+                    pass
 
     def _sync_panel_locks(self) -> None:
         # Keep all four panels usable and NEVER overwrite an explicit red validation error or green save confirmation!
@@ -1872,6 +2066,8 @@ class SharedConsoleSetupForm(tk.Frame):
         self._set_subtree_enabled(getattr(self, "_ws_card", None), True)
         self._set_subtree_enabled(getattr(self, "_proj_card", None), True)
         self._set_subtree_enabled(getattr(self, "_task_card", None), True)
+        self._apply_key_field_locks()
+        self._sync_github_button_states()
 
         for key in ("llm", "workspace", "project", "task"):
             if self._panel_errors.get(key):
@@ -1883,6 +2079,8 @@ class SharedConsoleSetupForm(tk.Frame):
 
     # --- Workspace Services Dropdown + Other (Name/Description + Port) & Folders ---
     def _set_this_pc(self) -> None:
+        if self.is_key_fields_locked("workspace"):
+            return
         self.wn_v.set("localhost")
         self.wh_v.set("127.0.0.1")
         self.wo_v.set(self._detect_os())
@@ -1891,11 +2089,15 @@ class SharedConsoleSetupForm(tk.Frame):
         self._on_workspace_os_change()
 
     def _on_workspace_os_change(self, *_a) -> None:
+        if self.is_key_fields_locked("workspace"):
+            return
         self._refresh_service_dropdown()
         self._sync_templates_for_context()
         self._mark_dirty("workspace")
 
     def _on_project_type_change(self, *_a) -> None:
+        if self.is_key_fields_locked("project"):
+            return
         self._refresh_service_dropdown()
         self._sync_templates_for_context()
         self._mark_dirty("project")
@@ -1982,6 +2184,8 @@ class SharedConsoleSetupForm(tk.Frame):
             self.refresh_hierarchy_tree(select_id=panel_key)
 
     def _pick_project_dir(self) -> None:
+        if self.is_key_fields_locked("project"):
+            return
         d = filedialog.askdirectory(parent=self._app, title="Select Project Folder", initialdir=self.pd_v.get() or str(self._app_root))
         if d:
             self.pd_v.set(d)
@@ -2018,8 +2222,8 @@ class SharedConsoleSetupForm(tk.Frame):
         ai_row = self._proj_ai_row if is_proj else self._task_ai_row
         st_lbl = self._proj_ai_status_lbl if is_proj else self._task_ai_status_lbl
         if choice == hpb.AI_GENERATE_OPTION:
-            ai_row.grid(row=(3 if is_proj else 5), column=0, columnspan=4, sticky="ew", pady=(4, 0))
-            st_lbl.grid(row=(4 if is_proj else 6), column=0, columnspan=4, sticky="w", pady=(1, 0))
+            ai_row.grid(row=(4 if is_proj else 5), column=0, columnspan=4, sticky="ew", pady=(4, 0))
+            st_lbl.grid(row=(5 if is_proj else 6), column=0, columnspan=4, sticky="w", pady=(1, 0))
             tpl = self._active_proj_tpl if is_proj else self._active_task_tpl
             self._render_template_fields(kind, tpl if (tpl and tpl.get("is_ai_generated")) else None)
         elif (not is_proj) and choice == STANDARD_ITEM_TEMPLATE:
@@ -2391,6 +2595,8 @@ class SharedConsoleSetupForm(tk.Frame):
                 ok, msg = True, f"Verified & Saved ({nm} / {os_t})"
         except Exception as ex:
             ok, msg = False, f"Workspace save failed: {ex}"
+        if ok and self.has_active_tasks():
+            self._key_fields_unlocked["workspace"] = False
         return self._report_panel_validation("workspace", bool(ok), msg)
 
     def _verify_save_project(self) -> bool:
@@ -2433,6 +2639,8 @@ class SharedConsoleSetupForm(tk.Frame):
                 ok, msg = True, f"Verified & Saved ({pname} / {ptype})"
         except Exception as ex:
             ok, msg = False, f"Project save failed: {ex}"
+        if ok and self.has_active_tasks():
+            self._key_fields_unlocked["project"] = False
         return self._report_panel_validation("project", bool(ok), msg)
 
     def _collect_task_form_payload(self) -> dict[str, Any]:

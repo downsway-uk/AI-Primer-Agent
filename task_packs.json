@@ -1,0 +1,251 @@
+{
+  "schema_version": "1.0",
+  "project_name": "AI Primer Agent",
+  "platform": "Python",
+  "generated_at": "2026-12-19",
+  "packs": [
+    {
+      "pack_id": "TP-COMMON-01",
+      "title": "New Application Onboarding & Ownership Baseline",
+      "category": "governance",
+      "platform": "All",
+      "safety_mode": "guarded_write",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-01",
+      "description": "Scan a new application folder via /app-owner-onboarding, identify missing tools/skills/user info, and establish non-destructive living ownership files.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Read-only scan & gap audit (Plan mode)",
+          "action_type": "command",
+          "command_hint": "Apply /app-owner-onboarding (Workflow A) on C:\\Development\\AI\\AI Agents\\AI Primer Agent: map stack, architecture, tests, clutter, and list missing tools, Agent Skills, or user decisions.",
+          "expected": "Concise discovery summary, clutter list, and gap audit confirmed by user."
+        },
+        {
+          "seq_no": 2,
+          "title": "Scaffold living ownership files & verify baseline",
+          "action_type": "verification",
+          "command_hint": "Non-destructively create/sync .clineignore, .gitignore, .ignore, .clinerules, Project.md (Quick State), Specifications.md, Testing.md, and README.md; run existing baseline checks.",
+          "expected": "All required ownership files accurate with zero plaintext secrets; baseline check status recorded."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-COMMON-07",
+      "title": "Existing Application Living-Docs Audit & Drift Refresh",
+      "category": "governance",
+      "platform": "All",
+      "safety_mode": "guarded_write",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-01",
+      "description": "Audit an existing application's living project files against the live codebase via /app-owner-onboarding and surgically fix drift or missing files.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Audit ownership files for drift & missing pieces (Plan mode)",
+          "action_type": "verification",
+          "command_hint": "Apply /app-owner-onboarding (Workflow B) on C:\\Development\\AI\\AI Agents\\AI Primer Agent: check .clinerules, .clineignore/.gitignore/.ignore, Project.md, Specifications.md, Testing.md, README.md, tools/skills gaps, and secret hygiene.",
+          "expected": "Compact drift table (OK / Missing / Drifted / Secret Risk) and surgical update plan approved by user."
+        },
+        {
+          "seq_no": 2,
+          "title": "Apply non-destructive refresh & re-verify baseline",
+          "action_type": "verification",
+          "command_hint": "Update only drifted/missing sections while preserving user prose and HUB:* fenced blocks; run baseline test/lint gate.",
+          "expected": "All living ownership files reflect current reality; baseline gate verified."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-COMMON-02",
+      "title": "Secret Hygiene & Non-Destructive Security Audit",
+      "category": "security",
+      "platform": "All",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-002",
+      "linked_spec": "SPEC-02",
+      "description": "Verify zero hardcoded credentials, API keys, tokens, or personal usernames in source, docs, SQLite, or Logs.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Verify .clineignore secret exclusions",
+          "action_type": "verification",
+          "command_hint": "Confirm .clineignore excludes *.env, *.key, *.pem, *.dpapi, *vault*, *secret*, *credential*, *password*.",
+          "expected": "All sensitive globs blocked from Cloud LLM context."
+        },
+        {
+          "seq_no": 2,
+          "title": "Scan living docs & logs for credentials",
+          "action_type": "verification",
+          "command_hint": "Scan Project.md, Specifications.md, Testing.md, and Logs/errors.jsonl for plaintext secrets.",
+          "expected": "Zero credential or username leaks detected."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-COMMON-03",
+      "title": "Database Schema, Audit Columns & Bottom-Up Completion Check",
+      "category": "data",
+      "platform": "All",
+      "safety_mode": "sandbox",
+      "level": "integration",
+      "linked_req": "REQ-003",
+      "linked_spec": "SPEC-03",
+      "description": "Verify FK integrity, automatic updated_by/updated_from/updated_at columns, lookup_values, and strict bottom-up Completed (Blue) roll-up.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Run PRAGMA integrity_check & foreign_key_check",
+          "action_type": "verification",
+          "command_hint": "Run PRAGMA foreign_keys=ON, integrity_check, and foreign_key_check in temp sandbox.",
+          "expected": "integrity_check=ok and 0 FK violations."
+        },
+        {
+          "seq_no": 2,
+          "title": "Verify audit columns & bottom-up completion guard",
+          "action_type": "verification",
+          "command_hint": "Confirm all tables stamp updated_by/updated_from/updated_at and block premature Completed status.",
+          "expected": "Audit stamps populated; premature completion blocked."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-COMMON-04",
+      "title": "UI/UX Monochrome Greyscale, BRAG Status & Inline Editor Gate",
+      "category": "ui",
+      "platform": "All",
+      "safety_mode": "readonly",
+      "level": "integration",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-04",
+      "description": "Verify pure greyscale (R==G==B) surfaces, BRAG status-only coloring, editable (#ffffff) vs read-only (#e4e4e4) field contrast, and button states.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Audit surface greyscale & BRAG status exclusivity",
+          "action_type": "verification",
+          "command_hint": "Confirm zero color-tinted panel fills and bold BRAG reserved solely for status text/dots.",
+          "expected": "100% pure greyscale panels; BRAG strictly status-only."
+        },
+        {
+          "seq_no": 2,
+          "title": "Verify read-only contrast & button availability",
+          "action_type": "verification",
+          "command_hint": "Confirm PK/FK/audit fields use shaded grey (#e4e4e4) and unavailable buttons stay disabled.",
+          "expected": "Clear editability contrast and accurate button states."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-COMMON-05",
+      "title": "Pre-Release 3-Tier Testing & ISO 29119 Quality Gate",
+      "category": "release",
+      "platform": "All",
+      "safety_mode": "readonly",
+      "level": "release",
+      "linked_req": "REQ-005",
+      "linked_spec": "SPEC-05",
+      "description": "Execute Unit, Integration, and System test suites to 100% PASS, update Testing.md, and archive ISO 29119-3 Completion Report.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Execute 3-tier automated test suite",
+          "action_type": "command",
+          "command_hint": "Run Unit, Integration, and System tiers cleanly to 100% PASS.",
+          "expected": "Exit 0, 0 failures, zero unintended mutations."
+        },
+        {
+          "seq_no": 2,
+          "title": "Archive ISO 29119-3 Completion Report",
+          "action_type": "verification",
+          "command_hint": "Update Testing.md Latest Verification Run and record test run in SQLite test_runs.",
+          "expected": "Gate verdict recorded as PASS_MINOR_GATE or RELEASE_APPROVED."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-COMMON-06",
+      "title": "AI Console Non-Destructive Smoke Pack",
+      "category": "smoke",
+      "platform": "All",
+      "safety_mode": "readonly",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-05",
+      "description": "Strictly non-destructive AI Console checks: conversational source-LLM caption + read-only actionable commands (pwd, ls, Plan-mode login).",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Non-actionable prompt source-LLM caption check",
+          "action_type": "llm_prompt",
+          "command_hint": "Hi",
+          "expected": "Direct LLM reply with explicit source-LLM caption."
+        },
+        {
+          "seq_no": 2,
+          "title": "Non-destructive actionable command check (pwd/ls)",
+          "action_type": "cline_tool",
+          "command_hint": "Run pwd and ls in the current directory",
+          "expected": "Actions Taken reported with zero filesystem mutations."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-PY-01",
+      "title": "Python Syntax, Import & Dependency Hygiene Check",
+      "category": "quality",
+      "platform": "Python",
+      "safety_mode": "readonly",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-06",
+      "description": "Compile all Python modules in AI Primer Agent via py_compile and verify clean imports and dependency manifests.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Compile all Python modules",
+          "action_type": "command",
+          "command_hint": "python -m py_compile <modified_modules.py>",
+          "expected": "Exit 0 with zero syntax errors."
+        },
+        {
+          "seq_no": 2,
+          "title": "Verify minimal dependencies & clean imports",
+          "action_type": "verification",
+          "command_hint": "Check imports and requirements.txt / pyproject.toml for undeclared packages.",
+          "expected": "All runtime imports resolve cleanly."
+        }
+      ]
+    },
+    {
+      "pack_id": "TP-PY-02",
+      "title": "Python Isolated Sandbox Unit & Integration Test Run",
+      "category": "testing",
+      "platform": "Python",
+      "safety_mode": "sandbox",
+      "level": "integration",
+      "linked_req": "REQ-004",
+      "linked_spec": "SPEC-05",
+      "description": "Run unit and integration suites inside isolated temp directories and verify zero side effects on C:\\Development\\AI\\AI Agents\\AI Primer Agent.",
+      "steps": [
+        {
+          "seq_no": 1,
+          "title": "Run Tier 1 Unit tests (<2s)",
+          "action_type": "command",
+          "command_hint": "python -m unittest discover -s tests/unit",
+          "expected": "100% PASS, exit 0."
+        },
+        {
+          "seq_no": 2,
+          "title": "Run Tier 2 Integration tests (temp sandbox)",
+          "action_type": "command",
+          "command_hint": "python -m unittest discover -s tests/integration",
+          "expected": "100% PASS, zero files left behind in workspace."
+        }
+      ]
+    }
+  ]
+}

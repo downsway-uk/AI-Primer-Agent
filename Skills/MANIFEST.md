@@ -1,17 +1,18 @@
-# Ai Agent Assistant — Open-Standard Agent Skills Manifest
+# AI Primer Agent — Open-Standard Agent Skills Manifest
 
-All skills in this folder conform to the **Agent Skills Open Standard** (`https://agentskills.io/specification`) and are compatible with **Cline** (CLI `v3.0.76+`, VS Code extension, Ai Agent Assistant), **Claude Code**, **OpenCode**, **Codex**, **Cursor**, and **GitHub Copilot**.
+All skills in this folder conform to the **Agent Skills Open Standard** (`https://agentskills.io/specification`) and are compatible with **Cline** (CLI `v3.0.76+`, VS Code extension, AI Primer Agent), **Claude Code**, **OpenCode**, **Codex**, **Cursor**, and **GitHub Copilot**.
 
 ## Discovery & Portability
 - **Global Open-Standard Path:** `%USERPROFILE%\.agents\skills\` (automatically discovered by Cline and compatible agents across all projects and folders).
-- **Isolated Bundled Cline Skills:** `<APP_ROOT>\Cline\skills\` (non-destructively synced by `bin\hub_skills.py`).
-- **Portable Suite Mirror:** `C:\Development\AI\AI Agents\AI Primer Agent\Skills\` (bundled in `Ai_Agent_Assistant_Setup.exe` and non-destructively synced into `<APP_ROOT>\Cline\skills\` and `%USERPROFILE%\.agents\skills\` by `relocate_suite.ps1` / `hub_skills.py` — never overwriting user-edited skills).
+- **Isolated Bundled Cline Skills:** `<APP_ROOT>\Software\Cline\skills\` (non-destructively synced by `bin\hub_skills.py`).
+- **Portable Suite Mirror:** `C:\Development\AI\AI Agents\AI Primer Agent\Skills\` (bundled in `AI_Primer_Agent.exe` and non-destructively synced into `<APP_ROOT>\Software\Cline\skills\` and `%USERPROFILE%\.agents\skills\` by `Scripts\relocate_suite.ps1` / `hub_skills.py` — never overwriting user-edited skills).
 
-## Installed Skills (26 Total)
+## Installed Skills (27 Total)
 
-### 1. IT Services (formerly SysAdmin) — Cross-OS Administration, Scripting, Discovery, Diagnosis & Deployment (11)
+### 1. IT Services, App Ownership & Cross-OS Operations — Administration, Onboarding, Scripting, Discovery, Diagnosis & Deployment (12)
 | Skill | Source | License | Domain |
 | :--- | :--- | :--- | :--- |
+| `app-owner-onboarding` | AI Primer Agent (Bespoke, Universal Default) | MIT | Onboard any new application folder or audit & refresh existing living project files (`.clinerules`, `.clineignore`, `Project.md`, `Specifications.md`, `Testing.md`, `README.md`) and identify missing skills, tools, or user info |
 | `cross-os-target-admin` | AI Primer Agent (Bespoke, Universal Default) | MIT | Core IT Services across localhost & remote Windows (WinRM / RDP `:3389`), Linux & macOS (OpenSSH DPAPI): logs, networking, WordPress/app repair, debugging & safe software deployment |
 | `github-repo-ops` | AI Primer Agent (Bespoke, Universal Default) | MIT | Portable Git, GitHub CLI (`gh`), GitHub Desktop sync, secret & >50 MB pre-push auditing |
 | `powershell-scripting` | AI Primer Agent (Bespoke, Default Windows Host/Target) | MIT | Default Windows scripting skill: clean, compact, succinct PowerShell 5.1 / 7 (`pwsh`), AST `Parser::ParseFile`, remoting & Pester |

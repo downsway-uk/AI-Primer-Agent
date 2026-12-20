@@ -12,8 +12,9 @@ import hub_paths as _hp
 
 _HUB_MANAGED_MARKER = ".hub_managed_skill"
 
-# Universal Cross-OS IT & GitHub operations baseline included by default in EVERY Project Type
+# Universal Cross-OS IT, App Ownership & GitHub operations baseline included by default in EVERY Project Type
 BASE_DEFAULT_SKILLS: tuple[str, ...] = (
+    "app-owner-onboarding",
     "cross-os-target-admin",
     "github-repo-ops",
     "sysadmin-it-discovery",
@@ -117,6 +118,7 @@ SERVICE_SKILL_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = 
 )
 
 ACTIVITY_SKILL_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
+    (("onboard", "ownership", "living doc", "clinerules", "clineignore", "project files", "audit docs", "refresh docs", "drift"), ("app-owner-onboarding", "verification-before-completion"), "Application onboarding & living-docs ownership"),
     (("discover", "inventory", "audit", "baseline"), ("sysadmin-it-discovery",), "Discovery activity"),
     (("diagnos", "troubleshoot", "incident", "triage", "outage", "crash"), ("sysadmin-incident-diagnosis", "debugging-wizard", "monitoring-expert"), "Diagnosis / Troubleshooting"),
     (("deploy", "release", "rollout", "pipeline", "docker", "ci/cd"), ("devops-engineer", "sre-engineer", "verification-before-completion"), "Deployment activity"),

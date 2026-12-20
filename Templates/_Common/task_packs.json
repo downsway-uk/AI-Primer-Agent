@@ -1,21 +1,36 @@
 {
   "schema_version": "1.0",
   "scope": "common",
-  "description": "Reusable cross-project Task Packs & non-destructive verification checklists seeded into every new Ai Agent Assistant Project.",
+  "description": "Reusable cross-project Task Packs & non-destructive verification checklists seeded into every new AI Primer Agent Project.",
   "packs": [
     {
       "pack_id": "TP-COMMON-01",
-      "title": "Project Onboarding & Living Docs Baseline",
+      "title": "New Application Onboarding & Ownership Baseline",
       "category": "governance",
       "platform": "All",
-      "safety_mode": "readonly",
+      "safety_mode": "guarded_write",
       "level": "unit",
       "linked_req": "REQ-001",
       "linked_spec": "SPEC-01",
-      "description": "Read-only discovery of project layout, toolchain, Requirements (REQ-xxx), Specifications (SPEC-xx), and ADRs.",
+      "description": "Scan a new application folder via /app-owner-onboarding, identify missing tools/skills/user info, and establish non-destructive living ownership files.",
       "steps": [
-        {"seq_no": 1, "title": "Inspect workspace layout (read-only)", "action_type": "command", "command_hint": "Inspect {{PROJECT_DIR}} and verify Project.md, Specifications.md, Testing.md, .clinerules, .clineignore.", "expected": "All living project files exist with valid metadata."},
-        {"seq_no": 2, "title": "Populate Requirements, Specs & ADRs", "action_type": "manual", "command_hint": "Update REQ-001+, SPEC-01+, and ADR-001+ for {{PROJECT_NAME}}.", "expected": "Every requirement maps to a Spec and automated Test ID."}
+        {"seq_no": 1, "title": "Read-only scan & gap audit (Plan mode)", "action_type": "command", "command_hint": "Apply /app-owner-onboarding (Workflow A) on {{PROJECT_DIR}}: map stack, architecture, tests, clutter, and list missing tools, Agent Skills, or user decisions.", "expected": "Concise discovery summary, clutter list, and gap audit confirmed by user."},
+        {"seq_no": 2, "title": "Scaffold living ownership files & verify baseline", "action_type": "verification", "command_hint": "Non-destructively create/sync .clineignore, .gitignore, .ignore, .clinerules, Project.md (Quick State), Specifications.md, Testing.md, and README.md; run existing baseline checks.", "expected": "All required ownership files accurate with zero plaintext secrets; baseline check status recorded."}
+      ]
+    },
+    {
+      "pack_id": "TP-COMMON-07",
+      "title": "Existing Application Living-Docs Audit & Drift Refresh",
+      "category": "governance",
+      "platform": "All",
+      "safety_mode": "guarded_write",
+      "level": "unit",
+      "linked_req": "REQ-001",
+      "linked_spec": "SPEC-01",
+      "description": "Audit an existing application's living project files against the live codebase via /app-owner-onboarding and surgically fix drift or missing files.",
+      "steps": [
+        {"seq_no": 1, "title": "Audit ownership files for drift & missing pieces (Plan mode)", "action_type": "verification", "command_hint": "Apply /app-owner-onboarding (Workflow B) on {{PROJECT_DIR}}: check .clinerules, .clineignore/.gitignore/.ignore, Project.md, Specifications.md, Testing.md, README.md, tools/skills gaps, and secret hygiene.", "expected": "Compact drift table (OK / Missing / Drifted / Secret Risk) and surgical update plan approved by user."},
+        {"seq_no": 2, "title": "Apply non-destructive refresh & re-verify baseline", "action_type": "verification", "command_hint": "Update only drifted/missing sections while preserving user prose and HUB:* fenced blocks; run baseline test/lint gate.", "expected": "All living ownership files reflect current reality; baseline gate verified."}
       ]
     },
     {

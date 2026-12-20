@@ -1,0 +1,51 @@
+# .ignore (Python — ripgrep/search_codebase ignore for non-git workspaces)
+# .clineignore (Python)
+# Virtual environments (prefer .venv/), bytecode, build outputs & test/lint caches
+.venv/
+.build_venv/
+*_venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Logs, transcripts, release binaries & non-code artifacts (prevent search pollution)
+Logs/
+History/
+Releases/
+**/*.log
+**/*.jsonl
+Cline_History*.txt
+**/*.exe
+**/*.lnk
+**/*.docx
+**/*.pdf
+**/*.pptx
+
+# Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*
+
+# HUB:AUTO_IGNORE:START
+# Detected pre-existing non-code / reference / build artifacts
+.suite_root.txt
+AI_Primer_Agent.exe
+Issues.txt
+QUICKSTART.txt
+# HUB:AUTO_IGNORE:END

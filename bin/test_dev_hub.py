@@ -361,13 +361,17 @@ def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
         "SysAdmin/Windows/win-rm.ps1",
         "SysAdmin/bin/ssh-dpapi.ps1",
         "SysAdmin/bin/sysadmin-run.ps1",
+        "Skills/app-owner-onboarding/SKILL.md",
         "Skills/cross-os-target-admin/SKILL.md",
         "Skills/powershell-scripting/SKILL.md",
         "Skills/bash-scripting/SKILL.md",
     ):
         assert (IDE_ROOT / rel).is_file(), f"Missing Core IT Services asset: {rel}"
-    for sk in ("cross-os-target-admin", "powershell-scripting", "bash-scripting"):
+    for sk in ("app-owner-onboarding", "cross-os-target-admin", "powershell-scripting", "bash-scripting"):
         assert (hp.get_portable_cline_home(IDE_ROOT) / "skills" / sk / "SKILL.md").is_file(), f"Missing synced skill {sk}"
+    ob_txt = (IDE_ROOT / "Skills" / "app-owner-onboarding" / "SKILL.md").read_text(encoding="utf-8")
+    for kw in ("Workflow A", "Workflow B", ".clinerules", ".clineignore", "Project.md", "Specifications.md", "Testing.md", "Zero Plaintext Secrets"):
+        assert kw in ob_txt, f"Missing '{kw}' in app-owner-onboarding SKILL.md"
     # Verify 3rd-party tools live under Software\ while LocalLLM stays at root
     sw_dir = hp.get_software_dir(IDE_ROOT)
     assert sw_dir.is_dir(), f"Missing Software directory: {sw_dir}"
@@ -379,7 +383,15 @@ def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
         assert kw in sk_txt, f"Missing '{kw}' in cross-os-target-admin SKILL.md"
     for pf in bk.PLATFORMS:
         names = {s["name"] for s in hsk.resolve_skills_for_context(pf)}
-        assert "cross-os-target-admin" in names and "sysadmin-it-discovery" in names, (pf, names)
+        assert "app-owner-onboarding" in names and "cross-os-target-admin" in names and "sysadmin-it-discovery" in names, (pf, names)
+    # Verify App Ownership Playbook & Shared Task Packs cover both onboarding and existing-app drift refresh
+    import hub_playbooks as _hpb
+    for pf in bk.PLATFORMS:
+        t_ids = {t["id"] for t in _hpb.list_playbooks(platform=pf, entity_type="task")}
+        assert "app_owner_onboarding" in t_ids, (pf, t_ids)
+    tp_doc = json.loads((IDE_ROOT / "Templates" / "_Common" / "task_packs.json").read_text(encoding="utf-8"))
+    tp_ids = {p["pack_id"] for p in (tp_doc.get("packs") or [])}
+    assert {"TP-COMMON-01", "TP-COMMON-07"}.issubset(tp_ids), tp_ids
     # OS-aware default scripting skill/tool checks: Windows -> PowerShell; Non-Windows -> Bash; Mixed -> Both
     win_names = {s["name"] for s in hsk.resolve_skills_for_context("Python", [{"os_type": "Windows 11", "protocol": "local"}])}
     lin_names = {s["name"] for s in hsk.resolve_skills_for_context("Python", [{"os_type": "Ubuntu Linux", "protocol": "ssh-dpapi"}])}
@@ -389,10 +401,9 @@ def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
     assert "bash-scripting" in lin_names and "powershell-scripting" not in lin_names, lin_names
     assert "bash-scripting" in mac_names and "powershell-scripting" not in mac_names, mac_names
     assert "powershell-scripting" in mix_names and "bash-scripting" in mix_names, mix_names
-    import hub_playbooks as _hpb
     assert "PowerShell" in _hpb.default_services_for_project_type("Python", "Windows 11")
     assert "Bash Shell" in _hpb.default_services_for_project_type("Python", "Ubuntu Linux")
-    return "Core IT Services (SSH/WinRM/RDP/WP) + OS-aware default skills (Windows->PowerShell, non-Windows->Bash) verified"
+    return "Core IT Services (SSH/WinRM/RDP/WP), App Ownership Onboarding Skill/Template & OS-aware default skills verified"
 
 
 def test_08_workspaces_multi_type_connectors_and_skills_sync() -> str:
@@ -1598,6 +1609,15 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert (pdir / ".cline" / "skills" / "cross-os-target-admin" / "SKILL.md").is_file()
             r_load = app.open_or_init_project_folder(str(pdir))
             assert r_load and r_load["action"] == "loaded"
+            # Before any Task exists, Project Explorer key Project & Workspace identity fields MUST be editable (unlocked)
+            sf_pre = app.show_console_setup_form()
+            app.update_idletasks()
+            assert sf_pre.has_active_tasks() is False and sf_pre.is_key_fields_locked("project") is False and sf_pre.is_key_fields_locked("workspace") is False
+            assert str(sf_pre.proj_name_ent.cget("state")) == "normal" and str(sf_pre.proj_type_cb.cget("state")) == "readonly"
+            assert str(sf_pre.proj_dir_ent.cget("state")) == "normal" and str(sf_pre.proj_browse_btn.cget("state")) == "normal"
+            assert str(sf_pre.ptpl_cb.cget("state")) == "readonly" and str(sf_pre.ws_name_ent.cget("state")) == "normal"
+            app._sync_console_view_mode(launch_cline=False)
+
             app.open_playbook_form(entity_type="task", host="console")
             pb = app._console_active_inline
             assert isinstance(pb, hub.pb_ui.InlinePlaybookPanel)
@@ -1661,7 +1681,11 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             # Verify all Project Details & Workspace Details buttons are DPI-aware uniform sizes with ZERO caption clipping!
             btn_fnt = sf._btn_font()
             pbtn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.proj_action_btn_wraps}
-            assert len(pbtn_dims) == 1 and len(sf.proj_action_btn_wraps) == 7, pbtn_dims
+            assert len(pbtn_dims) == 1 and len(sf.proj_action_btn_wraps) == 5, pbtn_dims
+            assert not hasattr(sf, "proj_add_folder_btn"), "Bottom-right Add Folder button should be removed from Project Details"
+            assert not hasattr(sf, "proj_gh_audit_btn"), "Redundant standalone Secret Audit button should be removed from Project Details"
+            gh_pack_order = [w.winfo_children()[0].cget("text") for w in sf._gh_act_bar.pack_slaves()]
+            assert gh_pack_order == ["GitHub Desktop", "Sync to GitHub"], gh_pack_order
             for w_p in sf.proj_action_btn_wraps:
                 ch_b = w_p.winfo_children()[0]
                 assert int(w_p.cget("width")) >= btn_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_p.cget("width"))
@@ -1682,8 +1706,8 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert int(sf._task_fields_frame.columnconfigure(0)["minsize"]) == expected_col0
             assert int(sf._ws_card.columnconfigure(0)["minsize"]) == expected_col0
             assert int(sf._proj_card.columnconfigure(0)["minsize"]) == expected_col0
-            assert int(sf._proj_card.rowconfigure(5)["weight"]) >= 1
-            assert int(sf._ws_card.rowconfigure(3)["weight"]) >= 1
+            assert int(sf._proj_card.rowconfigure(int(sf._proj_fields_frame.grid_info()["row"]))["weight"]) >= 1
+            assert int(sf._ws_card.rowconfigure(int(sf._ws_services_col.grid_info()["row"]))["weight"]) >= 1
             for w_left in (sf.task_type_cb, sf.task_title_ent, sf.task_area_cb, sf.tpl_cb, sf.task_desc_txt.master, sf.task_notes_txt.master, sf.task_folders_ent.master):
                 gi = w_left.grid_info()
                 assert int(gi["column"]) == 1, gi
@@ -1702,6 +1726,47 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert any("test_dev_hub.py" in v or "unittest" in v for v in all_cb_vals), all_cb_vals
 
             # + Task MUST be enabled on Project, Workspace, AND existing Task!
+            # (Note: NewITApp already has 1 task from _on_playbook_submitted above, so key Project & Workspace details are locked!)
+            assert sf.has_active_tasks() is True and sf.is_key_fields_locked("project") is True and sf.is_key_fields_locked("workspace") is True
+            for w_lk in (sf.proj_name_ent, sf.proj_type_cb, sf.proj_dir_ent, sf.proj_browse_btn, sf.ptpl_cb, sf.ws_name_ent, sf.ws_host_ent, sf.ws_os_cb, sf.ws_proto_cb, sf.ws_port_ent, sf.ws_this_pc_btn, sf.ws_url_ent):
+                assert str(w_lk.cget("state")) == "disabled", f"Expected locked widget {w_lk} to be disabled, got {w_lk.cget('state')}"
+            for w_en in (sf.proj_gh_url_ent, sf.verify_proj_btn, sf.add_svc_btn, sf.ws_add_folder_btn, sf.verify_ws_btn):
+                assert str(w_en.cget("state")) != "disabled", f"Expected non-key control {w_en} to remain editable"
+            # 'Sync to GitHub' MUST be disabled when GitHub Folder is blank or missing, and enabled ONLY when it exists on disk!
+            orig_gh_dir = sf.pg_dir_v.get()
+            sf.pg_dir_v.set("")
+            assert str(sf.proj_gh_sync_btn.cget("state")) == "disabled"
+            missing_gh = Path(td) / "DoesNotExistGitHubFolder"
+            sf.pg_dir_v.set(str(missing_gh))
+            assert str(sf.proj_gh_sync_btn.cget("state")) == "disabled"
+            assert sf._sync_project_to_github() is None and not missing_gh.exists(), "Sync must NOT create a missing GitHub folder"
+            existing_gh = Path(td) / "ExistingGitHubFolder"
+            existing_gh.mkdir()
+            sf.pg_dir_v.set(str(existing_gh))
+            assert str(sf.proj_gh_sync_btn.cget("state")) == "normal"
+            # 'GitHub Desktop' MUST be enabled ONLY when GitHub Desktop is installed!
+            orig_find_ghd = bk.find_github_desktop_exe
+            try:
+                bk.find_github_desktop_exe = lambda: ""
+                sf._sync_github_button_states()
+                assert str(sf.proj_gh_desktop_btn.cget("state")) == "disabled"
+                bk.find_github_desktop_exe = lambda: r"C:\Fake\GitHubDesktop.exe"
+                sf._sync_github_button_states()
+                assert str(sf.proj_gh_desktop_btn.cget("state")) == "normal"
+            finally:
+                bk.find_github_desktop_exe = orig_find_ghd
+                sf.pg_dir_v.set(orig_gh_dir)
+                sf._sync_github_button_states()
+            # Intentional unlock re-enables key fields, and Verify / Save automatically re-locks them
+            assert sf._toggle_key_fields_lock("project", confirm=False) is True
+            assert sf.is_key_fields_locked("project") is False and str(sf.proj_name_ent.cget("state")) == "normal" and str(sf.proj_type_cb.cget("state")) == "readonly"
+            assert sf._verify_save_project() is True
+            assert sf.is_key_fields_locked("project") is True and str(sf.proj_name_ent.cget("state")) == "disabled"
+            assert sf._toggle_key_fields_lock("workspace", confirm=False) is True
+            assert sf.is_key_fields_locked("workspace") is False and str(sf.ws_name_ent.cget("state")) == "normal"
+            assert sf._verify_save_workspace() is True
+            assert sf.is_key_fields_locked("workspace") is True and str(sf.ws_name_ent.cget("state")) == "disabled"
+
             sf.wf_v.set(str(pdir))
             sf._services.append({"name": "WordPress", "port": 80, "url": ""})
             sf.refresh_hierarchy_tree(select_id="project")
@@ -1757,6 +1822,18 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             sf.select_node(rem_hid)
             assert sf._remove_selected_child(confirm=False) is True
             assert sf.hierarchy_tree.exists("wsfld_0") and len(sf._hidden_items) == 0
+            # Removing all remaining active tasks must automatically unlock key Project & Workspace fields; restoring re-locks!
+            for rem_t in [str(t["uid"]) for t in list(sf._tasks) if not t.get("hidden")]:
+                if sf.hierarchy_tree.exists(rem_t):
+                    sf.select_node(rem_t)
+                    assert sf._remove_selected_child(confirm=False) is True
+            assert sf.has_active_tasks() is False and sf.is_key_fields_locked("project") is False and sf.is_key_fields_locked("workspace") is False
+            assert str(sf.proj_name_ent.cget("state")) == "normal" and str(sf.ws_name_ent.cget("state")) == "normal"
+            if not sf._show_hidden:
+                sf._toggle_show_hidden()
+            sf.select_node(t_proj_uid)
+            assert sf._remove_selected_child(confirm=False) is True
+            assert sf.has_active_tasks() is True and sf.is_key_fields_locked("project") is True and str(sf.proj_name_ent.cget("state")) == "disabled"
             # Verify Removed Task + Service + Folder stay hidden across disk re-sync AND fresh Project Explorer restart!
             t_rem_dir = str(pdir / "Tasks" / "PersistHiddenTask")
             t_rem = bk.upsert_task_db(str(pdir), t_rem_dir, title="PersistHiddenTask", db_path=app._db_path)
@@ -1895,7 +1972,50 @@ def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubAp
             assert err_uid and sf.hierarchy_tree.parent(err_uid) == task_node
             assert "Error: RDP Port Timeout Bug" in str(sf.hierarchy_tree.item(err_uid, "text"))
 
+            # Regression check: changing Task dropdowns (Status, Priority, Item Type, Application Area, UI Element, Template)
+            # MUST persist across full Tk event-loop ticks (queued <<TreeviewSelect>> must NEVER revert unsaved edits!)
+            sf.select_node(task_node)
+            app.update()
+            sf.t_status_v.set("In Progress")
+            sf.task_status_cb.event_generate("<<ComboboxSelected>>")
+            app.update()
+            assert sf.t_status_v.get() == "In Progress", f"Status reverted after Tk idle tick: {sf.t_status_v.get()}"
+            sf.t_prio_v.set("High")
+            sf.task_prio_cb.event_generate("<<ComboboxSelected>>")
+            app.update()
+            assert sf.t_prio_v.get() == "High", f"Priority reverted: {sf.t_prio_v.get()}"
+            sf.t_type_v.set("Enhancement Request")
+            sf.task_type_cb.event_generate("<<ComboboxSelected>>")
+            app.update()
+            assert sf.t_type_v.get() == "Enhancement Request" and str(sf._task_card.cget("text")) == "Enhancement Details"
+            first_area = next(a for a in sf.task_area_cb["values"] if a)
+            sf.t_area_v.set(first_area)
+            sf.task_area_cb.event_generate("<<ComboboxSelected>>")
+            app.update()
+            assert sf.t_area_v.get() == first_area and sf.t_elem_v.get() in sf.task_elem_cb["values"]
+            # Clearing Application Area also clears UI Element cleanly
+            sf.t_area_v.set("")
+            sf.task_area_cb.event_generate("<<ComboboxSelected>>")
+            app.update()
+            assert sf.t_area_v.get() == "" and sf.t_elem_v.get() == ""
+            # Save the updated Status/Priority/Item Type, switch away to Project and back -> must reload saved values
+            sf.t_type_v.set("Task")
+            sf.task_type_cb.event_generate("<<ComboboxSelected>>")
+            sf.t_status_v.set("Blocked")
+            sf.task_status_cb.event_generate("<<ComboboxSelected>>")
+            app.update()
+            assert sf._verify_save_task() is True
+            app.update()
+            sf.select_node("project")
+            app.update()
+            sf.select_node(task_node)
+            app.update()
+            assert sf.t_status_v.get() == "Blocked" and sf.t_prio_v.get() == "High" and sf.t_type_v.get() == "Task", (
+                sf.t_status_v.get(), sf.t_prio_v.get(), sf.t_type_v.get()
+            )
             # Mark Closed & Reopen auto-stamps / clears Closed date
+            sf.select_node(err_uid)
+            app.update()
             assert sf._toggle_task_closed() is True
             assert sf.t_status_v.get() == "Closed" and "Closed: —" not in sf.t_dates_v.get()
             assert sf._toggle_task_closed() is True
