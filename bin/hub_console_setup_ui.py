@@ -31,7 +31,9 @@ BRAG_HEX = {"green": "#1e7a46", "amber": "#b45309", "red": "#c62828"}
 PLATFORMS = tuple(sorted(proj.PLATFORM_TEMPLATE_DIRS.keys(), key=lambda s: s.lower()))
 WORK_ITEM_TYPES = ("Task", "Error Report", "Enhancement Request")
 WORK_ITEM_PRIORITIES = ("High", "Medium", "Low")
-WORK_ITEM_STATUSES = ("Open", "In Progress", "Blocked", "Completed", "Closed")
+WORK_ITEM_STATUSES = ("Open", "Scheduled", "In Progress", "Failed", "Completed", "Closed")
+TASK_SCHEDULE_TYPES = ("One-Off", "Scheduled")
+TASK_SCHEDULE_CADENCES = ("Hourly", "Daily", "Weekly", "Monthly", "On Startup")
 STANDARD_ITEM_TEMPLATE = "(Standard Form — No Playbook)"
 
 
@@ -441,6 +443,7 @@ class SharedConsoleSetupForm(tk.Frame):
         self.wpt_v = tk.StringVar(value=str(ws.get("port") or 0))
         self.wu_v = tk.StringVar(value=ws.get("url", ""))
         self.svc_choice_v = tk.StringVar(value="")
+        self.svc_port_v = tk.StringVar(value="")
         self.other_svc_name_v = tk.StringVar(value="")
         self.other_svc_port_v = tk.StringVar(value="0")
         wf_list = [str(f).strip() for f in (ws.get("folders") or []) if str(f).strip()]
@@ -464,7 +467,15 @@ class SharedConsoleSetupForm(tk.Frame):
         self.tt_v = tk.StringVar(value=str(tsk.get("title") or ""))
         self.t_type_v = tk.StringVar(value=str(tsk.get("item_type") or "Task"))
         self.t_prio_v = tk.StringVar(value=str(tsk.get("priority") or "Medium"))
-        self.t_status_v = tk.StringVar(value=str(tsk.get("status") or "Open"))
+        init_st = str(tsk.get("status") or "Open")
+        if init_st == "Blocked":
+            init_st = "Failed"
+        self.t_status_v = tk.StringVar(value=init_st if init_st in WORK_ITEM_STATUSES else "Open")
+        init_sc_t = "Scheduled" if str(tsk.get("schedule_type") or "").strip().lower() == "scheduled" else "One-Off"
+        self.t_sched_type_v = tk.StringVar(value=init_sc_t)
+        init_cad = str(tsk.get("schedule_cadence") or "Daily").strip()
+        self.t_sched_cad_v = tk.StringVar(value=init_cad if init_cad in TASK_SCHEDULE_CADENCES else "Daily")
+        self.t_sched_time_v = tk.StringVar(value=str(tsk.get("schedule_time") or "").strip())
         areas_all = ("",) + tuple(bk.ENHANCEMENT_AREA_ELEMENTS.keys())
         init_area = str(tsk.get("app_area") or "")
         self.t_area_v = tk.StringVar(value=init_area if init_area in areas_all else "")
@@ -699,63 +710,89 @@ class SharedConsoleSetupForm(tk.Frame):
             return "Enhancement", "enhancement"
         return "Task", "task"
 
-    def _insert_tasks_under(self, parent_iid: str, _ico) -> None:
-        """Render active (and in-place hidden when Show Hidden is ON) Tasks, Errors & Enhancements under parent_iid."""
-        for t_rec in list(self._tasks):
-            p_iid = str(t_rec.get("parent_iid") or "project")
-            if p_iid != parent_iid:
-                continue
-            is_hid = bool(t_rec.get("hidden"))
-            if is_hid and not self._show_hidden:
-                continue
-            tid = str(t_rec["uid"])
-            item_type = str(t_rec.get("item_type") or "Task").strip() or "Task"
-            prefix, ico_key = self._work_item_prefix(item_type)
-            t_title = str(t_rec.get("title") or f"(New {prefix})")
-            prio = str(t_rec.get("priority") or "Medium").strip()
-            status = str(t_rec.get("status") or "").strip()
-            if is_hid:
-                hidx, hrec = self._find_hidden_record("task", task_uid=tid)
-                self.hierarchy_tree.insert(
-                    parent_iid, "end", iid=tid,
-                    text=f" {prefix}: {t_title}  [Hidden]",
-                    values=("Hidden",), tags=("branch_task", "hidden_item"), open=True, **_ico("hidden"),
-                )
-                self._node_meta[tid] = {
-                    "kind": "task", "item_type": item_type, "parent": parent_iid, "task_uid": tid,
-                    "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"),
-                    "hidden": True, "hidden_index": hidx,
-                    "record": hrec or {"kind": "task", "task_uid": tid, "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"), "label": t_title},
-                    "label": t_title, "card": "task",
-                }
+    def _insert_one_task_node(self, tree_parent: str, logical_parent: str, t_rec: dict[str, Any], _ico) -> None:
+        tid = str(t_rec["uid"])
+        is_hid = bool(t_rec.get("hidden"))
+        item_type = str(t_rec.get("item_type") or "Task").strip() or "Task"
+        prefix, ico_key = self._work_item_prefix(item_type)
+        t_title = str(t_rec.get("title") or f"(New {prefix})")
+        prio = str(t_rec.get("priority") or "Medium").strip()
+        status = str(t_rec.get("status") or "").strip()
+        if status == "Blocked":
+            status = "Failed"
+        sched_type = str(t_rec.get("schedule_type") or "one_off").strip().lower()
+        sched_cad = str(t_rec.get("schedule_cadence") or "").strip()
+        if is_hid:
+            hidx, hrec = self._find_hidden_record("task", task_uid=tid)
+            self.hierarchy_tree.insert(
+                tree_parent, "end", iid=tid,
+                text=f" {prefix}: {t_title}  [Hidden]",
+                values=("Hidden",), tags=("branch_task", "hidden_item"), open=True, **_ico("hidden"),
+            )
+            self._node_meta[tid] = {
+                "kind": "task", "item_type": item_type, "parent": logical_parent, "task_uid": tid,
+                "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"),
+                "hidden": True, "hidden_index": hidx,
+                "record": hrec or {"kind": "task", "task_uid": tid, "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"), "label": t_title},
+                "label": t_title, "card": "task",
+            }
+        else:
+            st_t, tg_t = self._node_status_tag("task")
+            if sched_type == "scheduled":
+                col_st = f"{sched_cad or 'Scheduled'} · {status or 'Scheduled'}"
+                tag_st = "item_closed" if status in ("Closed", "Completed") else ("item_error" if status == "Failed" else tg_t)
+            elif item_type == "Error Report":
+                col_st = f"{prio} · {status or 'Open'}"
+                tag_st = "item_closed" if status in ("Closed", "Completed") else "item_error"
+            elif item_type == "Enhancement Request":
+                col_st = f"{prio} · {status or 'Open'}"
+                tag_st = "item_closed" if status in ("Closed", "Completed") else ("item_error" if status == "Failed" else "item_enh")
             else:
-                st_t, tg_t = self._node_status_tag("task")
-                if item_type == "Error Report":
-                    col_st = f"{prio} · {status or 'Open'}"
-                    tag_st = "item_closed" if status in ("Closed", "Completed") else "item_error"
-                elif item_type == "Enhancement Request":
-                    col_st = f"{prio} · {status or 'Open'}"
-                    tag_st = "item_closed" if status in ("Closed", "Completed") else "item_enh"
-                else:
-                    col_st = status if status and status != "Not Started" else st_t
-                    tag_st = "item_closed" if status in ("Closed", "Completed") else tg_t
-                self.hierarchy_tree.insert(
-                    parent_iid, "end", iid=tid,
-                    text=f" {prefix}: {t_title}",
-                    values=(col_st,), tags=("branch_task", tag_st), open=True, **_ico(ico_key),
-                )
-                self._node_meta[tid] = {
-                    "kind": "task", "item_type": item_type, "parent": parent_iid, "task_uid": tid,
-                    "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"),
-                    "label": t_title, "card": "task",
-                }
-            for fidx, fld in enumerate(t_rec.get("folders") or []):
-                fid = f"{tid}_fld_{fidx}"
-                fname = Path(fld).name or fld
-                self.hierarchy_tree.insert(tid, "end", iid=fid, text=f" Folder: {fname}", values=("Folder",), tags=("child",), **_ico("folder"))
-                self._node_meta[fid] = {"kind": "folder", "parent": tid, "index": fidx, "path": fld, "label": fname, "card": "task"}
-            self._insert_hidden_leaves(tid)
-            self._insert_tasks_under(tid, _ico)
+                col_st = status if status and status != "Not Started" else st_t
+                tag_st = "item_closed" if status in ("Closed", "Completed") else ("item_error" if status == "Failed" else tg_t)
+            self.hierarchy_tree.insert(
+                tree_parent, "end", iid=tid,
+                text=f" {prefix}: {t_title}",
+                values=(col_st,), tags=("branch_task", tag_st), open=True, **_ico(ico_key),
+            )
+            self._node_meta[tid] = {
+                "kind": "task", "item_type": item_type, "parent": logical_parent, "task_uid": tid,
+                "schedule_type": sched_type,
+                "db_id": t_rec.get("db_id"), "enh_id": t_rec.get("enh_id"),
+                "label": t_title, "card": "task",
+            }
+        for fidx, fld in enumerate(t_rec.get("folders") or []):
+            fid = f"{tid}_fld_{fidx}"
+            fname = Path(fld).name or fld
+            self.hierarchy_tree.insert(tid, "end", iid=fid, text=f" Folder: {fname}", values=("Folder",), tags=("child",), **_ico("folder"))
+            self._node_meta[fid] = {"kind": "folder", "parent": tid, "index": fidx, "path": fld, "label": fname, "card": "task"}
+        self._insert_hidden_leaves(tid)
+        self._insert_tasks_under(tid, _ico)
+
+    def _insert_tasks_under(self, parent_iid: str, _ico) -> None:
+        """Render One-Off tasks directly under parent_iid and group Scheduled tasks under a separate Scheduled Tasks sub-group."""
+        matching = [
+            t_rec for t_rec in list(self._tasks)
+            if str(t_rec.get("parent_iid") or "project") == parent_iid
+            and ((not bool(t_rec.get("hidden"))) or self._show_hidden)
+        ]
+        one_off = [t for t in matching if str(t.get("schedule_type") or "one_off").strip().lower() != "scheduled"]
+        scheduled = [t for t in matching if str(t.get("schedule_type") or "one_off").strip().lower() == "scheduled"]
+        for t_rec in one_off:
+            self._insert_one_task_node(parent_iid, parent_iid, t_rec, _ico)
+        if scheduled:
+            grp_iid = "scheduled_tasks" if parent_iid == "project" else f"{parent_iid}_scheduled"
+            self.hierarchy_tree.insert(
+                parent_iid, "end", iid=grp_iid,
+                text=f" Scheduled Tasks ({len(scheduled)})",
+                values=("Scheduled",), tags=("branch_task",), open=True, **_ico("task"),
+            )
+            self._node_meta[grp_iid] = {
+                "kind": "scheduled_group", "parent": parent_iid,
+                "label": "Scheduled Tasks", "card": ("project" if parent_iid == "project" else "workspace"),
+            }
+            for t_rec in scheduled:
+                self._insert_one_task_node(grp_iid, parent_iid, t_rec, _ico)
 
     def refresh_hierarchy_tree(self, *, select_id: str | None = None) -> None:
         if not hasattr(self, "hierarchy_tree") or not self.hierarchy_tree.winfo_exists():
@@ -870,6 +907,29 @@ class SharedConsoleSetupForm(tk.Frame):
         elif self.t_elem_v.get().strip():
             self.t_elem_v.set("")
 
+    def _sync_task_schedule_row(self, *, auto_status: bool = False) -> None:
+        """Show Cadence/Time inputs only when Task Mode is 'Scheduled' (keeps One-Off tasks simple)."""
+        if not hasattr(self, "_task_sched_opts") or not self._task_sched_opts.winfo_exists():
+            return
+        is_sched = self.t_sched_type_v.get().strip().lower() == "scheduled"
+        try:
+            if is_sched:
+                if not self._task_sched_opts.winfo_manager():
+                    self._task_sched_opts.pack(side="left", fill="x")
+                if not self.t_sched_cad_v.get().strip():
+                    self.t_sched_cad_v.set("Daily")
+                if auto_status and self.t_status_v.get().strip() in ("", "Open"):
+                    self.t_status_v.set("Scheduled")
+            else:
+                if self._task_sched_opts.winfo_manager():
+                    self._task_sched_opts.pack_forget()
+                if auto_status and self.t_status_v.get().strip() == "Scheduled":
+                    self.t_status_v.set("Open")
+        except tk.TclError:
+            pass
+        if auto_status and not self._loading:
+            self._mark_dirty("task")
+
     def _sync_task_card_header(self) -> None:
         if not hasattr(self, "_task_card") or not self._task_card.winfo_exists():
             return
@@ -900,7 +960,15 @@ class SharedConsoleSetupForm(tk.Frame):
             st = str(t_rec.get("status") or "Open").strip()
             if st == "Not Started":
                 st = "Open"
+            elif st == "Blocked":
+                st = "Failed"
             self.t_status_v.set(st if st in WORK_ITEM_STATUSES else "Open")
+            st_mode = "Scheduled" if str(t_rec.get("schedule_type") or "").strip().lower() == "scheduled" else "One-Off"
+            self.t_sched_type_v.set(st_mode)
+            cad_val = str(t_rec.get("schedule_cadence") or "Daily").strip()
+            self.t_sched_cad_v.set(cad_val if cad_val in TASK_SCHEDULE_CADENCES else "Daily")
+            self.t_sched_time_v.set(str(t_rec.get("schedule_time") or "").strip())
+            self._sync_task_schedule_row(auto_status=False)
             area = str(t_rec.get("app_area") or "").strip()
             self.t_area_v.set(area)
             self._sync_task_ui_elements_for_area()
@@ -916,7 +984,9 @@ class SharedConsoleSetupForm(tk.Frame):
                     self.task_desc_txt.insert("1.0", desc_val)
             if hasattr(self, "task_notes_txt"):
                 self.task_notes_txt.delete("1.0", "end")
-                notes_val = str(t_rec.get("comments") or t_rec.get("notes") or "").strip()
+                notes_val = str(
+                    t_rec.get("check_test") or t_rec.get("how_to_check_test") or t_rec.get("comments") or t_rec.get("notes") or ""
+                ).strip()
                 if notes_val:
                     self.task_notes_txt.insert("1.0", notes_val)
             p_iid = str(t_rec.get("parent_iid") or "project")
@@ -1008,6 +1078,7 @@ class SharedConsoleSetupForm(tk.Frame):
         if meta.get("hidden"):
             return
         kind = str(meta.get("kind") or "project")
+        default_sched_mode = "Scheduled" if kind == "scheduled_group" else "One-Off"
         if kind in ("project", "workspace", "task"):
             parent_iid = self._selected_node_id
             parent_kind = kind
@@ -1033,7 +1104,11 @@ class SharedConsoleSetupForm(tk.Frame):
             self.tt_v.set("")
             self.t_type_v.set(norm_type)
             self.t_prio_v.set("High" if norm_type == "Error Report" else "Medium")
-            self.t_status_v.set("Open")
+            self.t_sched_type_v.set(default_sched_mode)
+            self.t_sched_cad_v.set("Daily")
+            self.t_sched_time_v.set("")
+            self.t_status_v.set("Scheduled" if default_sched_mode == "Scheduled" else "Open")
+            self._sync_task_schedule_row(auto_status=False)
             areas = tuple(bk.ENHANCEMENT_AREA_ELEMENTS.keys())
             self.t_area_v.set(areas[0] if norm_type != "Task" and areas else "")
             self._sync_task_ui_elements_for_area()
@@ -1076,7 +1151,7 @@ class SharedConsoleSetupForm(tk.Frame):
         can_svc = (not is_hidden) and (kind in ("workspace", "service") or parent_scope == "workspace")
         can_fld = (not is_hidden) and (kind in ("project", "workspace", "task", "service", "folder"))
         can_task = (not is_hidden) and (
-            kind in ("project", "workspace", "task", "service", "folder") or self.hierarchy_tree.exists("project")
+            kind in ("project", "workspace", "task", "service", "folder", "scheduled_group") or self.hierarchy_tree.exists("project")
         )
         self._set_tree_btn(self.tree_add_ws_btn, state=("normal" if not is_hidden else "disabled"))
         self._set_tree_btn(self.tree_add_svc_btn, state=("normal" if can_svc else "disabled"))
@@ -1372,7 +1447,7 @@ class SharedConsoleSetupForm(tk.Frame):
     def _build_workspace_card(self, parent: tk.Misc) -> None:
         col0_w = self._spx(136)
         col2_w = self._spx(116)
-        ws_caps = ["This PC", "Add Service", "Add Folder", "Verify / Save"]
+        ws_caps = ["This PC", "Add Service", "Add Folder", "Check / Test", "Verify / Save"]
         if self._on_open_admin_workspaces is not None:
             ws_caps.append("Manage Workspaces")
         w_bw, w_bh = self._measure_uniform_btn_size(ws_caps, min_w=116, min_h=30)
@@ -1406,7 +1481,8 @@ class SharedConsoleSetupForm(tk.Frame):
         w_this_pc.pack(side="right", padx=(8, 0))
         self.ws_proto_cb = ttk.Combobox(pr_f, textvariable=self.wp_v, values=("http", "https", "local", "rdp", "ssh-dpapi", "winrm"), state="readonly", width=10)
         self.ws_proto_cb.pack(side="left", fill="x", expand=True)
-        self.ws_port_ent = ttk.Entry(pr_f, textvariable=self.wpt_v, width=6)
+        self.ws_proto_cb.bind("<<ComboboxSelected>>", self._on_workspace_protocol_change)
+        self.ws_port_ent = ttk.Entry(pr_f, textvariable=self.wpt_v, width=7)
         self.ws_port_ent.pack(side="left", padx=(6, 0))
 
         self._mk_wrapped_caption(c2, "Site / App URL:").grid(row=3, column=0, sticky="w", pady=9)
@@ -1421,7 +1497,10 @@ class SharedConsoleSetupForm(tk.Frame):
         s_top.pack(fill="x")
         w_add_svc, self.add_svc_btn = self._make_fixed_action_btn(s_top, "Add Service", self._add_selected_service, px_w=w_bw, px_h=w_bh)
         w_add_svc.pack(side="right", padx=(8, 0))
-        self.svc_cb = ttk.Combobox(s_top, textvariable=self.svc_choice_v, state="readonly", width=32)
+        self.svc_port_ent = ttk.Entry(s_top, textvariable=self.svc_port_v, width=7)
+        self.svc_port_ent.pack(side="right", padx=(4, 0))
+        ttk.Label(s_top, text="Port:", font=("Segoe UI", 8, "bold")).pack(side="right", padx=(8, 0))
+        self.svc_cb = ttk.Combobox(s_top, textvariable=self.svc_choice_v, state="readonly", width=28)
         self.svc_cb.pack(side="left", fill="x", expand=True)
         self.svc_cb.bind("<<ComboboxSelected>>", self._on_service_combo_change)
 
@@ -1450,7 +1529,9 @@ class SharedConsoleSetupForm(tk.Frame):
         ws_foot.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(16, 2))
         w_ws_save, self.verify_ws_btn = self._make_fixed_action_btn(ws_foot, "Verify / Save", self._verify_save_workspace, px_w=w_bw, px_h=w_bh, accent=True)
         w_ws_save.pack(side="right")
-        ws_wraps: list[tk.Frame] = [w_this_pc, w_add_svc, w_ws_addf]
+        w_ws_chk, self.check_ws_btn = self._make_fixed_action_btn(ws_foot, "Check / Test", self._check_test_workspace, px_w=w_bw, px_h=w_bh)
+        w_ws_chk.pack(side="right", padx=(0, 8))
+        ws_wraps: list[tk.Frame] = [w_this_pc, w_add_svc, w_ws_addf, w_ws_chk]
         if self._on_open_admin_workspaces is not None:
             w_ws_mgr, self.ws_manage_btn = self._make_fixed_action_btn(ws_foot, "Manage Workspaces", self._on_open_admin_workspaces, px_w=w_bw, px_h=w_bh)
             w_ws_mgr.pack(side="right", padx=(0, 8))
@@ -1510,7 +1591,7 @@ class SharedConsoleSetupForm(tk.Frame):
         col0_w = self._spx(136)
         col2_w = self._spx(136)
         p_bw, p_bh = self._measure_uniform_btn_size(
-            ("Browse...", "Sync to GitHub", "GitHub Desktop", "Verify / Save"),
+            ("Browse...", "Sync to GitHub", "GitHub Desktop", "Check / Test", "Verify / Save"),
             min_w=116,
             min_h=30,
         )
@@ -1620,19 +1701,23 @@ class SharedConsoleSetupForm(tk.Frame):
         )
         w_gh_sync.pack(side="right", padx=(0, 8))
 
-        # Row 12: Clean Footer Action Bar (pack right-side button BEFORE expanding status badge so button never shrinks)
+        # Row 12: Clean Footer Action Bar (pack right-side buttons BEFORE expanding status badge so buttons never shrink)
         p_foot = ttk.Frame(c3)
         p_foot.grid(row=12, column=0, columnspan=4, sticky="ew", pady=(10, 2))
         w_p_save, self.verify_proj_btn = self._make_fixed_action_btn(
             p_foot, "Verify / Save", self._verify_save_project, px_w=btn_w, px_h=btn_h, accent=True,
         )
         w_p_save.pack(side="right")
+        w_p_chk, self.check_proj_btn = self._make_fixed_action_btn(
+            p_foot, "Check / Test", self._check_test_project_folders, px_w=btn_w, px_h=btn_h,
+        )
+        w_p_chk.pack(side="right", padx=(0, 8))
         p_badge = tk.Label(p_foot, text="Not Verified", bg=PANE_EN_BG, fg=BRAG_HEX["amber"], font=("Segoe UI", 8, "bold"), anchor="w")
         p_badge.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self._badge_lbls["project"] = p_badge
 
         self.proj_action_btn_wraps: list[tk.Frame] = list(leading_wraps) + [
-            w_gh_browse, w_gh_sync, w_gh_desk, w_p_save,
+            w_gh_browse, w_gh_sync, w_gh_desk, w_p_chk, w_p_save,
         ]
         self._refresh_panel_badge("project")
         pt_cb.bind("<<ComboboxSelected>>", self._on_project_type_change)
@@ -1810,8 +1895,28 @@ class SharedConsoleSetupForm(tk.Frame):
         self.tpl_cb.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=4)
         self.tpl_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_template_selected("task"))
 
+        # Compact Schedule row: One-Off vs. Scheduled (Cadence + optional Time shown only when Scheduled)
+        self._mk_wrapped_caption(c4, "Task Mode:").grid(row=5, column=0, sticky="w", pady=4)
+        sched_row = ttk.Frame(c4)
+        sched_row.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=4)
+        self.task_sched_type_cb = ttk.Combobox(
+            sched_row, textvariable=self.t_sched_type_v, values=TASK_SCHEDULE_TYPES, state="readonly", width=13,
+        )
+        self.task_sched_type_cb.pack(side="left")
+        self.task_sched_type_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_task_schedule_row(auto_status=True))
+        self._task_sched_opts = ttk.Frame(sched_row)
+        ttk.Label(self._task_sched_opts, text="Cadence:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 6))
+        self.task_sched_cad_cb = ttk.Combobox(
+            self._task_sched_opts, textvariable=self.t_sched_cad_v, values=TASK_SCHEDULE_CADENCES, state="readonly", width=12,
+        )
+        self.task_sched_cad_cb.pack(side="left")
+        ttk.Label(self._task_sched_opts, text="At (opt):", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 6))
+        self.task_sched_time_ent = ttk.Entry(self._task_sched_opts, textvariable=self.t_sched_time_v, width=12)
+        self.task_sched_time_ent.pack(side="left")
+        self._sync_task_schedule_row(auto_status=False)
+
         t_bw, t_bh = self._measure_uniform_btn_size(
-            ("Add Folder", "Verify / Save", "Mark Closed", "Reopen", "Send to Cline"),
+            ("Add Folder", "Check / Test", "Verify / Save", "Mark Closed", "Reopen", "Send to Cline"),
             min_w=116,
             min_h=30,
         )
@@ -1848,7 +1953,8 @@ class SharedConsoleSetupForm(tk.Frame):
         self._task_fields_frame.columnconfigure(0, minsize=col0_w)
         self._task_fields_frame.columnconfigure(1, weight=1)
 
-        self._mk_wrapped_caption(c4, "Notes / Comments:").grid(row=9, column=0, sticky="nw", pady=5)
+        self.task_check_test_lbl = self._mk_wrapped_caption(c4, "How to Check / Test:")
+        self.task_check_test_lbl.grid(row=9, column=0, sticky="nw", pady=5)
         notes_wrap = ttk.Frame(c4)
         notes_wrap.grid(row=9, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=5)
         notes_wrap.columnconfigure(0, weight=1)
@@ -1857,6 +1963,7 @@ class SharedConsoleSetupForm(tk.Frame):
             notes_wrap, height=2, wrap="word", font=("Segoe UI", 9),
             bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken",
         )
+        self.task_check_test_txt = self.task_notes_txt
         notes_sb = ttk.Scrollbar(notes_wrap, orient="vertical", command=self.task_notes_txt.yview)
         self.task_notes_txt.configure(yscrollcommand=notes_sb.set)
         self.task_notes_txt.grid(row=0, column=0, sticky="nsew")
@@ -1879,12 +1986,14 @@ class SharedConsoleSetupForm(tk.Frame):
         w_send.pack(side="right")
         w_close, self.task_close_reopen_btn = self._make_fixed_action_btn(foot, "Mark Closed", self._toggle_task_closed, px_w=btn_w, px_h=btn_h)
         w_close.pack(side="right", padx=(0, 6))
+        w_tchk, self.check_task_btn = self._make_fixed_action_btn(foot, "Check / Test", self._check_test_task, px_w=btn_w, px_h=btn_h)
+        w_tchk.pack(side="right", padx=(0, 6))
         w_save, self.verify_task_btn = self._make_fixed_action_btn(foot, "Verify / Save", self._verify_save_task, px_w=btn_w, px_h=btn_h)
         w_save.pack(side="right", padx=(0, 6))
         badge = tk.Label(foot, text="Not Verified", bg=PANE_EN_BG, fg=BRAG_HEX["amber"], font=("Segoe UI", 8, "bold"), anchor="w")
         badge.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self._badge_lbls["task"] = badge
-        self.task_action_btn_wraps: list[tk.Frame] = [w_add_fld, w_save, w_close, w_send]
+        self.task_action_btn_wraps: list[tk.Frame] = [w_add_fld, w_save, w_tchk, w_close, w_send]
         self.t_type_v.trace_add("write", lambda *_a: self._sync_task_card_header())
         self._refresh_panel_badge("task")
         self._sync_templates_for_context()
@@ -2088,6 +2197,17 @@ class SharedConsoleSetupForm(tk.Frame):
         self.wpt_v.set("0")
         self._on_workspace_os_change()
 
+    def _on_workspace_protocol_change(self, *_a) -> None:
+        if self.is_key_fields_locked("workspace"):
+            return
+        proto = self.wp_v.get().strip().lower()
+        cur = (self.wpt_v.get() or "").strip()
+        defaults = {str(v) for v in bk.PROTOCOL_DEFAULT_PORTS.values()} | {"", "0"}
+        # Auto-fill default port only when blank/0 or still at another protocol's default (never overwrite custom ports!)
+        if cur in defaults:
+            self.wpt_v.set(str(bk.PROTOCOL_DEFAULT_PORTS.get(proto, 0)))
+        self._mark_dirty("workspace")
+
     def _on_workspace_os_change(self, *_a) -> None:
         if self.is_key_fields_locked("workspace"):
             return
@@ -2112,12 +2232,17 @@ class SharedConsoleSetupForm(tk.Frame):
         self._on_service_combo_change()
 
     def _on_service_combo_change(self, *_a) -> None:
-        if self.svc_choice_v.get() == hpb.OTHER_SERVICE_OPTION:
+        choice = self.svc_choice_v.get()
+        if choice == hpb.OTHER_SERVICE_OPTION:
+            self.svc_port_v.set("")
             if not self._other_svc_row.winfo_manager():
                 self._other_svc_row.pack(fill="x", pady=(3, 0), before=self._svc_list_frame)
         else:
             if self._other_svc_row.winfo_manager():
                 self._other_svc_row.pack_forget()
+            cat = self._svc_map.get(choice) or {}
+            def_p = int(cat.get("port") or 0)
+            self.svc_port_v.set(str(def_p) if def_p > 0 else "")
 
     def _add_selected_service(self) -> None:
         choice = self.svc_choice_v.get().strip()
@@ -2144,7 +2269,16 @@ class SharedConsoleSetupForm(tk.Frame):
             cat = self._svc_map.get(choice)
             if not cat:
                 return
-            entry = {"name": cat["name"], "description": cat.get("description", ""), "port": int(cat.get("port") or 0)}
+            raw_sp = (self.svc_port_v.get() or "").strip()
+            if raw_sp:
+                try:
+                    p_int = max(0, min(65535, int(raw_sp)))
+                except ValueError:
+                    self._set_panel_badge("workspace", "Service Port override must be a number (0-65535).", "red")
+                    return
+            else:
+                p_int = int(cat.get("port") or 0)
+            entry = {"name": cat["name"], "description": cat.get("description", ""), "port": p_int}
         key = (entry["name"].lower(), int(entry["port"]))
         if not any((s["name"].lower(), int(s.get("port") or 0)) == key for s in self._services):
             self._services.append(entry)
@@ -2567,6 +2701,84 @@ class SharedConsoleSetupForm(tk.Frame):
             self.select_node("project" if self.verified.get("workspace") else "workspace")
         return res
 
+    def _check_test_workspace(self) -> dict[str, Any]:
+        """Embedded Check / Test for Workspace: can the application connect/access this Workspace (honoring custom port)?"""
+        try:
+            p_int = max(0, min(65535, int((self.wpt_v.get() or "0").strip())))
+        except ValueError:
+            res = {"ok": False, "kind": "workspace", "summary": "[FAIL] Invalid Port: must be 0-65535.", "details": []}
+            self._last_check_result = res
+            self._set_panel_badge("workspace", res["summary"], "red")
+            return res
+        ws_data = {
+            "name": self.wn_v.get().strip() or "localhost",
+            "host": self.wh_v.get().strip() or "127.0.0.1",
+            "os_type": self.wo_v.get().strip() or self._detect_os(),
+            "protocol": self.wp_v.get().strip() or "local",
+            "port": p_int,
+            "url": self.wu_v.get().strip(),
+            "services": list(self._services),
+            "folders": self._split_folders(self.wf_v.get()),
+        }
+        res = bk.check_test_workspace(ws_data)
+        self._last_check_result = res
+        self._set_panel_badge("workspace", res["summary"], ("green" if res["ok"] else "red"))
+        return res
+
+    def _check_test_project_folders(self) -> dict[str, Any]:
+        """Embedded Check / Test for Project & Attached Folders: can the application access (read/write) the folder(s)?"""
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        if meta.get("kind") == "folder" and str(meta.get("path") or "").strip():
+            res = bk.check_test_folder(str(meta["path"]))
+            self._last_check_result = res
+            self._set_panel_badge("project", res["summary"], ("green" if res["ok"] else "red"))
+            return res
+        pdir = self.pd_v.get().strip()
+        extra = self._split_folders(self.pf_extra_v.get())
+        folders = ([pdir] if pdir else []) + [f for f in extra if f != pdir]
+        if not folders:
+            res = {"ok": False, "kind": "folder", "checks": [], "summary": "[FAIL] Project Folder is blank."}
+            self._last_check_result = res
+            self._set_panel_badge("project", res["summary"], "red")
+            return res
+        checks = [bk.check_test_folder(f) for f in folders]
+        ok_all = all(c["ok"] for c in checks)
+        if ok_all:
+            summary = checks[0]["summary"] if len(checks) == 1 else f"[PASS] All {len(checks)} folder(s) accessible (read/write OK)"
+        else:
+            first_bad = next(c for c in checks if not c["ok"])
+            summary = first_bad["summary"]
+        res = {"ok": ok_all, "kind": "folder", "checks": checks, "summary": summary}
+        self._last_check_result = res
+        self._set_panel_badge("project", summary, ("green" if ok_all else "red"))
+        return res
+
+    def _check_test_task(self) -> dict[str, Any]:
+        """Embedded Check / Test for Task: uses explicit 'How to Check / Test' input or implicit wording in the Task."""
+        payload = self._collect_task_form_payload()
+        try:
+            ws_port = max(0, min(65535, int((self.wpt_v.get() or "0").strip())))
+        except ValueError:
+            ws_port = 0
+        ws_data = {
+            "name": self.wn_v.get().strip() or "localhost",
+            "host": self.wh_v.get().strip() or "127.0.0.1",
+            "os_type": self.wo_v.get().strip() or self._detect_os(),
+            "protocol": self.wp_v.get().strip() or "local",
+            "port": ws_port,
+            "url": self.wu_v.get().strip(),
+            "folders": self._split_folders(self.wf_v.get()),
+        }
+        res = bk.check_test_task(payload, project_dir=payload.get("project_folder") or "", workspace=ws_data)
+        self._last_check_result = res
+        self._set_panel_badge("task", res["summary"], ("green" if res["ok"] else "red"))
+        if res["ok"] and (not getattr(self._app, "_start_hidden", False)) and callable(self._on_send_to_cline):
+            chk_payload = dict(payload)
+            chk_payload["title"] = f"Check / Test: {payload.get('title') or 'Task'}"
+            chk_payload["description"] = res["prompt"]
+            self._on_send_to_cline(chk_payload)
+        return res
+
     def _verify_save_workspace(self) -> bool:
         nm = self.wn_v.get().strip()
         host = self.wh_v.get().strip()
@@ -2662,10 +2874,15 @@ class SharedConsoleSetupForm(tk.Frame):
             "item_type": item_type,
             "priority": self.t_prio_v.get().strip() or "Medium",
             "status": self.t_status_v.get().strip() or "Open",
+            "schedule_type": ("scheduled" if self.t_sched_type_v.get().strip().lower() == "scheduled" else "one_off"),
+            "schedule_cadence": (self.t_sched_cad_v.get().strip() if self.t_sched_type_v.get().strip().lower() == "scheduled" else ""),
+            "schedule_time": (self.t_sched_time_v.get().strip() if self.t_sched_type_v.get().strip().lower() == "scheduled" else ""),
             "app_area": self.t_area_v.get().strip(),
             "ui_element": self.t_elem_v.get().strip(),
             "title": self.tt_v.get().strip(),
             "description": desc,
+            "check_test": notes,
+            "how_to_check_test": notes,
             "comments": notes,
             "project_name": self.pn_v.get().strip() or (Path(self.pd_v.get().strip()).name if self.pd_v.get().strip() else ""),
             "project_type": self.pt_v.get().strip() or "IT Services",
@@ -2759,6 +2976,9 @@ class SharedConsoleSetupForm(tk.Frame):
                 "item_type": item_type,
                 "priority": task_data["priority"],
                 "status": task_data["status"],
+                "schedule_type": task_data["schedule_type"],
+                "schedule_cadence": task_data["schedule_cadence"],
+                "schedule_time": task_data["schedule_time"],
                 "app_area": task_data["app_area"],
                 "ui_element": task_data["ui_element"],
                 "description": task_data["description"],

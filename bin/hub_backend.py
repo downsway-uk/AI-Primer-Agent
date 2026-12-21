@@ -3311,6 +3311,239 @@ def stream_simple_chat_turn(
                 pass
 
 
+PROTOCOL_DEFAULT_PORTS: dict[str, int] = {
+    "http": 80,
+    "https": 443,
+    "ssh": 22,
+    "ssh-dpapi": 22,
+    "ssh-key": 22,
+    "winrm": 5985,
+    "rdp": 3389,
+    "local": 0,
+}
+
+
+def resolve_workspace_endpoint(ws: dict[str, Any] | None) -> dict[str, Any]:
+    """Resolve effective (protocol, host, port, effective_url), strictly honoring any custom port override."""
+    w = dict(ws or {})
+    proto = str(w.get("protocol") or "local").strip().lower() or "local"
+    host = str(w.get("host") or "").strip()
+    raw_url = str(w.get("url") or w.get("uri_or_path") or "").strip()
+    try:
+        explicit_port = max(0, min(65535, int(w.get("port") or 0)))
+    except (ValueError, TypeError):
+        explicit_port = 0
+
+    parsed = urllib.parse.urlparse(raw_url) if raw_url.lower().startswith(("http://", "https://")) else None
+    if parsed is not None:
+        url_scheme = (parsed.scheme or "http").lower()
+        if proto not in ("http", "https"):
+            proto = url_scheme
+        url_host = parsed.hostname or host or "127.0.0.1"
+        url_port = parsed.port or 0
+        eff_port = explicit_port if explicit_port > 0 else (url_port if url_port > 0 else PROTOCOL_DEFAULT_PORTS.get(proto, 80))
+        default_for_scheme = 443 if proto == "https" else 80
+        netloc = f"{url_host}:{eff_port}" if eff_port and eff_port != default_for_scheme else url_host
+        path_q = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        eff_url = f"{proto}://{netloc}{path_q}"
+        return {"protocol": proto, "host": url_host, "port": eff_port, "effective_url": eff_url, "is_http": True}
+
+    eff_host = host or "127.0.0.1"
+    eff_port = explicit_port if explicit_port > 0 else PROTOCOL_DEFAULT_PORTS.get(proto, 0)
+    if proto in ("http", "https"):
+        default_for_scheme = 443 if proto == "https" else 80
+        netloc = f"{eff_host}:{eff_port}" if eff_port and eff_port != default_for_scheme else eff_host
+        return {"protocol": proto, "host": eff_host, "port": eff_port, "effective_url": f"{proto}://{netloc}/", "is_http": True}
+    return {"protocol": proto, "host": eff_host, "port": eff_port, "effective_url": raw_url, "is_http": False}
+
+
+def check_test_folder(folder_path: str | Path) -> dict[str, Any]:
+    """Check / Test whether the application can access (exists, read, write) a local folder."""
+    raw = str(folder_path or "").strip()
+    if not raw:
+        return {"ok": False, "kind": "folder", "path": "", "readable": False, "writable": False, "item_count": 0, "summary": "[FAIL] Folder path is blank."}
+    p = Path(raw)
+    if not p.exists():
+        return {"ok": False, "kind": "folder", "path": raw, "readable": False, "writable": False, "item_count": 0, "summary": f"[FAIL] Folder does not exist: {raw}"}
+    if not p.is_dir():
+        return {"ok": False, "kind": "folder", "path": raw, "readable": False, "writable": False, "item_count": 0, "summary": f"[FAIL] Path is not a directory: {raw}"}
+    try:
+        items = list(os.listdir(p))
+        readable = True
+    except OSError as ex:
+        return {"ok": False, "kind": "folder", "path": raw, "readable": False, "writable": False, "item_count": 0, "summary": f"[FAIL] Cannot read folder '{p.name}': {ex}"}
+    writable = False
+    probe = p / f".hub_access_probe_{os.getpid()}.tmp"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        writable = True
+    except OSError:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+    mode_lbl = "read/write OK" if writable else "read-only"
+    return {
+        "ok": True,
+        "kind": "folder",
+        "path": str(p),
+        "readable": readable,
+        "writable": writable,
+        "item_count": len(items),
+        "summary": f"[PASS] Folder accessible ({mode_lbl}, {len(items)} item(s)): {p.name or str(p)}",
+    }
+
+
+def _tcp_probe(host: str, port: int, timeout: float = 2.5) -> tuple[bool, int, str]:
+    import socket
+    t0 = time.monotonic()
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True, int((time.monotonic() - t0) * 1000), ""
+    except OSError as ex:
+        return False, int((time.monotonic() - t0) * 1000), str(ex)
+
+
+def check_test_workspace(ws: dict[str, Any] | None, *, timeout: float = 3.0) -> dict[str, Any]:
+    """Check / Test whether the application can connect to / access a Workspace (honoring custom overridden ports)."""
+    import http.client
+    import ssl
+
+    w = dict(ws or {})
+    ep = resolve_workspace_endpoint(w)
+    proto, host, port, eff_url = ep["protocol"], ep["host"], int(ep["port"] or 0), ep["effective_url"]
+    name = str(w.get("name") or host or "Workspace").strip()
+    details: list[str] = []
+    ok_conn = True
+
+    if ep["is_http"] and eff_url:
+        parsed = urllib.parse.urlparse(eff_url)
+        h_host = parsed.hostname or host
+        is_https = parsed.scheme.lower() == "https"
+        h_port = parsed.port or (443 if is_https else 80)
+        h_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        t0 = time.monotonic()
+        conn = None
+        try:
+            if is_https:
+                conn = http.client.HTTPSConnection(h_host, h_port, timeout=timeout, context=ssl._create_unverified_context())
+            else:
+                conn = http.client.HTTPConnection(h_host, h_port, timeout=timeout)
+            conn.request("HEAD", h_path, headers={"User-Agent": "AI-Primer-Agent/1.0"})
+            st = int(conn.getresponse().status)
+            ms = int((time.monotonic() - t0) * 1000)
+            ok_conn = st < 500
+            details.append(f"{'OK' if ok_conn else 'ERR'} {eff_url} -> HTTP {st} ({ms}ms)")
+        except Exception as ex:
+            ok_conn = False
+            details.append(f"ERR {eff_url}: {ex}")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    elif proto == "local" or host.lower() in ("127.0.0.1", "localhost", "::1"):
+        if port > 0:
+            ok_p, ms, err_p = _tcp_probe("127.0.0.1", port, timeout=timeout)
+            ok_conn = ok_p
+            details.append(f"{'OK' if ok_p else 'ERR'} localhost:{port} ({ms}ms)" + (f" — {err_p}" if err_p else ""))
+        else:
+            details.append("OK localhost reachable (local OS)")
+    else:
+        if port <= 0:
+            port = PROTOCOL_DEFAULT_PORTS.get(proto, 22)
+        ok_p, ms, err_p = _tcp_probe(host, port, timeout=timeout)
+        ok_conn = ok_p
+        details.append(f"{'OK' if ok_p else 'ERR'} {host}:{port} ({proto}, {ms}ms)" + (f" — {err_p}" if err_p else ""))
+
+    fld_ok = True
+    for fld in (w.get("folders") or []):
+        fs = str(fld).strip()
+        if fs:
+            fr = check_test_folder(fs)
+            details.append(fr["summary"])
+            if not fr["ok"]:
+                fld_ok = False
+    svc_ok = True
+    for svc in (w.get("services") or []):
+        if isinstance(svc, dict) and int(svc.get("port") or 0) > 0:
+            sp = int(svc["port"])
+            sh = "127.0.0.1" if (proto == "local" or host.lower() in ("localhost", "127.0.0.1")) else host
+            ok_s, ms_s, err_s = _tcp_probe(sh, sp, timeout=min(timeout, 2.0))
+            details.append(f"{'OK' if ok_s else 'ERR'} Service {svc.get('name') or sp} ({sh}:{sp}, {ms_s}ms)" + (f" — {err_s}" if err_s else ""))
+            if not ok_s:
+                svc_ok = False
+
+    overall_ok = bool(ok_conn and fld_ok and svc_ok)
+    ep_lbl = eff_url if ep["is_http"] else (f"{host}:{port}" if port > 0 else host)
+    return {
+        "ok": overall_ok,
+        "kind": "workspace",
+        "name": name,
+        "endpoint": ep,
+        "details": details,
+        "summary": f"{'[PASS]' if overall_ok else '[FAIL]'} Workspace '{name}' ({ep_lbl}) — {details[0] if details else 'checked'}",
+    }
+
+
+def check_test_task(
+    task: dict[str, Any],
+    *,
+    project_dir: str = "",
+    workspace: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Check / Test a Task using explicit 'How to Check / Test' criteria or implicit wording from the Task."""
+    title = str(task.get("title") or "Untitled Task").strip()
+    desc = str(task.get("description") or "").strip()
+    explicit = str(task.get("check_test") or task.get("how_to_check_test") or task.get("comments") or task.get("notes") or "").strip()
+    mode = "explicit" if explicit else "implicit"
+    criteria_text = explicit if explicit else (desc or title)
+
+    pdir = str(project_dir or task.get("project_folder") or "").strip()
+    folder_checks: list[dict[str, Any]] = []
+    if pdir:
+        folder_checks.append(check_test_folder(pdir))
+    for fld in (task.get("folders") or []):
+        fs = str(fld).strip()
+        if fs and fs != pdir:
+            folder_checks.append(check_test_folder(fs))
+
+    ws_check = check_test_workspace(workspace) if isinstance(workspace, dict) and (workspace.get("host") or workspace.get("url")) else None
+    env_ok = all(fc["ok"] for fc in folder_checks) and (True if ws_check is None else bool(ws_check["ok"]))
+
+    prompt_lines = [
+        f"Run a focused Check / Test verification for Task '{title}'.",
+        f"- Check Criteria Source: {mode.upper()} ({'user-provided How to Check / Test' if mode == 'explicit' else 'implicit from Task wording'}).",
+        f"- Criteria: {criteria_text}",
+    ]
+    if pdir:
+        prompt_lines.append(f"- Project Folder: {pdir}")
+    prompt_lines.append("Execute concrete checks/tests against the workspace and report PASS or FAIL with exact evidence.")
+    prompt = "\n".join(prompt_lines)
+    mode_lbl = "explicit Check/Test criteria" if mode == "explicit" else "implicit Task wording"
+    fail_parts = [fc["summary"] for fc in folder_checks if not fc["ok"]]
+    if ws_check and not ws_check["ok"]:
+        fail_parts.append(ws_check["summary"])
+    summary = (
+        f"[PASS] Ready to test '{title}' ({mode_lbl}; {len(folder_checks)} folder(s) accessible)"
+        if env_ok
+        else f"[FAIL] Pre-check failed for '{title}': {'; '.join(fail_parts)}"
+    )
+    return {
+        "ok": env_ok,
+        "kind": "task",
+        "title": title,
+        "criteria_mode": mode,
+        "criteria_text": criteria_text,
+        "folder_checks": folder_checks,
+        "workspace_check": ws_check,
+        "prompt": prompt,
+        "summary": summary,
+    }
+
+
 def _sessions_db_path(data_dir: Path | None = None) -> Path:
     return sb.cline_data_dir(data_dir) / "db" / "sessions.db"
 

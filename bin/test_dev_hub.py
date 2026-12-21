@@ -1984,7 +1984,7 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             # Verify all Project Details & Workspace Details buttons are DPI-aware uniform sizes with ZERO caption clipping!
             btn_fnt = sf._btn_font()
             pbtn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.proj_action_btn_wraps}
-            assert len(pbtn_dims) == 1 and len(sf.proj_action_btn_wraps) == 5, pbtn_dims
+            assert len(pbtn_dims) == 1 and len(sf.proj_action_btn_wraps) == 6, pbtn_dims
             assert not hasattr(sf, "proj_add_folder_btn"), "Bottom-right Add Folder button should be removed from Project Details"
             assert not hasattr(sf, "proj_gh_audit_btn"), "Redundant standalone Secret Audit button should be removed from Project Details"
             assert not hasattr(sf, "ws_term_btn") and not hasattr(sf, "ws_rdp_btn"), "Target window launchers belong in Console split, not Workspace form"
@@ -1995,7 +1995,7 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
                 assert int(w_p.cget("width")) >= btn_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_p.cget("width"))
             assert int(sf.proj_ai_gen_btn.master.cget("width")) >= btn_fnt.measure(str(sf.proj_ai_gen_btn.cget("text"))) + sf._spx(16)
             wbtn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.ws_action_btn_wraps}
-            assert len(wbtn_dims) == 1 and len(sf.ws_action_btn_wraps) == 4, wbtn_dims
+            assert len(wbtn_dims) == 1 and len(sf.ws_action_btn_wraps) == 5, wbtn_dims
             for w_w in sf.ws_action_btn_wraps:
                 ch_b = w_w.winfo_children()[0]
                 assert int(w_w.cget("width")) >= btn_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_w.cget("width"))
@@ -2068,6 +2068,59 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert sf.is_key_fields_locked("project") is True and str(sf.proj_name_ent.cget("state")) == "disabled"
             assert sf._toggle_key_fields_lock("workspace", confirm=False) is True
             assert sf.is_key_fields_locked("workspace") is False and str(sf.ws_name_ent.cget("state")) == "normal"
+            # Verify Workspace custom port override (HTTP/HTTPS non-80/443), Service port override & embedded Check / Test across Workspace, Folders, and Tasks!
+            ep_http = bk.resolve_workspace_endpoint({"protocol": "http", "host": "127.0.0.1", "port": 8088, "url": "http://127.0.0.1/app"})
+            assert ep_http["port"] == 8088 and ep_http["effective_url"] == "http://127.0.0.1:8088/app", ep_http
+            ep_https = bk.resolve_workspace_endpoint({"protocol": "https", "host": "site.local", "port": 8443, "url": "https://site.local"})
+            assert ep_https["port"] == 8443 and ep_https["effective_url"] == "https://site.local:8443/", ep_https
+            sf.wp_v.set("http"); sf.wpt_v.set("80"); sf._on_workspace_protocol_change()
+            assert sf.wpt_v.get() == "80"
+            sf.wp_v.set("https"); sf._on_workspace_protocol_change()
+            assert sf.wpt_v.get() == "443", sf.wpt_v.get()
+            sf.wpt_v.set("8443"); sf.wp_v.set("http"); sf._on_workspace_protocol_change()
+            assert sf.wpt_v.get() == "8443", "Protocol change must NEVER overwrite a user's custom overridden port!"
+            # Service custom port override in Workspace Services picker
+            sf.svc_port_v.set("8888")
+            sf._add_selected_service()
+            assert any(int(s.get("port") or 0) == 8888 for s in sf._services), sf._services
+            sf._services = [s for s in sf._services if int(s.get("port") or 0) != 8888]
+            # Embedded Check / Test for Workspace against a live local HTTP server on a custom non-80 port
+            class _WsPingH(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_HEAD(self):
+                    self.send_response(200); self.end_headers()
+            ws_srv = ThreadingHTTPServer(("127.0.0.1", 0), _WsPingH)
+            threading.Thread(target=ws_srv.serve_forever, daemon=True).start()
+            try:
+                wsp = ws_srv.server_address[1]
+                sf.wh_v.set("127.0.0.1"); sf.wp_v.set("http"); sf.wpt_v.set(str(wsp)); sf.wu_v.set("http://127.0.0.1/")
+                res_ws_ok = sf._check_test_workspace()
+                assert res_ws_ok["ok"] is True and f":{wsp}" in res_ws_ok["summary"], res_ws_ok
+                sf.wpt_v.set("19997")
+                res_ws_bad = sf._check_test_workspace()
+                assert res_ws_bad["ok"] is False and "[FAIL]" in res_ws_bad["summary"], res_ws_bad
+            finally:
+                ws_srv.shutdown(); ws_srv.server_close()
+            sf.wp_v.set("local"); sf.wpt_v.set("0"); sf.wu_v.set("")
+            # Embedded Check / Test for Folders (accessible PASS vs missing FAIL)
+            res_fld_ok = sf._check_test_project_folders()
+            assert res_fld_ok["ok"] is True and "[PASS]" in res_fld_ok["summary"], res_fld_ok
+            res_fld_bad = bk.check_test_folder(str(Path(td) / "MissingCheckFolder"))
+            assert res_fld_bad["ok"] is False and "[FAIL]" in res_fld_bad["summary"], res_fld_bad
+            # Task Details: 'How to Check / Test:' replaces 'Notes / Comments:', supporting both explicit & implicit criteria!
+            assert sf.task_check_test_lbl.cget("text") == "How to Check / Test:"
+            sf.tt_v.set("Verify Login Endpoint")
+            sf.task_desc_txt.delete("1.0", "end"); sf.task_desc_txt.insert("1.0", "Ensure /login returns HTTP 200 with valid credentials.")
+            sf.task_notes_txt.delete("1.0", "end")
+            res_t_imp = sf._check_test_task()
+            assert res_t_imp["ok"] is True and res_t_imp["criteria_mode"] == "implicit" and "/login" in res_t_imp["criteria_text"], res_t_imp
+            sf.task_notes_txt.insert("1.0", "Run pytest tests/test_login.py and confirm 0 failures.")
+            res_t_exp = sf._check_test_task()
+            assert res_t_exp["ok"] is True and res_t_exp["criteria_mode"] == "explicit" and "pytest" in res_t_exp["criteria_text"], res_t_exp
+            exp_chk = bk.export_work_item_for_cline(Path(td) / "chk_export", sf._collect_task_form_payload())
+            md_chk = Path(exp_chk["md_path"]).read_text(encoding="utf-8")
+            js_chk = json.loads(Path(exp_chk["json_path"]).read_text(encoding="utf-8"))
+            assert "## How to Check / Test" in md_chk and "pytest" in md_chk and js_chk["check_test_mode"] == "explicit"
             assert sf._verify_save_workspace() is True
             assert sf.is_key_fields_locked("workspace") is True and str(sf.ws_name_ent.cget("state")) == "disabled"
 
@@ -2250,7 +2303,7 @@ def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubAp
             app.update_idletasks()
             # Merged form: no duplicate bottom Enhancements panel; uniform 4 buttons (Add Folder, Verify/Save, Mark Closed, Send to Cline) & dynamic card caption!
             assert sf.enhancements_panel is None
-            assert len(sf.task_action_btn_wraps) == 4
+            assert len(sf.task_action_btn_wraps) == 5
             btn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.task_action_btn_wraps}
             assert len(btn_dims) == 1, f"Action buttons must be uniform fixed non-stretching size: {btn_dims}"
             t_fnt = sf._btn_font()
@@ -2302,10 +2355,12 @@ def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubAp
             sf.task_area_cb.event_generate("<<ComboboxSelected>>")
             app.update()
             assert sf.t_area_v.get() == "" and sf.t_elem_v.get() == ""
-            # Save the updated Status/Priority/Item Type, switch away to Project and back -> must reload saved values
+            # Save the updated Status ('Failed' replacing 'Blocked', plus 'Scheduled') / Priority / Item Type -> must reload cleanly
+            assert "Blocked" not in list(sf.task_status_cb["values"])
+            assert "Failed" in list(sf.task_status_cb["values"]) and "Scheduled" in list(sf.task_status_cb["values"])
             sf.t_type_v.set("Task")
             sf.task_type_cb.event_generate("<<ComboboxSelected>>")
-            sf.t_status_v.set("Blocked")
+            sf.t_status_v.set("Failed")
             sf.task_status_cb.event_generate("<<ComboboxSelected>>")
             app.update()
             assert sf._verify_save_task() is True
@@ -2314,9 +2369,33 @@ def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubAp
             app.update()
             sf.select_node(task_node)
             app.update()
-            assert sf.t_status_v.get() == "Blocked" and sf.t_prio_v.get() == "High" and sf.t_type_v.get() == "Task", (
+            assert sf.t_status_v.get() == "Failed" and sf.t_prio_v.get() == "High" and sf.t_type_v.get() == "Task", (
                 sf.t_status_v.get(), sf.t_prio_v.get(), sf.t_type_v.get()
             )
+            # Scheduled vs. One-Off Task split: Scheduled Tasks appear in a separate 'Scheduled Tasks' tree sub-group!
+            sf.select_node("project")
+            sf._add_task_to_selected("Task")
+            assert sf.t_sched_type_v.get() == "One-Off" and (not bool(sf._task_sched_opts.winfo_manager()))
+            sf.tt_v.set("Nightly Health Check")
+            sf.t_sched_type_v.set("Scheduled")
+            sf._sync_task_schedule_row(auto_status=True)
+            assert bool(sf._task_sched_opts.winfo_manager()) and sf.t_status_v.get() == "Scheduled"
+            sf.t_sched_cad_v.set("Daily")
+            sf.t_sched_time_v.set("02:00")
+            assert sf._verify_save_task() is True
+            assert sf.hierarchy_tree.exists("scheduled_tasks"), f"Missing 'Scheduled Tasks' sub-group: {sf.hierarchy_tree.get_children('project')}"
+            sched_children = list(sf.hierarchy_tree.get_children("scheduled_tasks"))
+            assert len(sched_children) == 1 and "Nightly Health Check" in sf.hierarchy_tree.item(sched_children[0], "text")
+            assert "Daily" in str(sf.hierarchy_tree.item(sched_children[0], "values")[0])
+            sf.select_node("scheduled_tasks")
+            sf._add_task_to_selected("Task")
+            assert sf.t_sched_type_v.get() == "Scheduled" and sf.t_status_v.get() == "Scheduled"
+            persisted_sched = [
+                t for p_r in db.query_projects_and_tasks(db_path=app._db_path)
+                for t in (p_r.get("tasks") or [])
+                if t.get("title") == "Nightly Health Check"
+            ]
+            assert persisted_sched and persisted_sched[0]["schedule_type"] == "scheduled" and persisted_sched[0]["schedule_cadence"] == "Daily" and persisted_sched[0]["schedule_time"] == "02:00", persisted_sched
             # Mark Closed & Reopen auto-stamps / clears Closed date
             sf.select_node(err_uid)
             app.update()

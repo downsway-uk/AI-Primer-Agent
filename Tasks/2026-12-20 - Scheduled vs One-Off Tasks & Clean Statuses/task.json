@@ -1,0 +1,9 @@
+{
+  "title": "Split Tasks into One-Off & Scheduled Groups with Clean Statuses",
+  "item_type": "Enhancement",
+  "status": "Done",
+  "priority": "Medium",
+  "created_at": "2026-12-20",
+  "closed_at": "2026-12-20",
+  "summary": "Split Tasks into One-Off and Scheduled groups with separate Scheduled Tasks tree sub-group, replaced Blocked with Failed, and added Scheduled status."
+}

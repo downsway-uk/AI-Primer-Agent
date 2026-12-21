@@ -495,7 +495,9 @@ class InlineOpenCreateProjectForm(ttk.Frame):
         ttk.Label(self._remote_grid, text="Protocol / Port:", font=("Segoe UI", 9, "bold")).grid(row=1, column=2, sticky="w", pady=2)
         pr_row = ttk.Frame(self._remote_grid)
         pr_row.grid(row=1, column=3, sticky="w", padx=(6, 0), pady=2)
-        ttk.Combobox(pr_row, textvariable=self.proto_var, values=("winrm", "ssh-dpapi", "ssh-key", "https", "http"), state="readonly", width=12).pack(side="left")
+        self._remote_proto_cb = ttk.Combobox(pr_row, textvariable=self.proto_var, values=("winrm", "ssh-dpapi", "ssh-key", "https", "http"), state="readonly", width=12)
+        self._remote_proto_cb.pack(side="left")
+        self._remote_proto_cb.bind("<<ComboboxSelected>>", self._on_remote_proto_change)
         ttk.Entry(pr_row, textvariable=self.port_var, width=7).pack(side="left", padx=(4, 0))
 
         self._web_row = ttk.Frame(wbox)
@@ -606,14 +608,20 @@ class InlineOpenCreateProjectForm(ttk.Frame):
                 cur.append(d)
             self.extra_folders_var.set("; ".join(cur))
 
+    def _apply_default_port_if_unmodified(self, proto: str) -> None:
+        cur = (self.port_var.get() or "").strip()
+        defaults = {str(v) for v in bk.PROTOCOL_DEFAULT_PORTS.values()} | {"", "0"}
+        if cur in defaults:
+            self.port_var.set(str(bk.PROTOCOL_DEFAULT_PORTS.get(proto.lower(), 0)))
+
+    def _on_remote_proto_change(self, _e=None) -> None:
+        self._apply_default_port_if_unmodified(self.proto_var.get().strip())
+
     def _sync_remote_defaults(self) -> None:
         os_val = (self.os_var.get() or "").lower()
-        if "win" in os_val:
-            self.proto_var.set("winrm")
-            self.port_var.set("5985")
-        else:
-            self.proto_var.set("ssh-dpapi")
-            self.port_var.set("22")
+        new_proto = "winrm" if "win" in os_val else "ssh-dpapi"
+        self.proto_var.set(new_proto)
+        self._apply_default_port_if_unmodified(new_proto)
 
     def selected_platforms(self) -> list[str]:
         pf = self.platform_var.get().strip() or "IT Services"

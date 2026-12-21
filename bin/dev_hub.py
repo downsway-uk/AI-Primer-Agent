@@ -2253,6 +2253,9 @@ class DevSysAdminHubApp(tk.Tk):
                                 "title": str(t.get("title") or f"Task #{idx_t + 1}"),
                                 "item_type": str(t.get("item_type") or "Task"),
                                 "priority": str(t.get("priority") or "Medium"),
+                                "schedule_type": str(t.get("schedule_type") or "one_off"),
+                                "schedule_cadence": str(t.get("schedule_cadence") or ""),
+                                "schedule_time": str(t.get("schedule_time") or ""),
                                 "status": str(t.get("status") or "Open"),
                                 "app_area": str(t.get("app_area") or ""),
                                 "ui_element": str(t.get("ui_element") or ""),
@@ -2458,6 +2461,9 @@ class DevSysAdminHubApp(tk.Tk):
             parent_task_id=task_data.get("parent_task_id"),
             item_type=item_type,
             priority=priority,
+            schedule_type=str(task_data.get("schedule_type") or "one_off"),
+            schedule_cadence=str(task_data.get("schedule_cadence") or ""),
+            schedule_time=str(task_data.get("schedule_time") or ""),
             app_area=app_area,
             ui_element=ui_elem,
             db_path=self._db_path,
@@ -5894,11 +5900,15 @@ class DevSysAdminHubApp(tk.Tk):
                 tdir_s = str(t.get("task_dir") or "").strip()
                 is_active = bool(act_dir) and tdir_s.lower() == act_dir
                 st = str(t.get("status") or "Open").strip()
+                if st == "Blocked":
+                    st = "Failed"
                 itype = str(t.get("item_type") or "Task").strip()
+                stype = str(t.get("schedule_type") or "one_off").strip().lower()
+                scad = str(t.get("schedule_cadence") or "").strip()
                 title = str(t.get("title") or Path(tdir_s).name or "Task").strip()
                 dot_col = (
                     "blue" if st in ("Closed", "Completed")
-                    else ("red" if st == "Blocked" else ("green" if (is_active or st == "In Progress") else "amber"))
+                    else ("red" if st == "Failed" else ("green" if (is_active or st in ("In Progress", "Scheduled")) else "amber"))
                 )
                 has_sess = bool(si.get("has_session") or str(t.get("cline_session_id") or "").strip())
                 sess_txt = (
@@ -5907,7 +5917,8 @@ class DevSysAdminHubApp(tk.Tk):
                     else ("Saved Session" if has_sess else "New Session")
                 )
                 act_mark = "  <== Active Task" if is_active else ""
-                row_txt = f"[{itype}] {title}  |  {st}  |  {sess_txt}{act_mark}"
+                sched_badge = f"Scheduled · {scad or 'Recurring'}" if stype == "scheduled" else itype
+                row_txt = f"[{sched_badge}] {title}  |  {st}  |  {sess_txt}{act_mark}"
                 tip_txt = f"{itype}: {title} ({st}) — {sess_txt}. Folder: {tdir_s}"
                 btn_cap = "Active" if is_active else ("Resume" if has_sess else "Load")
                 btns = self._add_led_row(

@@ -686,6 +686,9 @@ def upsert_task(
     parent_task_id: int | None = None,
     item_type: str | None = None,
     priority: str | None = None,
+    schedule_type: str | None = None,
+    schedule_cadence: str | None = None,
+    schedule_time: str | None = None,
     app_area: str | None = None,
     ui_element: str | None = None,
     cline_session_id: str | None = None,
@@ -708,6 +711,13 @@ def upsert_task(
     norm_prio = str(priority or "").strip()
     if norm_prio not in ("High", "Medium", "Low"):
         norm_prio = ""
+    norm_sched_t = str(schedule_type or "").strip().lower()
+    if norm_sched_t in ("scheduled", "recurring"):
+        norm_sched_t = "scheduled"
+    elif norm_sched_t in ("one_off", "one-off", "single", "single execution"):
+        norm_sched_t = "one_off"
+    else:
+        norm_sched_t = ""
     with _connect(db_path) as con:
         eff_ws = int(workspace_id) if workspace_id is not None else None
         if eff_ws is None:
@@ -723,23 +733,27 @@ def upsert_task(
                 eff_ws = int(wrow[0])
         cur = con.execute("SELECT * FROM tasks WHERE lower(task_dir) = lower(?)", (td,)).fetchone()
         if cur is None:
-            st_val = status or ("Open" if norm_type in ("Error Report", "Enhancement Request") else "Not Started")
+            st_val = status or ("Scheduled" if norm_sched_t == "scheduled" else "Open")
             act_val = actual_date if actual_date is not None else (today if st_val in ("Closed", "Completed") else "")
             con.execute(
                 """
                 INSERT INTO tasks(
                     project_id, workspace_id, parent_task_id, task_dir,
-                    item_type, priority, app_area, ui_element,
+                    item_type, priority, schedule_type, schedule_cadence, schedule_time,
+                    app_area, ui_element,
                     title, platform, created_date, description,
                     target_date, actual_date, status, brag, comments,
                     agent, cline_session_id, llm_provider, llm_model, llm_base_url,
                     updated_by, updated_from, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pid, eff_ws, eff_parent_tid, td,
                     norm_type or "Task",
                     norm_prio or "Medium",
+                    norm_sched_t or "one_off",
+                    str(schedule_cadence or "").strip(),
+                    str(schedule_time or "").strip(),
                     str(app_area or "").strip(),
                     str(ui_element or "").strip(),
                     (title or Path(td).name or "Task").strip(),
@@ -760,7 +774,7 @@ def upsert_task(
             if eff_act is None and status is not None:
                 if status in ("Closed", "Completed"):
                     eff_act = str(cur["actual_date"] or "").strip() or today
-                elif status in ("Open", "In Progress", "Not Started", "Blocked"):
+                elif status in ("Open", "Scheduled", "In Progress", "Not Started", "Failed", "Blocked"):
                     eff_act = ""
             con.execute(
                 """
@@ -770,6 +784,9 @@ def upsert_task(
                     parent_task_id = COALESCE(?, parent_task_id),
                     item_type = CASE WHEN ? != '' THEN ? ELSE item_type END,
                     priority = CASE WHEN ? != '' THEN ? ELSE priority END,
+                    schedule_type = CASE WHEN ? != '' THEN ? ELSE schedule_type END,
+                    schedule_cadence = COALESCE(?, schedule_cadence),
+                    schedule_time = COALESCE(?, schedule_time),
                     app_area = COALESCE(?, app_area),
                     ui_element = COALESCE(?, ui_element),
                     title = ?, platform = CASE WHEN ? != '' THEN ? ELSE platform END,
@@ -791,6 +808,9 @@ def upsert_task(
                     pid, eff_ws, eff_parent_tid,
                     norm_type, norm_type,
                     norm_prio, norm_prio,
+                    norm_sched_t, norm_sched_t,
+                    (str(schedule_cadence).strip() if schedule_cadence is not None else None),
+                    (str(schedule_time).strip() if schedule_time is not None else None),
                     (str(app_area).strip() if app_area is not None else None),
                     (str(ui_element).strip() if ui_element is not None else None),
                     (title or cur["title"]).strip(), platform, platform,
@@ -841,7 +861,9 @@ def update_task_fields(task_id: int, fields: dict, db_path: Path | None = None) 
     """Save updates on a Task with immutability enforcement, history audit, and ancestor schedule/completion roll-up."""
     init_db(db_path)
     allowed = (
-        "workspace_id", "parent_task_id", "item_type", "priority", "app_area", "ui_element",
+        "workspace_id", "parent_task_id", "item_type", "priority",
+        "schedule_type", "schedule_cadence", "schedule_time",
+        "app_area", "ui_element",
         "title", "description", "target_date", "actual_date", "status", "brag",
         "comments", "platform", "agent", "cline_session_id", "llm_provider", "llm_model", "llm_base_url",
         "inherit_parent_config", "config_override_json", "is_test_locked",
@@ -2123,10 +2145,19 @@ def export_work_item_for_cline(
     title = str(item.get("title") or "Untitled Item").strip()
     priority = str(item.get("priority") or "Medium").strip()
     status = str(item.get("status") or "Open").strip()
+    sched_type = str(item.get("schedule_type") or "one_off").strip().lower()
+    sched_cad = str(item.get("schedule_cadence") or "").strip()
+    sched_time = str(item.get("schedule_time") or "").strip()
+    sched_lbl = (
+        f"Scheduled ({sched_cad or 'Recurring'}" + (f" @ {sched_time}" if sched_time else "") + ")"
+        if sched_type == "scheduled"
+        else "One-Off"
+    )
     area = str(item.get("app_area") or "").strip()
     ui_el = str(item.get("ui_element") or "").strip()
     desc = vault.redact_secrets(str(item.get("description") or "").strip())
-    notes = vault.redact_secrets(str(item.get("comments") or item.get("notes") or "").strip())
+    check_test = vault.redact_secrets(str(item.get("check_test") or item.get("how_to_check_test") or item.get("comments") or item.get("notes") or "").strip())
+    check_mode = "explicit" if check_test else "implicit"
     parent_label = str(item.get("parent_label") or item.get("parent_kind") or "Project").strip()
     project_name = str(item.get("project_name") or "").strip()
     project_folder = str(item.get("project_folder") or "").strip()
@@ -2145,6 +2176,9 @@ def export_work_item_for_cline(
         "title": title,
         "priority": priority,
         "status": status,
+        "schedule_type": sched_type,
+        "schedule_cadence": sched_cad,
+        "schedule_time": sched_time,
         "parent": parent_label,
         "project_name": project_name,
         "project_type": project_type,
@@ -2155,7 +2189,9 @@ def export_work_item_for_cline(
         "created_date": str(item.get("created_date") or item.get("created_at") or ""),
         "closed_date": str(item.get("actual_date") or item.get("closed_at") or ""),
         "description": desc,
-        "notes": notes,
+        "how_to_check_test": check_test,
+        "check_test_mode": check_mode,
+        "notes": check_test,
         "fields": fields,
         "folders": folders,
         "suggested_files": suggested,
@@ -2167,7 +2203,7 @@ def export_work_item_for_cline(
         "",
         f"- **Exported At:** `{now_iso}`",
         f"- **Execution Mode:** `Plan` (analyze, verify root cause/architecture, and present a structured plan before editing)",
-        f"- **Item Type:** `{item_type}` | **Priority:** `{priority}` | **Status:** `{status}`",
+        f"- **Item Type:** `{item_type}` | **Execution:** `{sched_lbl}` | **Priority:** `{priority}` | **Status:** `{status}`",
         f"- **Parent:** `{parent_label}`",
         f"- **Project:** `{project_name or '(Active Project)'}` (`{project_type or 'General'}`) — `{project_folder}`",
     ]
@@ -2184,8 +2220,12 @@ def export_work_item_for_cline(
         lines.extend(["", "## Structured Fields", ""])
         for k, v in fields.items():
             lines.append(f"- **{k.replace('_', ' ').title()}:** {v}")
-    if notes:
-        lines.extend(["", "## Notes & Comments", "", notes])
+    lines.extend([
+        "",
+        "## How to Check / Test",
+        "",
+        check_test or "(Implicit in task wording — derive and execute concrete Check / Test verification criteria directly from the Request Details above.)",
+    ])
     lines.extend([
         "",
         "## Instructions for Cline (Plan Mode)",

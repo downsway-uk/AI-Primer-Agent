@@ -1,0 +1,23 @@
+{
+  "title": "2026-12-20 - Workspace Port Override & Check-Test",
+  "entity_type": "task",
+  "project_type": "Python",
+  "sub_category": "General",
+  "template_id": "",
+  "template_title": "",
+  "workspace_os": "Windows",
+  "services": [],
+  "folders": [],
+  "values": {},
+  "brief_markdown": "# Task: 2026-12-20 - Workspace Port Override & Check-Test\n\n- **Project Type:** Python\n- **Sub-Category / Template:** General — General\n- **Workspace:** chris-tyler-pc (`chris-tyler-pc`, OS: Windows)\n- **Safety Mode:** `guarded_write`\n\n## Structured Requirements\n\n## Execution Instructions for Cline\nRespect the Workspace OS, Services, Folders, Safety Mode, and Active Skills above. Verify with concrete evidence before declaring completion.\n",
+  "item_type": "Task",
+  "priority": "Medium",
+  "status": "Closed",
+  "app_area": "",
+  "ui_element": "",
+  "description": "",
+  "comments": "",
+  "parent_kind": "project",
+  "parent_iid": "project",
+  "fields": {}
+}

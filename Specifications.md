@@ -652,6 +652,29 @@ C:\Development\AI\AI Agents\AI Primer Agent\
 - **Native Modern Dark Chat Control (`bin\hub_chat_ui.py::NativeChatUIFrame` + `bin\hub_backend.py::stream_simple_chat_turn`):**
   - Rounded dark Cline-matched cards (`#0d1117` canvas, `#161b22` cards/chrome, `#132033` user cards, `#1f6feb` Send / `#b91c1c` Stop, `#3fb950` AI/Ready badges), live token-by-token streaming via `stream_simple_chat_turn()` (with `480s` cold-load timeout awareness), collapsible **Thinking** panel synced with `Show Thinking`, fenced Markdown code blocks with 1-click **Copy** buttons, optional **`Web UI ↗`** link for servers with an external web page, and decoupled `Enter` (send) / `Shift+Enter` (newline) / `/clear` / `/exit` handling.
 
+### SPEC-59: Workspace Custom Port Override, Task `How to Check / Test:` & Embedded `Check / Test`
+- **Workspace & Service Custom Port Overrides (`bin\hub_backend.py`, `bin\hub_console_setup_ui.py`, `bin\hub_project_wizard_ui.py`):**
+  - `PROTOCOL_DEFAULT_PORTS` + `resolve_workspace_endpoint()` honor any user-specified port override on `http`/`https`/`ssh`/`winrm`/`rdp` Workspaces (e.g., `http://127.0.0.1:8088/app` or `https://site.local:8443/` instead of forcing `80`/`443`).
+  - Changing the Protocol dropdown auto-fills the protocol's default port **only** when the Port field is blank/0 or at another protocol's default, never overwriting a custom user port.
+  - Workspace Services picker exposes a live **`Port:`** override box pre-filled with the selected service's default port so any service can be added on a non-standard port.
+- **Task `How to Check / Test:` (`bin\hub_console_setup_ui.py`, `bin\hub_db.py`):**
+  - Replaces `"Notes / Comments:"` in `Task Details` with **`"How to Check / Test:"`** (preserving backwards-compatible loading of legacy `comments`/`notes`), writing **`## How to Check / Test`** to `cline_request.md` and `how_to_check_test` + `check_test_mode` (`"explicit"` | `"implicit"`) to `cline_request.json`.
+- **Embedded `Check / Test` Across Workspaces, Folders & Tasks (`bin\hub_backend.py`, `bin\hub_console_setup_ui.py`):**
+  - **Workspaces (`check_test_workspace()` + `Check / Test` button in `Workspace Details`):** Verifies live HTTP/HTTPS or TCP connectivity using the resolved custom port/endpoint plus any attached Workspace folders and service ports, reporting `[PASS]`/`[FAIL]` right in the form status badge.
+  - **Folders (`check_test_folder()` + `Check / Test` button in `Project Details`):** Verifies existence, read listing, and non-destructive write access for the Project Folder, attached extra folders, or selected Folder tree node.
+  - **Tasks (`check_test_task()` + `Check / Test` button in `Task Details`):** Pre-checks Project/Task folder & Workspace access, uses the user's explicit **`How to Check / Test:`** criteria when provided or derives verification criteria **implicitly from the Task wording/description** when blank, and dispatches a focused Check / Test verification prompt to Cline.
+
+### SPEC-60: Simple `One-Off` vs. `Scheduled` Task Groups, Refined Statuses & `Scheduled Tasks` Tree Sub-Group
+- **Two Simple Task Groups (`bin\hub_db_v3.py`, `bin\hub_db.py`, `bin\hub_console_setup_ui.py`, `bin\dev_hub.py`):**
+  - Splits Tasks cleanly into **`One-Off`** (`schedule_type='one_off'`, default) and **`Scheduled`** (`schedule_type='scheduled'`, with simple `Cadence`: `Hourly`, `Daily`, `Weekly`, `Monthly`, `On Startup` + optional `At` time/note).
+  - Adds additive columns `schedule_type`, `schedule_cadence`, and `schedule_time` to SQLite `tasks` with zero-downtime `ALTER TABLE` migration, persisting cleanly in `tasks`, `task.json`, and `cline_request.md`/`.json`.
+  - In `Task Details`, Cadence & Time controls appear **only** when `Task Mode` is `Scheduled` (keeping `One-Off` tasks minimal and uncluttered) and automatically suggest `Status = Scheduled` ↔ `Open`.
+- **Refined Task Statuses (`WORK_ITEM_STATUSES`):**
+  - `("Open", "Scheduled", "In Progress", "Failed", "Completed", "Closed")` — replaces `Blocked` with **`Failed`** (auto-mapping any legacy `Blocked` record cleanly to `Failed`) and adds **`Scheduled`**.
+- **Separate `Scheduled Tasks` Tree Sub-Group (`bin\hub_console_setup_ui.py`):**
+  - In `Project Explorer`, One-Off tasks remain directly under their parent (`Project` / `Workspace`), while Scheduled tasks are grouped under a dedicated **`Scheduled Tasks (N)`** sub-group node showing cadence + status (e.g., `Daily · Scheduled`, `Hourly · Failed`). Clicking `+ Task` while `Scheduled Tasks` is selected defaults directly to `Task Mode = Scheduled` and `Status = Scheduled`.
+  - In Console `Active Project -> Tasks`, scheduled tasks display a `[Scheduled · <Cadence>]` badge and `Failed` tasks display a red status dot.
+
 ---
 
 ## 4. Key Data & Configuration Paths
