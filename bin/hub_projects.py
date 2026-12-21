@@ -42,6 +42,7 @@ TASK_JSON_NAME = "task.json"
 
 PLATFORM_TEMPLATE_DIRS: dict[str, str] = {
     "IT Services": "IT Services",
+    "Software Application": "Python",
     "WordPress & Websites": "WordPress & Websites",
     "Python": "Python",
     "PowerShell": "PowerShell",
@@ -51,6 +52,178 @@ PLATFORM_TEMPLATE_DIRS: dict[str, str] = {
     "C# / VB.NET": "C# - VB.NET",
 }
 
+HIGH_LEVEL_PROJECT_TYPES: tuple[str, ...] = (
+    "IT Services",
+    "Software Application",
+    "WordPress & Websites",
+)
+
+PREFERRED_IDES: tuple[str, ...] = (
+    "Embedded Cline / CLI",
+    "VS Code",
+    "Visual Studio",
+    "JetBrains IDE",
+    "Thonny",
+    "Cursor / Windsurf",
+    "Other",
+)
+
+PROJECT_TAXONOMY: dict[str, dict[str, dict]] = {
+    "IT Services": {
+        "Microsoft Windows & Active Directory / Entra": {
+            "skills": ("powershell-scripting", "cross-os-target-admin", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
+            "tools": ("PowerShell", "WinRM", "RDP"),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+        "Apple macOS": {
+            "skills": ("bash-scripting", "cross-os-target-admin", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
+            "tools": ("OpenSSH",),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+        "Linux (Debian/Ubuntu, Arch/Manjaro, RHEL)": {
+            "skills": ("bash-scripting", "cross-os-target-admin", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
+            "tools": ("OpenSSH",),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+        "Proxmox VE & Virtualization": {
+            "skills": ("bash-scripting", "devops-engineer", "monitoring-expert", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
+            "tools": ("OpenSSH", "Proxmox CLI (qm/pct/pvesh)"),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+        "Docker & Docker Compose": {
+            "skills": ("devops-engineer", "bash-scripting", "monitoring-expert"),
+            "tools": ("Docker", "Docker Compose"),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+        "Monitoring & Application Logs": {
+            "skills": ("monitoring-expert", "sre-engineer", "sysadmin-incident-diagnosis"),
+            "tools": ("Log Collectors",),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+        "Network & Devices": {
+            "skills": ("sysadmin-it-discovery", "sysadmin-incident-diagnosis", "security-reviewer"),
+            "tools": ("OpenSSH", "HTTP/SNMP Diagnostics"),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+        "Information Security": {
+            "skills": ("security-reviewer", "sysadmin-incident-diagnosis", "monitoring-expert"),
+            "tools": ("Security Audit / Secret Scanner",),
+            "mcps": ("remote-ops",),
+            "template_dir": "IT Services",
+        },
+    },
+    "Software Application": {
+        "Python": {"skills": ("python-pro", "sql-pro", "security-reviewer", "mcp-live-debugging"), "tools": ("Python", "Thonny"), "mcps": ("mcp-debugger",), "template_dir": "Python"},
+        "PowerShell": {"skills": ("powershell-scripting", "security-reviewer"), "tools": ("PowerShell",), "mcps": ("mcp-debugger",), "template_dir": "PowerShell"},
+        "JavaScript / TypeScript / Node.js": {"skills": ("web-design-guidelines", "debugging-wizard", "security-reviewer"), "tools": ("NodeJS",), "mcps": ("mcp-debugger", "chrome-devtools"), "template_dir": "Python"},
+        "PHP": {"skills": ("php-pro", "sql-pro", "security-reviewer", "mcp-live-debugging"), "tools": ("XAMPP",), "mcps": ("xdebug", "mcp-debugger"), "template_dir": "PHP"},
+        "C# / VB.NET": {"skills": ("csharp-expert", "msbuild", "sql-pro", "mcp-live-debugging"), "tools": (".NET SDK",), "mcps": ("mcp-debugger",), "template_dir": "C# - VB.NET"},
+        "C / C++": {"skills": ("cpp-pro", "security-reviewer", "mcp-live-debugging"), "tools": ("CMake",), "mcps": ("mcp-debugger",), "template_dir": "C - C++"},
+        "Excel VBA & Office Automation": {"skills": ("excel-vba-ops", "xlsx"), "tools": ("ExcelCLI",), "mcps": ("mcp-debugger",), "template_dir": "Excel VBA"},
+        "SQL & Databases": {"skills": ("sql-pro", "security-reviewer"), "tools": ("SQLite / DB CLI",), "mcps": ("mcp-debugger",), "template_dir": "Python"},
+        "Other / Custom Language": {"skills": ("debugging-wizard", "security-reviewer"), "tools": (), "mcps": ("mcp-debugger",), "template_dir": "_Common"},
+    },
+    "WordPress & Websites": {
+        "WordPress (Local & Remote — Novamira / WP-CLI)": {
+            "skills": ("wp-project-triage", "wp-plugin-development", "wp-wpcli-and-ops", "wp-performance", "php-pro", "sql-pro", "web-design-guidelines"),
+            "tools": ("XAMPP", "WP-CLI", "Novamira"),
+            "mcps": ("xdebug", "chrome-devtools", "mcp-debugger"),
+            "template_dir": "WordPress & Websites",
+        },
+        "Static / Custom Websites & Web Apps": {
+            "skills": ("web-design-guidelines", "devops-engineer", "security-reviewer", "bash-scripting"),
+            "tools": ("NodeJS", "OpenSSH"),
+            "mcps": ("chrome-devtools", "remote-ops"),
+            "template_dir": "WordPress & Websites",
+        },
+        "E-Commerce / WooCommerce & Hosting Ops": {
+            "skills": ("wp-wpcli-and-ops", "wp-performance", "sql-pro", "security-reviewer"),
+            "tools": ("WP-CLI", "Novamira", "MySQL/MariaDB"),
+            "mcps": ("xdebug", "chrome-devtools", "remote-ops"),
+            "template_dir": "WordPress & Websites",
+        },
+    },
+}
+
+_LEGACY_FLAT_TO_HIGH: dict[str, tuple[str, str]] = {
+    "python": ("Software Application", "Python"),
+    "powershell": ("Software Application", "PowerShell"),
+    "php": ("Software Application", "PHP"),
+    "c / c++": ("Software Application", "C / C++"),
+    "excel vba": ("Software Application", "Excel VBA & Office Automation"),
+    "c# / vb.net": ("Software Application", "C# / VB.NET"),
+}
+
+
+def list_project_types(custom_types: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    out = list(HIGH_LEVEL_PROJECT_TYPES)
+    for ct in (custom_types or ()):
+        s = str(ct or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def list_subcategories_for_type(
+    project_type: str, custom_subcats: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    pt = str(project_type or "").strip()
+    base = list((PROJECT_TAXONOMY.get(pt) or {}).keys())
+    if not base:
+        base = ["General"]
+    for sc in (custom_subcats or ()):
+        s = str(sc or "").strip()
+        if s and s not in base:
+            base.append(s)
+    return base
+
+
+def normalize_project_type_and_subcategories(
+    raw_type: str, subcategories: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, list[str]]:
+    """Map legacy flat language Project Types to high-level ('Software Application', [subcat]) cleanly."""
+    rt = str(raw_type or "IT Services").strip() or "IT Services"
+    subs = [str(x).strip() for x in (subcategories or ()) if str(x).strip()]
+    mapped = _LEGACY_FLAT_TO_HIGH.get(rt.lower())
+    if mapped:
+        hi, def_sub = mapped
+        if def_sub not in subs:
+            subs.insert(0, def_sub)
+        return hi, subs
+    return rt, subs
+
+
+def resolve_subcategory_bundle(
+    project_type: str, subcategories: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, list[str]]:
+    """Aggregate baseline skills, tools, mcps, and template dirs for a high-level Type + Sub-Categories."""
+    hi, subs = normalize_project_type_and_subcategories(project_type, subcategories)
+    cat_map = PROJECT_TAXONOMY.get(hi) or {}
+    skills: list[str] = []
+    tools: list[str] = []
+    mcps: list[str] = []
+    tpl_dirs: list[str] = []
+    use_subs = subs or (list(cat_map.keys())[:1] if cat_map else [])
+    for sc in use_subs:
+        info = cat_map.get(sc)
+        if not isinstance(info, dict):
+            continue
+        for k, dst in (("skills", skills), ("tools", tools), ("mcps", mcps)):
+            for it in (info.get(k) or ()):
+                if it not in dst:
+                    dst.append(it)
+        td = str(info.get("template_dir") or "").strip()
+        if td and td not in tpl_dirs:
+            tpl_dirs.append(td)
+    return {"project_type": [hi], "subcategories": subs, "skills": skills, "tools": tools, "mcps": mcps, "template_dirs": tpl_dirs}
+
 
 def get_common_template_dir(templates_root: Path | None = None) -> Path:
     """Return the shared cross-platform reusable template folder under Templates\\_Common."""
@@ -58,11 +231,23 @@ def get_common_template_dir(templates_root: Path | None = None) -> Path:
     return base / COMMON_TEMPLATE_DIR_NAME
 
 
-def get_platform_template_dir(platform: str, templates_root: Path | None = None) -> Path:
-    """Return the disk template folder for the given Platform under Templates\\."""
+def get_platform_template_dir(
+    platform: str,
+    templates_root: Path | None = None,
+    *,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+) -> Path:
+    """Return the disk template folder for the given Platform / high-level Type + Sub-Category under Templates\\."""
     base = templates_root or TEMPLATES_ROOT
+    if subcategories:
+        bundle = resolve_subcategory_bundle(platform, subcategories)
+        for td in bundle.get("template_dirs") or []:
+            cand = base / td
+            if cand.is_dir():
+                return cand
     sub = PLATFORM_TEMPLATE_DIRS.get(platform, platform.replace("/", "-").strip() or "IT Services")
-    return base / sub
+    cand = base / sub
+    return cand if cand.is_dir() else (base / COMMON_TEMPLATE_DIR_NAME)
 
 
 def _substitute_placeholders(obj, variables: dict[str, str]):

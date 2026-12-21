@@ -190,6 +190,7 @@ $hidden_mods = @(
     "hub_paths",
     "hub_auto_router",
     "hub_backend",
+    "hub_capabilities",
     "hub_chat_ui",
     "hub_child_builder",
     "hub_console_setup_ui",

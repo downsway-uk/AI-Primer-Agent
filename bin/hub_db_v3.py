@@ -42,7 +42,7 @@ TARGET_ROLES = ("primary", "secondary", "staging", "production", "folder", "refe
 SERVICE_APPS = (
     "WordPress", "Apache", "Nginx", "IIS", "PHP / Xdebug", "MySQL", "MariaDB",
     "PostgreSQL", "SQLite", "SQL Server", "SSH", "WinRM", "RDP", "REST API", "Node.js",
-    "Python", "Docker", "Kubernetes", ".NET / ASP.NET", "C / C++ Service",
+    "Python", "Docker", "Proxmox VE", "Kubernetes", ".NET / ASP.NET", "C / C++ Service",
     "Excel / Office", "Custom",
 )
 ENHANCEMENT_TYPES = ("Error Report", "Enhancement Request")
@@ -78,6 +78,10 @@ _DDL_PROJECTS = """CREATE TABLE IF NOT EXISTS projects (
     config_json TEXT NOT NULL DEFAULT '{}',
     github_repo_url TEXT NOT NULL DEFAULT '',
     github_local_dir TEXT NOT NULL DEFAULT '',
+    subcategories_json TEXT NOT NULL DEFAULT '[]',
+    scope_description TEXT NOT NULL DEFAULT '',
+    is_standalone_app INTEGER NOT NULL DEFAULT 0,
+    preferred_ide TEXT NOT NULL DEFAULT '',
     is_test_locked INTEGER NOT NULL DEFAULT 0,
     warnings_json TEXT NOT NULL DEFAULT '[]',
     is_deleted INTEGER NOT NULL DEFAULT 0,
@@ -508,6 +512,10 @@ def _ensure_additive_columns(con: sqlite3.Connection) -> None:
             ("deleted_at", "TEXT NOT NULL DEFAULT ''"),
             ("github_repo_url", "TEXT NOT NULL DEFAULT ''"),
             ("github_local_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("subcategories_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("scope_description", "TEXT NOT NULL DEFAULT ''"),
+            ("is_standalone_app", "INTEGER NOT NULL DEFAULT 0"),
+            ("preferred_ide", "TEXT NOT NULL DEFAULT ''"),
         ],
         "workspaces": [("is_deleted", "INTEGER NOT NULL DEFAULT 0"), ("deleted_at", "TEXT NOT NULL DEFAULT ''")],
         "tasks": [

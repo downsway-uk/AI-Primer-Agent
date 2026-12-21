@@ -5,9 +5,10 @@ description: Onboard any new application folder OR audit and refresh an existing
 
 # Application Ownership: Onboarding & Living-Docs Refresh
 
-Supports two workflows:
+Supports three workflows:
 - **Workflow A — Onboard a New Application Folder:** Learn the codebase, surface missing skills/tools/info, and establish clean living project files for ongoing maintenance and enhancements.
 - **Workflow B — Audit & Refresh an Existing Application:** Compare existing ownership files against the live codebase, detect drift or missing files, and non-destructively bring everything up to date.
+- **Workflow C — Scope-Driven Dynamic Provisioning (Framework Lifecycle):** Inspect `Project Type`, `Sub-Categories` (e.g., Windows AD/Entra, macOS, Linux, Proxmox VE, Docker Compose, Monitoring/Logs, Network/Devices, InfoSec, Software Languages, WordPress/Novamira), `Preferred IDE`, `Standalone Application` flag, and the user's `Scope / Description`, then use Web Search + authoritative docs MCPs to determine and deploy any additional project-scoped Skills, Tools/MCPs, and User-Input Templates required at creation and throughout the project's lifetime.
 
 ## Core Invariants
 - **Plan Before Writing:** Finish read-only discovery and present findings, gaps, and a proposed file plan before creating or editing files (unless already approved).
@@ -65,3 +66,19 @@ Compare required ownership files against the live workspace and report a compact
 1. Present the drift table, new tool/skill/user-info gaps, and proposed minimal edits.
 2. After confirmation, apply non-destructive updates preserving user prose and `HUB:*` fenced blocks.
 3. Re-run the app's non-destructive test/lint gate and report exact files updated + verified status.
+
+---
+
+## Workflow C — Scope-Driven Dynamic Provisioning (Creation & Ongoing Lifecycle)
+AI Primer Agent provides the **framework**; the connected AI + Web Search + MCPs dynamically extend each project based on the user's scope:
+1. **Read Project Profile:** Inspect `app_profile.json`, `Project.md`, `Project Type`, `Sub-Categories`, `Scope / Description`, `Preferred IDE`, and `Standalone Application` status.
+2. **Research Gaps Online:** When Web Search / `docs-hub` MCP is enabled, verify current best-practice CLIs, APIs, MCPs, IDE bridges (e.g. VS Code, Visual Studio, JetBrains, Thonny), or target tools (e.g. Proxmox `qm`/`pct`/`pvesh`, Docker Compose, Active Directory/Entra PowerShell modules, Novamira/WP-CLI, Open Interpreter) needed for the user's scope.
+3. **Deploy Project-Scoped Assets (Non-Destructive):**
+   - Author or install missing **Skills** under `<Project>\.cline\skills\<skill-name>\SKILL.md`.
+   - Propose & verify required **Tools / CLIs / MCPs** (never storing plaintext secrets).
+   - Generate tailored **User-Input Templates** under `<Project>\Templates\` for recurring project/task inputs.
+   - Update `app_profile.json` and `Project.md` so Standalone Child `.exe` builds automatically bundle the newly provisioned assets.
+6. **On-Demand User Requests (Project / Workspace / Task):**
+   - When a user requests an additional Skill, Tool, or Template via the UI **`+ Add / Request`** button:
+     - If it already exists in the application catalog, attach it immediately (zero LLM cost).
+     - If it does not exist yet, source or author **Free & Open Source (FOSS) ONLY** assets (MIT / Apache-2.0 / BSD / GPL-compatible), verify via Web Search & `docs-hub` MCP, deploy into `<Project>\.cline\skills\`, portable `Software\`/MCP config, or `Data\custom_templates.json`, and record it via `hub_capabilities.save_attached_capability()` so the UI read-only dropdown updates immediately.

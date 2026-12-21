@@ -1,0 +1,9 @@
+{
+  "title": "Deployed Skills / Tools / Templates Dropdowns & On-Demand Attach / AI FOSS Sourcing",
+  "item_type": "Enhancement",
+  "status": "Done",
+  "priority": "High",
+  "created_at": "2026-12-20",
+  "closed_at": "2026-12-20",
+  "summary": "Added read-only Deployed Skills, Tools, and Templates dropdowns to Project, Workspace, and Task cards plus two-path On-Demand Attach vs. AI Free & Open Source sourcing."
+}

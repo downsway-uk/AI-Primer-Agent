@@ -2064,6 +2064,53 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             # Intentional unlock re-enables key fields, and Verify / Save automatically re-locks them
             assert sf._toggle_key_fields_lock("project", confirm=False) is True
             assert sf.is_key_fields_locked("project") is False and str(sf.proj_name_ent.cget("state")) == "normal" and str(sf.proj_type_cb.cget("state")) == "readonly"
+            # Verify refined Project Properties: High-level Types + Custom Type, Sub-Categories (incl. Proxmox VE), Standalone App, IDE & AI Scope Provisioning!
+            assert list(proj.HIGH_LEVEL_PROJECT_TYPES) == ["IT Services", "Software Application", "WordPress & Websites"]
+            it_subs = proj.list_subcategories_for_type("IT Services")
+            assert "Proxmox VE & Virtualization" in it_subs and "Docker & Docker Compose" in it_subs and "Information Security" in it_subs, it_subs
+            assert "Microsoft Windows & Active Directory / Entra" in it_subs and "Apple macOS" in it_subs and "Network & Devices" in it_subs, it_subs
+            pve_b = proj.resolve_subcategory_bundle("IT Services", ["Proxmox VE & Virtualization", "Docker & Docker Compose"])
+            assert "bash-scripting" in pve_b["skills"] and "devops-engineer" in pve_b["skills"] and "remote-ops" in pve_b["mcps"], pve_b
+            assert proj.normalize_project_type_and_subcategories("Python") == ("Software Application", ["Python"])
+            sf.pt_v.set("Software Application"); sf._on_project_type_change()
+            assert bool(sf._proj_ide_wrap.winfo_manager()) and "Python" in sf._proj_subcat_vars
+            sf.pt_v.set("IT Services"); sf._on_project_type_change()
+            assert (not bool(sf._proj_ide_wrap.winfo_manager())) and "Proxmox VE & Virtualization" in sf._proj_subcat_vars
+            sf._proj_subcat_vars["Proxmox VE & Virtualization"].set(True)
+            sf.p_standalone_v.set(True)
+            sf.p_scope_v.set("Manage Proxmox VE cluster, Docker Compose stacks, and Windows Server Active Directory.")
+            prov_res = sf._run_ai_scope_provisioning()
+            assert prov_res["ok"] is True and prov_res["profile"]["is_standalone_app"] is True
+            assert "Proxmox VE & Virtualization" in prov_res["profile"]["subcategories"]
+            assert "Workflow C" in prov_res["brief"] and "Proxmox" in prov_res["brief"]
+            # User can add a custom high-level Project Type cleanly
+            added_ct = sf._add_custom_project_type("Data & AI")
+            assert added_ct == "Data & AI" and "Data & AI" in list(sf.proj_type_cb["values"])
+            sf.pt_v.set("IT Services"); sf._on_project_type_change()
+            # SPEC-62: Read-only Deployed Skills / Tools / Templates dropdowns on Project, Workspace & Task + On-Demand Attach / FOSS AI Request
+            sf._proj_subcat_vars["Proxmox VE & Virtualization"].set(True)
+            caps_all = sf.refresh_deployed_capabilities()
+            for sk_name, pfx in (("project", "proj"), ("workspace", "ws"), ("task", "task")):
+                for cb_attr in (f"{pfx}_skills_cb", f"{pfx}_tools_cb", f"{pfx}_templates_cb"):
+                    cb_w = getattr(sf, cb_attr)
+                    assert str(cb_w.cget("state")) == "readonly", (cb_attr, cb_w.cget("state"))
+                assert getattr(sf, f"{pfx}_cap_add_btn").winfo_exists()
+                assert len(caps_all[sk_name]["skills"]) >= 3 and len(caps_all[sk_name]["tools"]) >= 3, caps_all[sk_name]
+            assert "devops-engineer" in list(sf.proj_skills_cb["values"])
+            # Path A: Requesting an existing app Skill/Tool attaches immediately (0 LLM tokens) and refreshes dropdown
+            att_res = sf.request_capability_for("project", "Skill", "security-reviewer")
+            assert att_res["ok"] and att_res["action"] == "attached" and att_res["asset_name"] == "security-reviewer", att_res
+            assert "security-reviewer" in list(sf.proj_skills_cb["values"])
+            att_tool = sf.request_capability_for("workspace", "Tool", "Docker Compose")
+            assert att_tool["ok"] and att_tool["action"] == "attached" and att_tool["asset_name"] == "Docker Compose", att_tool
+            assert "Docker Compose" in list(sf.ws_tools_cb["values"])
+            # Path B: Requesting an unavailable Tool triggers a Free & Open Source (FOSS)-only AI sourcing prompt
+            ai_req = sf.request_capability_for("task", "Tool", "Zabbix Log Agent")
+            assert ai_req["ok"] and ai_req["action"] == "ai_request", ai_req
+            assert "Free & Open Source (FOSS) ONLY" in ai_req["prompt"] and "Zabbix Log Agent" in ai_req["prompt"], ai_req["prompt"]
+            for k_f, (fmeta, _w) in sf._proj_field_widgets.items():
+                if fmeta.get("required") and not sf.get_template_values("project").get(k_f):
+                    sf.set_template_field_value("project", k_f, "Validated value")
             assert sf._verify_save_project() is True
             assert sf.is_key_fields_locked("project") is True and str(sf.proj_name_ent.cget("state")) == "disabled"
             assert sf._toggle_key_fields_lock("workspace", confirm=False) is True

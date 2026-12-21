@@ -1,0 +1,9 @@
+{
+  "title": "High-Level Project Taxonomy, Sub-Categories (incl. Proxmox VE), Standalone App & AI Provisioning",
+  "item_type": "Enhancement",
+  "status": "Done",
+  "priority": "High",
+  "created_at": "2026-12-20",
+  "closed_at": "2026-12-20",
+  "summary": "Refined Project properties into extensible high-level Project Types, dynamic Sub-Categories (incl. Proxmox VE), Standalone App toggle, Preferred IDE, and AI Workflow C dynamic provisioning."
+}

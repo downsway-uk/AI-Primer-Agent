@@ -675,6 +675,26 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   - In `Project Explorer`, One-Off tasks remain directly under their parent (`Project` / `Workspace`), while Scheduled tasks are grouped under a dedicated **`Scheduled Tasks (N)`** sub-group node showing cadence + status (e.g., `Daily · Scheduled`, `Hourly · Failed`). Clicking `+ Task` while `Scheduled Tasks` is selected defaults directly to `Task Mode = Scheduled` and `Status = Scheduled`.
   - In Console `Active Project -> Tasks`, scheduled tasks display a `[Scheduled · <Cadence>]` badge and `Failed` tasks display a red status dot.
 
+### SPEC-61: High-Level Project Taxonomy, Sub-Categories (incl. Proxmox VE), Standalone App & AI Scope Provisioning
+- **Extensible High-Level Project Types (`bin\hub_projects.py`, `bin\hub_db_v3.py`, `bin\hub_db.py`, `bin\hub_console_setup_ui.py`):**
+  - Built-in high-level categories: **`IT Services`**, **`Software Application`**, **`WordPress & Websites`**, plus a **`+`** button (`add_custom_project_type_db()`) allowing users to add custom high-level types persisted in SQLite `settings`.
+  - Transparent legacy normalization (`normalize_project_type_and_subcategories()`): maps legacy flat language types (`Python`, `PowerShell`, `PHP`, `C / C++`, `Excel VBA`, `C# / VB.NET`) to `("Software Application", [<sub-category>])` with zero breaking changes.
+- **Rich Sub-Category Framework (`PROJECT_TAXONOMY`, `resolve_subcategory_bundle()`):**
+  - **`IT Services`** (Remote Access + optional Open Interpreter): `Microsoft Windows & Active Directory / Entra`, `Apple macOS`, `Linux (Debian/Ubuntu, Arch/Manjaro, RHEL)`, **`Proxmox VE & Virtualization`**, `Docker & Docker Compose`, `Monitoring & Application Logs`, `Network & Devices`, `Information Security`.
+  - **`Software Application`** (+ `Preferred IDE` selector connecting Cline / Open Interpreter to `VS Code`, `Visual Studio`, `JetBrains IDE`, `Thonny`, `Cursor / Windsurf`, `Embedded Cline / CLI`): `Python`, `PowerShell`, `JavaScript / TypeScript / Node.js`, `PHP`, `C# / VB.NET`, `C / C++`, `Excel VBA & Office Automation`, `SQL & Databases`, `Other / Custom Language`.
+  - **`WordPress & Websites`** (local & remote via CLI / Novamira): `WordPress (Local & Remote — Novamira / WP-CLI)`, `Static / Custom Websites & Web Apps`, `E-Commerce / WooCommerce & Hosting Ops`.
+- **Standalone Application Property & AI Lifecycle Provisioning (`bin\hub_child_builder.py`, `Skills\app-owner-onboarding\SKILL.md`, `bin\dev_hub.py`):**
+  - Additive columns on `projects` (`subcategories_json`, `scope_description`, `is_standalone_app`, `preferred_ide`) synced to schema v2 `app_profile.json` so any project can optionally be bundled as a Standalone Application with the Core AI Primer Agent.
+  - **`AI Provision` (`_run_ai_scope_provisioning()` + `build_ai_provisioning_brief()` + `app-owner-onboarding` Workflow C):** Uses the user's Scope/Description, Sub-Categories, Web Search, and `docs-hub` MCP to determine and deploy additional project-scoped Skills (`.cline\skills\`), Tools/MCPs, and User-Input Templates (`Templates\`) at project creation and throughout its lifetime.
+
+### SPEC-62: Deployed Skills / Tools / Templates Dropdowns & On-Demand Attach / AI FOSS Sourcing
+- **Primer / Tutorial Visibility (`bin\hub_capabilities.py`, `bin\hub_console_setup_ui.py`):**
+  - Every **`Project Details`**, **`Workspace Details`**, and **`Task Details`** card displays a compact **`Deployed:`** bar containing three **read-only dropdowns** with live counts — **`Skills (N)`**, **`Tools (N)`**, and **`Templates (N)`** — dynamically scoped to the currently viewed Project, Workspace, or Task.
+  - Selecting any item in the read-only dropdowns displays its plain-English description directly on the card status badge so new users immediately understand what capabilities are deployed and why.
+- **Two-Path On-Demand **`+ Add / Request`** Workflow (`attach_or_request_capability()`, `_open_capability_request_dialog()`, `request_capability_for()`):**
+  - **Path A — Already in Application Catalog → Instant Local Attach (0 LLM tokens):** Matches existing master `Skills\`, bundled `Software\`/MCP Tools, or `Templates\` playbooks, persists the attachment into the target's SQLite JSON column (`projects.config_json`, `workspaces.metadata_json`, or `tasks.config_override_json` + in-memory pre-save buffer), syncs attached Skills into `<Project>\.cline\skills\`, and immediately updates the dropdown.
+  - **Path B — Not Yet in Application → AI On-Demand Free & Open Source (FOSS) Deployment:** Dispatches a structured, scope-bound request to Cline requiring **Free & Open Source (MIT / Apache-2.0 / BSD / GPL) ONLY** sourcing or creation, Web Search + `docs-hub` MCP verification, safe local deployment, and recording back into the UI dropdown.
+
 ---
 
 ## 4. Key Data & Configuration Paths

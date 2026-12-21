@@ -3550,6 +3550,24 @@ def _sessions_db_path(data_dir: Path | None = None) -> Path:
 
 TASK_CLINE_SESSION_DIRNAME = "cline_session"
 set_task_cline_session_id_db = db.set_task_cline_session_id
+set_project_properties_db = db.set_project_properties
+get_custom_project_types_db = db.get_custom_project_types
+add_custom_project_type_db = db.add_custom_project_type
+
+
+def get_deployed_capabilities(*args, **kwargs):
+    import hub_capabilities as _hcap
+    return _hcap.get_deployed_capabilities(*args, **kwargs)
+
+
+def list_catalog_assets(*args, **kwargs):
+    import hub_capabilities as _hcap
+    return _hcap.list_catalog_assets(*args, **kwargs)
+
+
+def attach_or_request_capability(*args, **kwargs):
+    import hub_capabilities as _hcap
+    return _hcap.attach_or_request_capability(*args, **kwargs)
 
 
 def _count_session_messages(messages_file: Path) -> int:

@@ -2212,6 +2212,10 @@ class DevSysAdminHubApp(tk.Tk):
         active_proj_db_id: int | None = None
         active_gh_url = ""
         active_gh_dir = ""
+        active_subcats: list[str] = []
+        active_scope = ""
+        active_standalone = False
+        active_ide = ""
         if pdir:
             try:
                 p_res = str(Path(pdir).resolve()).lower()
@@ -2220,6 +2224,15 @@ class DevSysAdminHubApp(tk.Tk):
                         active_proj_db_id = int(pr["id"])
                         active_gh_url = str(pr.get("github_repo_url") or "")
                         active_gh_dir = str(pr.get("github_local_dir") or "")
+                        active_scope = str(pr.get("scope_description") or "")
+                        active_standalone = bool(pr.get("is_standalone_app") or 0)
+                        active_ide = str(pr.get("preferred_ide") or "")
+                        try:
+                            raw_sc = json.loads(str(pr.get("subcategories_json") or "[]"))
+                            if isinstance(raw_sc, list):
+                                active_subcats = [str(x).strip() for x in raw_sc if str(x).strip()]
+                        except Exception:
+                            active_subcats = []
                         for idx_t, t in enumerate(pr.get("tasks") or []):
                             tdir_s = str(t.get("task_dir") or "")
                             saved_fields: dict = {}
@@ -2320,6 +2333,10 @@ class DevSysAdminHubApp(tk.Tk):
             },
             "project": {
                 "name": pname, "project_type": ptype, "folder": pdir,
+                "subcategories": active_subcats,
+                "scope_description": active_scope,
+                "is_standalone_app": active_standalone,
+                "preferred_ide": active_ide,
                 "extra_folders": list(getattr(self, "_extra_folders", []) or []),
                 "github_repo_url": active_gh_url,
                 "github_local_dir": active_gh_dir,
@@ -2378,6 +2395,29 @@ class DevSysAdminHubApp(tk.Tk):
             pass
         rec = bk.upsert_project_db(pdir, pname, ptype, db_path=self._db_path)
         self._active_project_id = int(rec["id"])
+        subcats = [str(x).strip() for x in (proj_data.get("subcategories") or []) if str(x).strip()]
+        scope_d = str(proj_data.get("scope_description") or "").strip()
+        is_sa = bool(proj_data.get("is_standalone_app", False))
+        pref_ide = str(proj_data.get("preferred_ide") or "").strip()
+        bk.set_project_properties_db(
+            pdir,
+            subcategories=subcats,
+            scope_description=scope_d,
+            is_standalone_app=is_sa,
+            preferred_ide=pref_ide,
+            db_path=self._db_path,
+        )
+        try:
+            import hub_child_builder as _hcb
+            prof_p = _hcb.build_app_profile(
+                pname, ptype, pdir,
+                subcategories=subcats, scope_description=scope_d,
+                is_standalone_app=is_sa, preferred_ide=pref_ide,
+                include_remote_access=(ptype in ("IT Services", "WordPress & Websites")),
+            )
+            _hcb.save_app_profile(pdir, prof_p)
+        except Exception:
+            pass
         gh_url = str(proj_data.get("github_repo_url") or "").strip()
         gh_dir = str(proj_data.get("github_local_dir") or "").strip()
         if gh_url or gh_dir:

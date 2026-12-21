@@ -25,8 +25,10 @@ REMOTE_ACCESS_SKILLS: tuple[str, ...] = (
 _STACK_DETECTORS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], str], ...] = (
     ("Docker / Compose", ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml", "Dockerfile"),
      ("devops-engineer", "monitoring-expert", "bash-scripting"), ("Docker",), "IT Services"),
+    ("Proxmox VE", ("proxmox.yml", "proxmox.yaml", "pve.conf", "*.tf"),
+     ("bash-scripting", "devops-engineer", "monitoring-expert", "sysadmin-it-discovery"), ("OpenSSH", "Proxmox CLI"), "IT Services"),
     ("WordPress", ("wp-config.php", "wp-config-sample.php", "wp-content"),
-     ("wp-project-triage", "wp-plugin-development", "wp-wpcli-and-ops", "php-pro"), ("XAMPP", "WP-CLI"), "WordPress & Websites"),
+     ("wp-project-triage", "wp-plugin-development", "wp-wpcli-and-ops", "php-pro"), ("XAMPP", "WP-CLI", "Novamira"), "WordPress & Websites"),
     ("Python", ("pyproject.toml", "requirements.txt", "setup.py", "*.py"), ("python-pro",), ("Python", "Thonny"), "Python"),
     ("PowerShell", ("*.ps1", "*.psm1", "*.psd1"), ("powershell-scripting",), ("PowerShell",), "PowerShell"),
     ("Bash / Linux", ("*.sh",), ("bash-scripting",), ("OpenSSH",), ""),
@@ -44,12 +46,17 @@ def safe_project_slug(name: str) -> str:
 
 def analyze_project_onboarding_needs(
     source_dir: str | Path, project_type: str = "IT Services", *,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+    scope_description: str = "",
     extra_project_types: list[str] | tuple[str, ...] | None = None,
     include_remote_access: bool = True, include_open_interpreter: bool = False,
     remote_os_families: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Scan an opened user folder (read-only, shallow) to identify required Skills, Tools & MCPs."""
+    """Scan an opened user folder + high-level Type/Sub-Categories/Scope to identify baseline Skills, Tools & MCPs."""
+    import hub_projects as hproj
+
     root = Path(source_dir) if source_dir else Path()
+    hi_type, norm_subs = hproj.normalize_project_type_and_subcategories(project_type, subcategories)
     detected_stacks: list[str] = []
     rec_skills: list[str] = list(CORE_CHILD_SKILLS)
     rec_tools: list[str] = ["Python", "NodeJS", "Cline", "Git", "GitHubCLI"]
@@ -62,10 +69,23 @@ def analyze_project_onboarding_needs(
             if s and s not in lst:
                 lst.append(s)
 
-    all_types = [project_type] + [str(t) for t in (extra_project_types or ()) if str(t) != project_type]
+    # 1) Sub-category taxonomy baseline (e.g., Proxmox VE, Docker, Windows AD/Entra, Python, WordPress/Novamira)
+    bundle = hproj.resolve_subcategory_bundle(hi_type, norm_subs)
+    _add(rec_skills, bundle.get("skills"))
+    _add(rec_tools, bundle.get("tools"))
+    _add(rec_mcps, bundle.get("mcps"))
+
+    all_types = [hi_type, project_type] + [str(t) for t in (extra_project_types or ()) if str(t) not in (hi_type, project_type)]
     for pt in all_types:
         _add(rec_skills, hsk.PLATFORM_SKILLS.get(pt, ()))
         _add(rec_mcps, hsk.PLATFORM_MCPS.get(pt, ()))
+
+    # 2) Scope / description keyword signals (matches SERVICE_SKILL_RULES including Proxmox, AD/Entra, Novamira, Infosec)
+    scope_low = (scope_description or "").strip().lower()
+    if scope_low:
+        for kws, sks, _lbl in hsk.SERVICE_SKILL_RULES:
+            if any(kw in scope_low for kw in kws):
+                _add(rec_skills, sks)
 
     skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", ".build_venv", "Software", "LocalLLM", "Data"}
     names_seen: list[str] = []
@@ -121,23 +141,35 @@ def analyze_project_onboarding_needs(
 
 def build_app_profile(
     project_name: str, project_type: str, source_dir: str | Path, *,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+    scope_description: str = "",
+    is_standalone_app: bool = False,
+    preferred_ide: str = "",
     managed_project_dir: str | Path = "", extra_project_types: list[str] | tuple[str, ...] | None = None,
     include_remote_access: bool = True, remote_transports: list[str] | tuple[str, ...] | None = None,
     include_local_llm: bool = False, include_open_interpreter: bool = False,
     onboarding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a declarative app_profile.json scoping a project or stripped Child .exe."""
+    """Build a declarative app_profile.json scoping a managed Project or Standalone Child Application."""
+    import hub_projects as hproj
+
     clean_name = (project_name or Path(source_dir).name or "Child Project").strip()
+    hi_type, norm_subs = hproj.normalize_project_type_and_subcategories(project_type, subcategories)
     ob = onboarding or analyze_project_onboarding_needs(
-        source_dir, project_type, extra_project_types=extra_project_types,
+        source_dir, hi_type, subcategories=norm_subs, scope_description=scope_description,
+        extra_project_types=extra_project_types,
         include_remote_access=include_remote_access, include_open_interpreter=include_open_interpreter,
     )
-    ptypes = [project_type] + [str(t) for t in (extra_project_types or ()) if t and str(t) != project_type]
+    ptypes = [hi_type] + [str(t) for t in (extra_project_types or ()) if t and str(t) != hi_type]
     if "Python" not in ptypes:
         ptypes.append("Python")
     return {
-        "schema_version": 1, "app_name": clean_name, "exe_name": safe_project_slug(clean_name),
-        "project_name": clean_name, "project_type": project_type, "project_types": ptypes,
+        "schema_version": 2, "app_name": clean_name, "exe_name": safe_project_slug(clean_name),
+        "project_name": clean_name, "project_type": hi_type, "subcategories": norm_subs,
+        "scope_description": (scope_description or "").strip(),
+        "is_standalone_app": bool(is_standalone_app),
+        "preferred_ide": (preferred_ide or "").strip(),
+        "project_types": ptypes,
         "source_dir": str(source_dir), "managed_project_dir": str(managed_project_dir or ""),
         "include_python_core": True, "include_remote_access": bool(include_remote_access),
         "remote_transports": list(remote_transports or (["ssh", "rdp", "powershell"] if include_remote_access else [])),
@@ -145,7 +177,37 @@ def build_app_profile(
         "detected_stacks": list(ob.get("detected_stacks") or []), "skills": list(ob.get("recommended_skills") or []),
         "missing_skills": list(ob.get("missing_skills") or []), "tools": list(ob.get("recommended_tools") or []),
         "mcps": list(ob.get("recommended_mcps") or []),
+        "ai_dynamic_provisioning": True,
     }
+
+
+def build_ai_provisioning_brief(profile: dict[str, Any]) -> str:
+    """Build a focused AI lifecycle provisioning prompt for Cline + Web Search + MCPs to fill project skill/tool/template gaps."""
+    pname = str(profile.get("project_name") or "Project")
+    ptype = str(profile.get("project_type") or "IT Services")
+    subs = ", ".join(profile.get("subcategories") or []) or "(none selected)"
+    scope = str(profile.get("scope_description") or "").strip() or "(infer from project folder & living docs)"
+    ide = str(profile.get("preferred_ide") or "").strip()
+    standalone = "Yes (Core AI Primer Agent Standalone App)" if profile.get("is_standalone_app") else "No (Managed Project)"
+    skills = ", ".join(profile.get("skills") or []) or "(core baseline)"
+    tools = ", ".join(profile.get("tools") or []) or "(core baseline)"
+    mcps = ", ".join(profile.get("mcps") or []) or "(core baseline)"
+    lines = [
+        f"Run Scope-Driven Dynamic Provisioning (app-owner-onboarding Workflow C) for Project '{pname}'.",
+        f"- High-Level Project Type: {ptype}",
+        f"- Sub-Categories: {subs}",
+        f"- Standalone Application: {standalone}",
+    ]
+    if ide:
+        lines.append(f"- Preferred IDE: {ide}")
+    lines.extend([
+        f"- Project Scope / Description: {scope}",
+        f"- Current Baseline Skills: {skills}",
+        f"- Current Baseline Tools: {tools}",
+        f"- Current Baseline MCPs: {mcps}",
+        "- Action: Use Web Search, docs-hub MCP, and folder inspection to identify any additional domain-specific Skills (.cline/skills/), Tools/CLIs/MCPs, IDE integrations, or User-Input Templates (Templates/) required for this scope, present a concise plan, and deploy them non-destructively.",
+    ])
+    return "\n".join(lines)
 
 
 def save_app_profile(target_dir: str | Path, profile: dict[str, Any]) -> Path:

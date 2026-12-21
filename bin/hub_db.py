@@ -439,6 +439,67 @@ def upsert_project(
         return proj_dict
 
 
+def set_project_properties(
+    folder_path: str,
+    *,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+    scope_description: str | None = None,
+    is_standalone_app: bool | None = None,
+    preferred_ide: str | None = None,
+    db_path: Path | None = None,
+) -> bool:
+    """Persist refined Project properties (Sub-Categories, Scope, Standalone App flag, Preferred IDE)."""
+    init_db(db_path)
+    fp = _norm_path(folder_path)
+    ub, uf, now_iso = get_audit_context()
+    with _connect(db_path) as con:
+        cur = con.execute("SELECT id FROM projects WHERE lower(folder_path) = lower(?)", (fp,)).fetchone()
+        if cur is None:
+            return False
+        subs_j = json.dumps([str(x).strip() for x in subcategories if str(x).strip()], ensure_ascii=False) if subcategories is not None else None
+        con.execute(
+            """
+            UPDATE projects
+            SET subcategories_json = COALESCE(?, subcategories_json),
+                scope_description = COALESCE(?, scope_description),
+                is_standalone_app = COALESCE(?, is_standalone_app),
+                preferred_ide = COALESCE(?, preferred_ide),
+                updated_by = ?, updated_from = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                subs_j,
+                (vault.redact_secrets(scope_description.strip()) if scope_description is not None else None),
+                (1 if is_standalone_app else 0) if is_standalone_app is not None else None,
+                (str(preferred_ide).strip() if preferred_ide is not None else None),
+                ub, uf, now_iso, int(cur["id"]),
+            ),
+        )
+        return True
+
+
+def get_custom_project_types(db_path: Path | None = None) -> list[str]:
+    """Return user-added custom high-level Project Types stored in Hub settings."""
+    raw = get_kv("custom_project_types", "[]", db_path=db_path)
+    try:
+        arr = json.loads(raw)
+        if isinstance(arr, list):
+            return [str(x).strip() for x in arr if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def add_custom_project_type(type_name: str, db_path: Path | None = None) -> list[str]:
+    """Persist a user-defined high-level Project Type and return the updated custom list."""
+    clean = str(type_name or "").strip()
+    cur = get_custom_project_types(db_path=db_path)
+    if clean and clean not in cur:
+        cur.append(clean)
+        set_kv("custom_project_types", json.dumps(cur, ensure_ascii=False), db_path=db_path)
+    return cur
+
+
 def delete_project(project_id: int, db_path: Path | None = None) -> bool:
     """Remove a Project (and cascaded task/test rows) from SQLite without deleting any files on disk."""
     init_db(db_path)

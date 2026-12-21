@@ -24,7 +24,8 @@ BASE_DEFAULT_SKILLS: tuple[str, ...] = (
 )
 
 PLATFORM_MCPS: dict[str, tuple[str, ...]] = {
-    "IT Services": ("mcp-debugger",),
+    "IT Services": ("mcp-debugger", "remote-ops"),
+    "Software Application": ("mcp-debugger",),
     "WordPress & Websites": ("xdebug", "mcp-debugger", "chrome-devtools"),
     "Python": ("mcp-debugger",),
     "PowerShell": ("mcp-debugger",),
@@ -41,7 +42,16 @@ PLATFORM_SKILLS: dict[str, tuple[str, ...]] = {
         "devops-engineer",
         "sre-engineer",
         "monitoring-expert",
+        "security-reviewer",
         "debugging-wizard",
+        "verification-before-completion",
+    ),
+    "Software Application": (
+        "app-owner-onboarding",
+        "github-repo-ops",
+        "debugging-wizard",
+        "mcp-live-debugging",
+        "security-reviewer",
         "verification-before-completion",
     ),
     "WordPress & Websites": (
@@ -110,6 +120,11 @@ SERVICE_SKILL_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = 
     (("powershell", "pwsh", "ps1", "winrm", "rdp", "3389", "pester"), ("powershell-scripting",), "Windows / PowerShell tool"),
     (("bash", "zsh", "shell", "linux", "macos", "systemd", "cron"), ("bash-scripting",), "Non-Windows / Bash tool"),
     (("docker", "kubernetes", "k8s", "ci", "cd", "deploy", "terraform"), ("devops-engineer", "sre-engineer", "monitoring-expert"), "Deployment / container service"),
+    (("proxmox", "pve", "pvesh", "qm", "pct", "virtualization", "kvm", "lxc"), ("bash-scripting", "devops-engineer", "monitoring-expert", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"), "Proxmox VE / virtualization"),
+    (("active directory", "entra", "azure ad", "gpo", "windows server", "domain controller"), ("powershell-scripting", "cross-os-target-admin", "security-reviewer"), "Windows AD / Entra"),
+    (("router", "switch", "firewall", "snmp", "vlan", "printer", "network device", "security appliance"), ("sysadmin-it-discovery", "sysadmin-incident-diagnosis", "security-reviewer"), "Network & Device"),
+    (("vulnerability", "infosec", "siem", "intrusion", "unauthorised", "unauthorized", "hardening", "cve"), ("security-reviewer", "monitoring-expert", "sysadmin-incident-diagnosis"), "Information Security"),
+    (("novamira",), ("novamira", "novamira-core"), "Novamira WordPress CLI"),
     (("python", "django", "fastapi", "flask"), ("python-pro", "mcp-live-debugging"), "Python service"),
     ((".net", "asp.net", "dotnet", "csharp", "msbuild"), ("csharp-expert", "msbuild", "mcp-live-debugging"), ".NET service"),
     (("c++", "cpp", "cmake", "lldb", "gdb"), ("cpp-pro", "mcp-live-debugging"), "C / C++ service"),

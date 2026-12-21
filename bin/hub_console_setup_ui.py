@@ -195,6 +195,10 @@ class SharedConsoleSetupForm(tk.Frame):
         self._task_field_widgets: dict[str, tuple[dict[str, Any], Any]] = {}
         self._proj_saved_values: dict[str, str] = dict((st.get("project") or {}).get("fields") or {})
         self._task_saved_values: dict[str, str] = dict((st.get("task") or {}).get("fields") or {})
+        self._cap_bars: dict[str, dict[str, Any]] = {}
+        self._pending_attachments: dict[str, dict[str, list[str]]] = {
+            sk: {"skills": [], "tools": [], "templates": []} for sk in ("project", "workspace", "task")
+        }
 
         self._init_pane_styles()
         self._tree_icons: dict[str, tk.PhotoImage] = self._build_tree_icons()
@@ -452,8 +456,19 @@ class SharedConsoleSetupForm(tk.Frame):
         pdir_init = str(prj.get("folder") or "").strip()
         pname_init = str(prj.get("name") or "").strip() or (Path(pdir_init).name if pdir_init else "")
         self.pn_v = tk.StringVar(value=pname_init)
-        ptype_init = str(prj.get("project_type") or "IT Services")
-        self.pt_v = tk.StringVar(value=ptype_init if ptype_init in PLATFORMS else "IT Services")
+        self._custom_project_types: list[str] = bk.get_custom_project_types_db(
+            db_path=getattr(self._app, "_db_path", None)
+        )
+        hi_init, subs_init = proj.normalize_project_type_and_subcategories(
+            str(prj.get("project_type") or "IT Services"),
+            prj.get("subcategories") or [],
+        )
+        self.pt_v = tk.StringVar(value=hi_init)
+        self._proj_selected_subcats: list[str] = list(subs_init)
+        self._proj_subcat_vars: dict[str, tk.BooleanVar] = {}
+        self.p_standalone_v = tk.BooleanVar(value=bool(prj.get("is_standalone_app", False)))
+        self.p_ide_v = tk.StringVar(value=str(prj.get("preferred_ide") or proj.PREFERRED_IDES[0]))
+        self.p_scope_v = tk.StringVar(value=str(prj.get("scope_description") or ""))
         self.pd_v = tk.StringVar(value=pdir_init or str(self._app_root / "Projects" / (pname_init or "My Project")))
         self.pf_extra_v = tk.StringVar(value="; ".join(str(x).strip() for x in (prj.get("extra_folders") or []) if str(x).strip()))
         self.ptpl_v = tk.StringVar(value=str(prj.get("template_title") or ""))
@@ -1525,8 +1540,10 @@ class SharedConsoleSetupForm(tk.Frame):
         self.ws_folders_ent = ttk.Entry(fr_f, textvariable=self.wf_v, width=40)
         self.ws_folders_ent.pack(side="left", fill="x", expand=True)
 
+        self._build_deployed_capabilities_bar(c2, "workspace", row=6)
+
         ws_foot = ttk.Frame(c2)
-        ws_foot.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(16, 2))
+        ws_foot.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(10, 2))
         w_ws_save, self.verify_ws_btn = self._make_fixed_action_btn(ws_foot, "Verify / Save", self._verify_save_workspace, px_w=w_bw, px_h=w_bh, accent=True)
         w_ws_save.pack(side="right")
         w_ws_chk, self.check_ws_btn = self._make_fixed_action_btn(ws_foot, "Check / Test", self._check_test_workspace, px_w=w_bw, px_h=w_bh)
@@ -1587,6 +1604,157 @@ class SharedConsoleSetupForm(tk.Frame):
             anchor="w",
         )
 
+    def _build_deployed_capabilities_bar(self, parent: ttk.LabelFrame, scope_kind: str, row: int) -> ttk.Frame:
+        """Render read-only Skills / Tools / Templates dropdowns + '+ Add / Request' button."""
+        bar = ttk.Frame(parent)
+        bar.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 4))
+        ttk.Label(bar, text="Deployed:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+        entry: dict[str, Any] = {"frame": bar, "descriptions": {}}
+        for key, label in (("skills", "Skills"), ("tools", "Tools"), ("templates", "Templates")):
+            lbl = ttk.Label(bar, text=f"{label} (0):", font=("Segoe UI", 8))
+            lbl.pack(side="left", padx=(4, 2))
+            var = tk.StringVar(value="")
+            cb = ttk.Combobox(bar, textvariable=var, values=(), state="readonly", width=15)
+            cb.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            cb.bind("<<ComboboxSelected>>", lambda _e, sk=scope_kind, ak=key, v=var: self._on_capability_selected(sk, ak, v.get()))
+            entry[f"{key}_lbl"] = lbl
+            entry[f"{key}_v"] = var
+            entry[f"{key}_cb"] = cb
+        add_btn = tk.Button(
+            bar, text="+ Add / Request", font=("Segoe UI", 8, "bold"),
+            bg="#e6e6e6", fg="#000000", relief="raised", bd=1, padx=8, pady=2, cursor="hand2",
+            command=lambda sk=scope_kind: self._open_capability_request_dialog(sk),
+        )
+        add_btn.pack(side="right", padx=(4, 0))
+        entry["add_btn"] = add_btn
+        self._cap_bars[scope_kind] = entry
+        pfx = {"project": "proj", "workspace": "ws", "task": "task"}[scope_kind]
+        setattr(self, f"{pfx}_skills_cb", entry["skills_cb"])
+        setattr(self, f"{pfx}_tools_cb", entry["tools_cb"])
+        setattr(self, f"{pfx}_templates_cb", entry["templates_cb"])
+        setattr(self, f"{pfx}_cap_add_btn", add_btn)
+        return bar
+
+    def _on_capability_selected(self, scope_kind: str, bucket: str, name: str) -> None:
+        info = self._cap_bars.get(scope_kind) or {}
+        prefix = {"skills": "skill", "tools": "tool", "templates": "template"}.get(bucket, "skill")
+        desc = (info.get("descriptions") or {}).get(f"{prefix}:{name}", "")
+        if desc:
+            self._set_panel_badge(scope_kind, f"{prefix.title()} '{name}': {desc[:110]}", "blue")
+
+    def _capability_context_for(self, scope_kind: str) -> dict[str, Any]:
+        hi_pt, subs = proj.normalize_project_type_and_subcategories(
+            self.pt_v.get().strip() or "IT Services", self.get_selected_subcategories(),
+        )
+        pdir = self.pd_v.get().strip()
+        wname = self.wn_v.get().strip() or "This PC"
+        trec = self._active_task_record() if hasattr(self, "_active_task_record") else None
+        tdir = str((trec or {}).get("task_dir") or "")
+        scope_key = pdir if scope_kind == "project" else (wname if scope_kind == "workspace" else (tdir or self.tt_v.get().strip()))
+        scope_label = self.pn_v.get().strip() if scope_kind == "project" else (wname if scope_kind == "workspace" else (self.tt_v.get().strip() or "Task"))
+        return {
+            "project_type": hi_pt,
+            "subcategories": subs,
+            "workspace_os": self.wo_v.get().strip() or "Windows",
+            "services": [str(s.get("name") or s.get("service_name") or "") for s in (self._services or [])],
+            "scope_key": scope_key,
+            "scope_label": scope_label or scope_kind.title(),
+            "project_dir": pdir,
+        }
+
+    def refresh_deployed_capabilities(self, scope_kind: str | None = None) -> dict[str, dict[str, Any]]:
+        """Populate the read-only Skills / Tools / Templates dropdowns for one or all scopes."""
+        targets = [scope_kind] if scope_kind else list(self._cap_bars.keys())
+        out: dict[str, dict[str, Any]] = {}
+        for sk in targets:
+            bar = self._cap_bars.get(sk)
+            if not bar:
+                continue
+            caps = bk.get_deployed_capabilities(sk, self._capability_context_for(sk), app_root=self._app_root)
+            pend = self._pending_attachments.get(sk) or {}
+            bar["descriptions"] = dict(caps.get("descriptions") or {})
+            for key, label in (("skills", "Skills"), ("tools", "Tools"), ("templates", "Templates")):
+                vals = list(caps.get(key) or [])
+                for extra in pend.get(key) or []:
+                    if extra not in vals:
+                        vals.append(extra)
+                caps[key] = vals
+                bar[f"{key}_lbl"].configure(text=f"{label} ({len(vals)}):")
+                bar[f"{key}_cb"].configure(values=vals)
+                if bar[f"{key}_v"].get() not in vals:
+                    bar[f"{key}_v"].set(vals[0] if vals else "(none)")
+            out[sk] = caps
+        return out
+
+    def request_capability_for(self, scope_kind: str, asset_kind: str, query: str) -> dict[str, Any]:
+        """Attach an existing app Skill/Tool/Template or send a FOSS sourcing request to Cline."""
+        ctx = self._capability_context_for(scope_kind)
+        res = bk.attach_or_request_capability(
+            scope_kind, asset_kind, query,
+            scope_key=str(ctx.get("scope_key") or ""), context=ctx, app_root=self._app_root,
+        )
+        self._last_capability_request = res
+        if res.get("action") == "attached":
+            bucket = {"skill": "skills", "tool": "tools", "template": "templates"}.get(asset_kind.strip().lower(), "skills")
+            aname = str(res.get("asset_name") or "").strip()
+            if aname and aname not in self._pending_attachments[scope_kind][bucket]:
+                self._pending_attachments[scope_kind][bucket].append(aname)
+            self.refresh_deployed_capabilities(scope_kind)
+            bar = self._cap_bars.get(scope_kind)
+            if bar and aname:
+                bar[f"{bucket}_v"].set(aname)
+            self._set_panel_badge(scope_kind, str(res.get("summary") or "Attached."), "green")
+        elif res.get("action") == "ai_request":
+            self._set_panel_badge(scope_kind, str(res.get("summary") or "Sent to Cline."), "amber")
+            if (not getattr(self._app, "_start_hidden", False)) and callable(self._on_send_to_cline):
+                self._on_send_to_cline({
+                    "item_type": "Task",
+                    "title": f"Deploy FOSS {asset_kind}: {query}",
+                    "project_name": self.pn_v.get().strip() or "Project",
+                    "project_type": ctx.get("project_type") or "IT Services",
+                    "project_folder": ctx.get("project_dir") or str(self._app_root),
+                    "description": str(res.get("prompt") or ""),
+                    "how_to_check_test": f"Confirm FOSS {asset_kind} '{query}' is deployed, verified, and listed in the {scope_kind.title()} dropdown.",
+                })
+        return res
+
+    def _open_capability_request_dialog(self, scope_kind: str) -> None:
+        """Compact dialog to attach an existing Skill/Tool/Template or request a FOSS AI deployment."""
+        dlg = tk.Toplevel(self._app)
+        dlg.title(f"Add / Request Skill, Tool, or Template — {scope_kind.title()}")
+        dlg.transient(self._app)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(
+            frm,
+            text="Pick an existing Skill, Tool, or Template to attach instantly — or type any new need\nand AI will source/create and deploy a Free & Open Source (FOSS) solution.",
+            font=("Segoe UI", 8), justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        cat = bk.list_catalog_assets(self._app_root)
+        kind_v = tk.StringVar(value="Skill")
+        query_v = tk.StringVar(value="")
+        ttk.Label(frm, text="Type:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=4)
+        k_cb = ttk.Combobox(frm, textvariable=kind_v, values=("Skill", "Tool", "Template"), state="readonly", width=18)
+        k_cb.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(frm, text="Select or Describe:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", pady=4)
+        q_cb = ttk.Combobox(frm, textvariable=query_v, values=sorted(cat["skills"].keys()), width=42)
+        q_cb.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+        k_cb.bind("<<ComboboxSelected>>", lambda _e: q_cb.configure(values=sorted(cat[{"Skill": "skills", "Tool": "tools", "Template": "templates"}[kind_v.get()]].keys())))
+        btns = ttk.Frame(frm)
+        btns.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        def _submit() -> None:
+            q = query_v.get().strip()
+            if not q:
+                return
+            dlg.destroy()
+            self.request_capability_for(scope_kind, kind_v.get(), q)
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Attach / Request", command=_submit).pack(side="right")
+        q_cb.focus_set()
+
+
     def _build_project_card(self, parent: tk.Misc) -> None:
         col0_w = self._spx(136)
         col2_w = self._spx(136)
@@ -1611,8 +1779,19 @@ class SharedConsoleSetupForm(tk.Frame):
         self.proj_name_ent = ttk.Entry(c3, textvariable=self.pn_v, width=26)
         self.proj_name_ent.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=8)
         self._mk_wrapped_caption(c3, "Project Type *:").grid(row=1, column=2, sticky="w", pady=8)
-        pt_cb = ttk.Combobox(c3, textvariable=self.pt_v, values=list(PLATFORMS), state="readonly", width=22)
-        pt_cb.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=8)
+        pt_row = ttk.Frame(c3)
+        pt_row.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=8)
+        pt_vals = proj.list_project_types(self._custom_project_types)
+        if self.pt_v.get().strip() and self.pt_v.get().strip() not in pt_vals:
+            pt_vals.append(self.pt_v.get().strip())
+        pt_cb = ttk.Combobox(pt_row, textvariable=self.pt_v, values=pt_vals, state="readonly", width=20)
+        pt_cb.pack(side="left", fill="x", expand=True)
+        self.proj_add_type_btn = tk.Button(
+            pt_row, text="+", command=self._add_custom_project_type,
+            font=self._btn_font(), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", width=3,
+        )
+        self.proj_add_type_btn.pack(side="right", padx=(4, 0))
         self.proj_type_cb = pt_cb
 
         self._mk_wrapped_caption(c3, "Project Folder *:").grid(row=2, column=0, sticky="w", pady=8)
@@ -1629,6 +1808,42 @@ class SharedConsoleSetupForm(tk.Frame):
         self.ptpl_cb = ttk.Combobox(c3, textvariable=self.ptpl_v, state="readonly", width=44)
         self.ptpl_cb.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
         self.ptpl_cb.bind("<<ComboboxSelected>>", lambda _e: None if self.is_key_fields_locked("project") else self._on_template_selected("project"))
+
+        # Row 4: Dynamic Sub-Categories for the selected high-level Project Type
+        self._mk_wrapped_caption(c3, "Sub-Categories:").grid(row=4, column=0, sticky="nw", pady=(6, 4))
+        self._proj_subcats_frame = ttk.Frame(c3)
+        self._proj_subcats_frame.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
+        self._proj_subcats_frame.columnconfigure(0, weight=1)
+        self._proj_subcats_frame.columnconfigure(1, weight=1)
+
+        # Row 5: Project Scope / Description + Standalone App toggle + Preferred IDE (for Software Application)
+        self._mk_wrapped_caption(c3, "Scope & Options:").grid(row=5, column=0, sticky="nw", pady=(4, 4))
+        scope_box = ttk.Frame(c3)
+        scope_box.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
+        sc_top = ttk.Frame(scope_box)
+        sc_top.pack(fill="x")
+        self.proj_scope_ent = ttk.Entry(sc_top, textvariable=self.p_scope_v, width=40)
+        self.proj_scope_ent.pack(side="left", fill="x", expand=True)
+        self.proj_ai_provision_btn = tk.Button(
+            sc_top, text="AI Provision", command=self._run_ai_scope_provisioning,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#dbeafe", fg="#0c2d57", activebackground="#bfdbfe", padx=8, pady=1,
+        )
+        self.proj_ai_provision_btn.pack(side="right", padx=(6, 0))
+        sc_opt = ttk.Frame(scope_box)
+        sc_opt.pack(fill="x", pady=(4, 0))
+        self.proj_standalone_chk = ttk.Checkbutton(
+            sc_opt, text="Standalone Application (bundle Core AI Primer Agent)",
+            variable=self.p_standalone_v, command=lambda: self._mark_dirty("project"),
+        )
+        self.proj_standalone_chk.pack(side="left")
+        self._proj_ide_wrap = ttk.Frame(sc_opt)
+        ttk.Label(self._proj_ide_wrap, text="IDE:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(12, 4))
+        self.proj_ide_cb = ttk.Combobox(
+            self._proj_ide_wrap, textvariable=self.p_ide_v, values=list(proj.PREFERRED_IDES), state="readonly", width=18,
+        )
+        self.proj_ide_cb.pack(side="left")
+        self._render_project_subcategories()
 
         self._proj_ai_row = ttk.Frame(c3)
         self._mk_wrapped_caption(self._proj_ai_row, "Describe Project:").pack(side="left")
@@ -1701,9 +1916,12 @@ class SharedConsoleSetupForm(tk.Frame):
         )
         w_gh_sync.pack(side="right", padx=(0, 8))
 
-        # Row 12: Clean Footer Action Bar (pack right-side buttons BEFORE expanding status badge so buttons never shrink)
+        # Row 12: Deployed Capabilities Bar (read-only Skills / Tools / Templates dropdowns + Add/Request)
+        self._build_deployed_capabilities_bar(c3, "project", row=12)
+
+        # Row 13: Clean Footer Action Bar (pack right-side buttons BEFORE expanding status badge so buttons never shrink)
         p_foot = ttk.Frame(c3)
-        p_foot.grid(row=12, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+        p_foot.grid(row=13, column=0, columnspan=4, sticky="ew", pady=(8, 2))
         w_p_save, self.verify_proj_btn = self._make_fixed_action_btn(
             p_foot, "Verify / Save", self._verify_save_project, px_w=btn_w, px_h=btn_h, accent=True,
         )
@@ -1980,8 +2198,10 @@ class SharedConsoleSetupForm(tk.Frame):
         self.task_folders_ent = ttk.Entry(tf_row, textvariable=self.tf_v, width=42)
         self.task_folders_ent.pack(side="left", fill="x", expand=True)
 
+        self._build_deployed_capabilities_bar(c4, "task", row=11)
+
         foot = ttk.Frame(c4)
-        foot.grid(row=11, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        foot.grid(row=12, column=0, columnspan=4, sticky="ew", pady=(8, 0))
         w_send, self.send_to_cline_btn = self._make_fixed_action_btn(foot, "Send to Cline", self._send_active_task_to_cline, px_w=btn_w, px_h=btn_h, accent=True)
         w_send.pack(side="right")
         w_close, self.task_close_reopen_btn = self._make_fixed_action_btn(foot, "Mark Closed", self._toggle_task_closed, px_w=btn_w, px_h=btn_h)
@@ -2215,16 +2435,118 @@ class SharedConsoleSetupForm(tk.Frame):
         self._sync_templates_for_context()
         self._mark_dirty("workspace")
 
+    def get_selected_subcategories(self) -> list[str]:
+        if not getattr(self, "_proj_subcat_vars", None):
+            return list(getattr(self, "_proj_selected_subcats", []) or [])
+        return [name for name, var in self._proj_subcat_vars.items() if bool(var.get())]
+
+    def _render_project_subcategories(self) -> None:
+        if not hasattr(self, "_proj_subcats_frame") or not self._proj_subcats_frame.winfo_exists():
+            return
+        cur_sel = set(self.get_selected_subcategories())
+        raw_pt = self.pt_v.get().strip() or "IT Services"
+        hi_pt, norm_subs = proj.normalize_project_type_and_subcategories(raw_pt, list(cur_sel))
+        cur_sel |= set(norm_subs)
+        for ch in list(self._proj_subcats_frame.winfo_children()):
+            try:
+                ch.destroy()
+            except Exception:
+                pass
+        self._proj_subcat_vars.clear()
+        opts = proj.list_subcategories_for_type(hi_pt)
+        for idx, name in enumerate(opts):
+            v = tk.BooleanVar(value=(name in cur_sel))
+            self._proj_subcat_vars[name] = v
+            cb = ttk.Checkbutton(
+                self._proj_subcats_frame, text=name, variable=v,
+                command=lambda: (self._sync_templates_for_context(), self._mark_dirty("project")),
+            )
+            cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 10), pady=1)
+        if hasattr(self, "_proj_ide_wrap"):
+            try:
+                if hi_pt == "Software Application":
+                    if not self._proj_ide_wrap.winfo_manager():
+                        self._proj_ide_wrap.pack(side="left")
+                elif self._proj_ide_wrap.winfo_manager():
+                    self._proj_ide_wrap.pack_forget()
+            except tk.TclError:
+                pass
+
+    def _add_custom_project_type(self, custom_name: str | None = None) -> str:
+        """Allow the user to add a new custom high-level Project Type."""
+        if custom_name is None:
+            from tkinter import simpledialog
+            custom_name = simpledialog.askstring(
+                "Add Custom Project Type",
+                "Enter a new high-level Project Type (e.g. Data & AI, IoT & Automation):",
+                parent=self._app,
+            ) or ""
+        clean = str(custom_name or "").strip()
+        if not clean:
+            return ""
+        self._custom_project_types = bk.add_custom_project_type_db(
+            clean, db_path=getattr(self._app, "_db_path", None),
+        )
+        vals = proj.list_project_types(self._custom_project_types)
+        self.proj_type_cb.configure(values=vals)
+        self.pt_v.set(clean)
+        self._on_project_type_change()
+        return clean
+
+    def _run_ai_scope_provisioning(self) -> dict[str, Any]:
+        """Run onboarding discovery for Type/Sub-Categories/Scope, write app_profile.json & build Workflow C prompt."""
+        import hub_child_builder as hcb
+
+        pname = self.pn_v.get().strip() or "Project"
+        pdir = self.pd_v.get().strip() or str(self._app_root)
+        hi_pt, subs = proj.normalize_project_type_and_subcategories(
+            self.pt_v.get().strip() or "IT Services", self.get_selected_subcategories(),
+        )
+        scope = self.p_scope_v.get().strip()
+        is_sa = bool(self.p_standalone_v.get())
+        ide = self.p_ide_v.get().strip() if hi_pt == "Software Application" else ""
+        profile = hcb.build_app_profile(
+            pname, hi_pt, pdir,
+            subcategories=subs, scope_description=scope,
+            is_standalone_app=is_sa, preferred_ide=ide,
+            include_remote_access=(hi_pt in ("IT Services", "WordPress & Websites")),
+        )
+        if Path(pdir).is_dir():
+            try:
+                hcb.save_app_profile(pdir, profile)
+            except Exception:
+                pass
+        brief = hcb.build_ai_provisioning_brief(profile)
+        res = {"ok": True, "profile": profile, "brief": brief}
+        self._last_provisioning_result = res
+        self._set_panel_badge(
+            "project",
+            f"Framework baseline ready ({len(profile['skills'])} skills, {len(profile['tools'])} tools) — AI Provisioning brief prepared.",
+            "green",
+        )
+        if (not getattr(self._app, "_start_hidden", False)) and callable(self._on_send_to_cline):
+            self._on_send_to_cline({
+                "item_type": "Task",
+                "title": f"Provision Project Scope: {pname}",
+                "project_name": pname,
+                "project_type": hi_pt,
+                "project_folder": pdir,
+                "description": brief,
+                "how_to_check_test": "Confirm all required project-scoped skills, tools, MCPs, and templates are deployed and documented.",
+            })
+        return res
+
     def _on_project_type_change(self, *_a) -> None:
         if self.is_key_fields_locked("project"):
             return
+        self._render_project_subcategories()
         self._refresh_service_dropdown()
         self._sync_templates_for_context()
         self._mark_dirty("project")
         self._mark_dirty("task")
 
     def _refresh_service_dropdown(self) -> None:
-        labels, mapping = hpb.service_display_options(self.pt_v.get(), self.wo_v.get())
+        labels, mapping = hpb.service_display_options(self._effective_playbook_platform(), self.wo_v.get())
         self._svc_map = mapping
         self.svc_cb.configure(values=labels)
         if self.svc_choice_v.get() not in labels and labels:
@@ -2298,6 +2620,7 @@ class SharedConsoleSetupForm(tk.Frame):
             ch.destroy()
         if not self._services:
             ttk.Label(self._svc_list_frame, text="No services attached yet — pick a Service above and click Add Service.", font=("Segoe UI", 8)).pack(anchor="w")
+            self.refresh_deployed_capabilities("workspace")
             return
         for idx, svc in enumerate(self._services):
             row = ttk.Frame(self._svc_list_frame)
@@ -2328,8 +2651,23 @@ class SharedConsoleSetupForm(tk.Frame):
             self._mark_dirty("project")
 
     # --- OS-Aware Project & Task Templates + Dynamic Fields ---
+    def _effective_playbook_platform(self) -> str:
+        raw_pt = self.pt_v.get().strip() or "IT Services"
+        if raw_pt == "Software Application":
+            subs = self.get_selected_subcategories()
+            sub_map = {
+                "Python": "Python", "PowerShell": "PowerShell", "PHP": "PHP",
+                "C / C++": "C / C++", "C# / VB.NET": "C# / VB.NET",
+                "Excel VBA & Office Automation": "Excel VBA",
+            }
+            for s in subs:
+                if s in sub_map:
+                    return sub_map[s]
+            return "Python"
+        return raw_pt
+
     def _sync_templates_for_context(self) -> None:
-        pt = self.pt_v.get().strip() or "IT Services"
+        pt = self._effective_playbook_platform()
         wos = self.wo_v.get().strip()
         for kind in ("project", "task"):
             plist = hpb.list_playbooks(platform=pt, entity_type=kind, workspace_os=wos, app_root=self._app_root)
@@ -2339,7 +2677,7 @@ class SharedConsoleSetupForm(tk.Frame):
                 names = sorted(tmap.keys(), key=lambda s: s.lower()) + [hpb.AI_GENERATE_OPTION]
                 self._proj_tpl_map = tmap
                 self.ptpl_cb.configure(values=names)
-                if self.ptpl_v.get() not in names:
+                if self.ptpl_v.get() not in names or (self.ptpl_v.get() == hpb.AI_GENERATE_OPTION and default_tpl != hpb.AI_GENERATE_OPTION):
                     self.ptpl_v.set(default_tpl if default_tpl in names else names[0])
                 self._on_template_selected("project")
             else:
@@ -2349,6 +2687,7 @@ class SharedConsoleSetupForm(tk.Frame):
                 if self.tpl_v.get() not in names:
                     self.tpl_v.set(STANDARD_ITEM_TEMPLATE)
                 self._on_template_selected("task")
+        self.refresh_deployed_capabilities()
 
     def _on_template_selected(self, kind: str) -> None:
         is_proj = kind == "project"
@@ -2394,7 +2733,7 @@ class SharedConsoleSetupForm(tk.Frame):
                 ).grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
             return
 
-        pt = self.pt_v.get().strip() or "IT Services"
+        pt = self._effective_playbook_platform()
         pdir_now = self.pd_v.get().strip()
         row_pad = 8 if is_proj else 5
         fields = list(tpl.get("fields") or [])
@@ -2507,7 +2846,7 @@ class SharedConsoleSetupForm(tk.Frame):
         save_flag = bool((self.proj_ai_save_v if is_proj else self.task_ai_save_v).get())
         llm_cfg = {"provider": self.pv.get().strip() or "openai", "base_url": self.uv.get().strip(), "model": self.mv.get().strip()}
         api_key = self.kv.get().strip()
-        pt = self.pt_v.get().strip() or "IT Services"
+        pt = self._effective_playbook_platform()
         wos = self.wo_v.get().strip() or self._detect_os()
         svcs = list(self._services)
 
@@ -2814,7 +3153,10 @@ class SharedConsoleSetupForm(tk.Frame):
     def _verify_save_project(self) -> bool:
         pname = self.pn_v.get().strip()
         pdir = self.pd_v.get().strip()
-        ptype = self.pt_v.get().strip() or "IT Services"
+        raw_ptype = self.pt_v.get().strip() or "IT Services"
+        hi_ptype, subs = proj.normalize_project_type_and_subcategories(raw_ptype, self.get_selected_subcategories())
+        ptype = raw_ptype if raw_ptype in proj.PLATFORM_TEMPLATE_DIRS else hi_ptype
+        self._proj_selected_subcats = list(subs)
         problems: list[str] = []
         if not pname:
             problems.append("Project Name")
@@ -2832,7 +3174,12 @@ class SharedConsoleSetupForm(tk.Frame):
         extra_f = self._split_folders(self.pf_extra_v.get())
         tpl = self._active_proj_tpl
         proj_data = {
-            "name": pname, "project_type": ptype, "folder": pdir, "extra_folders": extra_f,
+            "name": pname, "project_type": hi_ptype, "raw_project_type": ptype,
+            "subcategories": list(subs),
+            "scope_description": self.p_scope_v.get().strip(),
+            "is_standalone_app": bool(self.p_standalone_v.get()),
+            "preferred_ide": (self.p_ide_v.get().strip() if hi_ptype == "Software Application" else ""),
+            "folder": pdir, "extra_folders": extra_f,
             "github_repo_url": self.pg_url_v.get().strip(),
             "github_local_dir": self.pg_dir_v.get().strip(),
             "template_id": str((tpl or {}).get("id") or ""),
