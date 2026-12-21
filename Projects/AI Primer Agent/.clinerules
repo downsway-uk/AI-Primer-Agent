@@ -41,7 +41,7 @@
 - Prefer targeted diffs (`replace_in_file`) over rewriting entire large scripts.
 
 ## Living Contracts & Pre-Release Test Gate (Mandatory)
-- Maintain **`LICENSE`** (MIT), **`Project.md`**, **`README.md`**, **`Specifications.md`** (`SPEC-01`–`SPEC-55`), and **`Testing.md`** (`TEST-01`–`TEST-15` Core Suite + 66-test silent Regression Pack) alongside **`bin\test_dev_hub.py`** and **`bin\hub_regression_runner.py`**.
+- Maintain **`LICENSE`** (MIT), **`Project.md`**, **`README.md`**, **`Specifications.md`** (`SPEC-01`–`SPEC-56`), and **`Testing.md`** (`TEST-01`–`TEST-15` Core Suite + 66-test silent Regression Pack) alongside **`bin\test_dev_hub.py`** and **`bin\hub_regression_runner.py`**.
 - Application code must work reliably alongside installed antivirus/security software (e.g., Kaspersky) without asking the user to modify AV settings, or fail cleanly with user-friendly instructions.
 - **Single Unified Build:** Rebuild the standalone root `AI_Primer_Agent.exe` (with built-in first-run setup) via `Scripts\build_exe.ps1` (optional air-gapped archive via `Scripts\build_full_bundle.ps1 -OfflineBundle`).
 - Before offering any new or updated version of `AI_Primer_Agent.exe` to the user, update `Specifications.md` / `Testing.md` / `Project.md` / `README.md` / `bin\test_dev_hub.py` / `bin\hub_regression_runner.py` as needed and execute `bin\test_dev_hub.py` to **100% PASS**.

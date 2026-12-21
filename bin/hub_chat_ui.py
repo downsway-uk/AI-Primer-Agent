@@ -1,0 +1,548 @@
+"""Native Pure-Python Dark Chat UI Control (CustomTkinter) for AI Primer Agent.
+
+Modern, rounded dark chat widget (`NativeChatUIFrame`) embedded directly inside Tkinter:
+zero Microsoft Edge, zero subprocesses, instant 0ms toggle with Embedded Cline UI,
+live token streaming, collapsible Thinking, code blocks with Copy, `/clear` & `/exit`.
+"""
+
+from __future__ import annotations
+
+import queue
+import re
+import threading
+import tkinter as tk
+import webbrowser
+from pathlib import Path
+from typing import Any, Callable
+
+import customtkinter as ctk
+
+try:
+    ctk.deactivate_automatic_dpi_awareness()
+except Exception:
+    pass
+
+import hub_backend as bk
+
+BG_CANVAS, BG_SURFACE, BG_USER_CARD, BG_CODE = "#0d1117", "#161b22", "#132033", "#090d13"
+BG_BTN_SEC, BG_BTN_SEC_H = "#21262d", "#30363d"
+BG_BTN_PRI, BG_BTN_PRI_H = "#1f6feb", "#388bfd"
+BG_BTN_STOP, BG_BTN_STOP_H = "#b91c1c", "#dc2626"
+BORDER_SUBTLE, BORDER_USER = "#30363d", "#1f3a5f"
+FG_PRIMARY, FG_WHITE, FG_MUTED = "#e6edf3", "#ffffff", "#8b949e"
+FG_ACCENT, FG_GREEN, FG_AMBER, FG_RED = "#58a6ff", "#3fb950", "#d29922", "#f85149"
+
+_CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```", re.M)
+
+
+def parse_markdown_segments(text: str) -> list[tuple[str, str, str]]:
+    """Split text into [('text', '', body) | ('code', lang, code), ...] segments."""
+    src = str(text or "")
+    out: list[tuple[str, str, str]] = []
+    pos = 0
+    for m in _CODE_FENCE_RE.finditer(src):
+        if m.start() > pos:
+            chunk = src[pos:m.start()].strip("\n")
+            if chunk.strip():
+                out.append(("text", "", chunk))
+        out.append(("code", (m.group(1) or "").strip(), m.group(2).rstrip("\n")))
+        pos = m.end()
+    if pos < len(src):
+        tail = src[pos:].strip("\n")
+        if tail.strip() or not out:
+            out.append(("text", "", tail))
+    return out or [("text", "", src)]
+
+
+class NativeChatUIFrame(ctk.CTkFrame):
+    """Self-contained CustomTkinter dark Chat UI toggling cleanly with Embedded Cline UI."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        *,
+        on_return_to_cline: Callable[[], None] | None = None,
+        show_thinking_provider: Callable[[], bool] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        vault_path: Path | None = None,
+    ) -> None:
+        super().__init__(parent, fg_color=BG_CANVAS, corner_radius=0, border_width=0)
+        self._on_return_to_cline = on_return_to_cline or (lambda: None)
+        self._show_thinking_provider = show_thinking_provider or (lambda: True)
+        self._on_status = on_status or (lambda _m: None)
+        self._vault_path = vault_path
+
+        self._slot: dict[str, Any] | None = None
+        self._web_url: str = ""
+        self.messages: list[dict[str, str]] = []
+        self._busy: bool = False
+        self._cancel_ev: threading.Event | None = None
+        self._stream_q: queue.Queue = queue.Queue()
+        self._drain_job: str | None = None
+        self._wrap_px: int = 680
+        self._card_text_labels: list[ctk.CTkLabel] = []
+        self._empty_card: ctk.CTkFrame | None = None
+        self._active_card: dict[str, Any] | None = None
+        try:
+            self._dpi_scale: float = max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
+        except Exception:
+            self._dpi_scale = 1.0
+        self._build_ui()
+
+    def _fs(self, px_at_96: int) -> int:
+        """Scale CustomTkinter pixel font sizes cleanly for the monitor's Windows DPI."""
+        return max(12, int(round(px_at_96 * self._dpi_scale)))
+
+    def _sz(self, px_at_96: int) -> int:
+        """Scale container/button pixel dimensions cleanly for the monitor's Windows DPI."""
+        return max(1, int(round(px_at_96 * self._dpi_scale)))
+
+    @property
+    def is_busy(self) -> bool:
+        return self._busy
+
+    @property
+    def active_slot_num(self) -> int | None:
+        return int(self._slot["slot"]) if (self._slot and self._slot.get("slot")) else None
+
+    def _build_ui(self) -> None:
+        self.header_bar = ctk.CTkFrame(
+            self, fg_color=BG_SURFACE, corner_radius=0, border_width=1, border_color=BORDER_SUBTLE, height=self._sz(46),
+        )
+        self.header_bar.pack(fill="x", side="top")
+        self.header_bar.pack_propagate(False)
+        ctk.CTkLabel(self.header_bar, text="\u276f Chat UI", text_color=FG_ACCENT, font=("Consolas", self._fs(16), "bold")).pack(side="left", padx=(12, 8))
+        self.title_lbl = ctk.CTkLabel(self.header_bar, text="Select an online LLM", text_color=FG_PRIMARY, font=("Segoe UI", self._fs(15), "bold"), anchor="w")
+        self.title_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.status_pill = ctk.CTkLabel(
+            self.header_bar, text="Ready", fg_color=BG_BTN_SEC, text_color=FG_GREEN,
+            corner_radius=10, font=("Consolas", self._fs(13), "bold"), padx=10, pady=3,
+        )
+        self.status_pill.pack(side="left", padx=(0, 8))
+        self.cline_btn = ctk.CTkButton(
+            self.header_bar, text="\u2190 Cline UI", width=self._sz(104), height=self._sz(30), corner_radius=6,
+            fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
+            font=("Segoe UI", self._fs(13), "bold"), command=self._on_return_to_cline,
+        )
+        self.cline_btn.pack(side="right", padx=(6, 10))
+        self.clear_btn = ctk.CTkButton(
+            self.header_bar, text="Clear", width=self._sz(70), height=self._sz(30), corner_radius=6,
+            fg_color=BG_BTN_SEC, hover_color=BG_BTN_SEC_H, text_color=FG_PRIMARY,
+            border_width=1, border_color=BORDER_SUBTLE, font=("Segoe UI", self._fs(13), "bold"), command=self.clear_history,
+        )
+        self.clear_btn.pack(side="right", padx=(6, 0))
+        self.web_btn = ctk.CTkButton(
+            self.header_bar, text="Web UI \u2197", width=self._sz(92), height=self._sz(30), corner_radius=6,
+            fg_color=BG_BTN_SEC, hover_color=BG_BTN_SEC_H, text_color=FG_ACCENT,
+            border_width=1, border_color=BORDER_SUBTLE, font=("Segoe UI", self._fs(13), "bold"),
+            command=lambda: webbrowser.open(self._web_url) if self._web_url else None,
+        )
+
+        self.composer_outer = ctk.CTkFrame(self, fg_color=BG_SURFACE, corner_radius=0, border_width=1, border_color=BORDER_SUBTLE)
+        self.composer_outer.pack(fill="x", side="bottom")
+        self.composer_box = ctk.CTkFrame(self.composer_outer, fg_color=BG_CANVAS, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        self.composer_box.pack(fill="x", padx=12, pady=10)
+        ctk.CTkLabel(self.composer_box, text="\u276f", text_color=FG_ACCENT, font=("Consolas", self._fs(18), "bold")).pack(side="left", anchor="n", padx=(10, 6), pady=10)
+        self.action_btn = ctk.CTkButton(
+            self.composer_box, text="Send", width=self._sz(84), height=self._sz(36), corner_radius=8,
+            fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
+            font=("Segoe UI", self._fs(14), "bold"), command=self._on_action_btn,
+        )
+        self.action_btn.pack(side="right", anchor="s", padx=(6, 8), pady=10)
+        self.input_box = ctk.CTkTextbox(
+            self.composer_box, height=self._sz(68), fg_color=BG_CANVAS, text_color=FG_PRIMARY,
+            border_width=0, corner_radius=6, font=("Segoe UI", self._fs(16)), wrap="word",
+        )
+        self.input_box.pack(side="left", fill="both", expand=True, padx=(2, 4), pady=8)
+        self.input_box._textbox.configure(insertbackground=FG_ACCENT, selectbackground="#264f78")
+        self.input_box._textbox.bind("<Return>", self._on_return_key)
+        self.input_box._textbox.bind("<KP_Enter>", self._on_return_key)
+
+        self.feed = ctk.CTkScrollableFrame(
+            self, fg_color=BG_CANVAS, corner_radius=0,
+            scrollbar_button_color=BG_BTN_SEC_H, scrollbar_button_hover_color="#484f58",
+        )
+        self.feed.pack(fill="both", expand=True, padx=4, pady=4)
+        self.feed.bind("<Configure>", self._on_feed_resize)
+
+    def _on_feed_resize(self, event=None) -> None:
+        w = int(getattr(event, "width", 0) or self.feed.winfo_width() or 720)
+        new_wrap = max(260, w - 64)
+        if abs(new_wrap - self._wrap_px) < 12:
+            return
+        self._wrap_px = new_wrap
+        alive: list[ctk.CTkLabel] = []
+        for lbl in self._card_text_labels:
+            try:
+                if lbl.winfo_exists():
+                    lbl.configure(wraplength=new_wrap)
+                    alive.append(lbl)
+            except tk.TclError:
+                pass
+        self._card_text_labels = alive
+
+    def _scroll_bottom(self) -> None:
+        try:
+            self.feed._parent_canvas.update_idletasks()
+            self.feed._parent_canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
+    def _set_status(self, text: str, color: str = FG_GREEN) -> None:
+        try:
+            self.status_pill.configure(text=text, text_color=color)
+        except tk.TclError:
+            pass
+        self._on_status(f"Chat UI: {text}")
+
+    def set_slot(self, slot: dict[str, Any], *, reset_if_changed: bool = True) -> None:
+        """Bind Chat UI to an LLM slot dict and refresh header, Web UI link & welcome state."""
+        new_num = int(slot.get("slot") or 0)
+        old_num = self.active_slot_num
+        self._slot = dict(slot)
+        mdl = str(slot.get("model") or "").strip() or "local-model"
+        tier = str(slot.get("tier") or "Local")
+        name = str(slot.get("name") or f"LLM {new_num}")
+        self.title_lbl.configure(text=f"LLM {new_num} [{tier}] \u00b7 {name} ({mdl})")
+        self._web_url = bk.resolve_llm_chat_url(slot, probe_webui=False)
+        try:
+            if self._web_url:
+                if not self.web_btn.winfo_manager():
+                    self.web_btn.pack(side="right", padx=(6, 0))
+            elif self.web_btn.winfo_manager():
+                self.web_btn.pack_forget()
+        except tk.TclError:
+            pass
+        if reset_if_changed and (old_num != new_num or (not self.messages and self._empty_card is None)):
+            self.clear_history(show_cleared_note=False)
+        self._set_status("Ready", FG_GREEN)
+
+    def _clear_feed_widgets(self) -> None:
+        self._card_text_labels.clear()
+        self._empty_card = None
+        self._active_card = None
+        for ch in list(self.feed.winfo_children()):
+            try:
+                ch.destroy()
+            except Exception:
+                pass
+
+    def clear_history(self, *, show_cleared_note: bool = True) -> None:
+        """Stop any running stream, reset messages list, and render clean welcome card."""
+        if self._busy:
+            self.stop_stream()
+        self.messages = []
+        self._clear_feed_widgets()
+        slot = self._slot or {}
+        mdl = str(slot.get("model") or "local-model")
+        ep = str(slot.get("base_url") or slot.get("provider") or "")
+        card = ctk.CTkFrame(self.feed, fg_color=BG_SURFACE, corner_radius=12, border_width=1, border_color=BORDER_SUBTLE)
+        card.pack(fill="x", padx=24, pady=28)
+        ctk.CTkLabel(card, text=f"\u25c6  {mdl}", text_color=FG_WHITE, font=("Segoe UI", self._fs(20), "bold")).pack(anchor="w", padx=18, pady=(16, 4))
+        if ep:
+            ctk.CTkLabel(card, text=f"Connected: {ep}", text_color=FG_ACCENT, font=("Consolas", self._fs(14))).pack(anchor="w", padx=18, pady=(0, 6))
+        hint = "Direct streaming chat. Enter to send \u00b7 Shift+Enter for newline \u00b7 /clear to reset \u00b7 /exit to return to Cline."
+        if show_cleared_note:
+            hint = "[Conversation history cleared]\n" + hint
+        hlbl = ctk.CTkLabel(card, text=hint, text_color=FG_MUTED, font=("Segoe UI", self._fs(15)), justify="left", anchor="w", wraplength=self._wrap_px)
+        hlbl.pack(anchor="w", fill="x", padx=18, pady=(0, 16))
+        self._card_text_labels.append(hlbl)
+        self._empty_card = card
+        self._set_status("Ready", FG_GREEN)
+
+    def _dismiss_empty_card(self) -> None:
+        if self._empty_card is not None:
+            try:
+                self._empty_card.destroy()
+            except Exception:
+                pass
+            self._empty_card = None
+
+    def _add_user_card(self, text: str) -> None:
+        self._dismiss_empty_card()
+        card = ctk.CTkFrame(self.feed, fg_color=BG_USER_CARD, corner_radius=10, border_width=1, border_color=BORDER_USER)
+        card.pack(fill="x", padx=12, pady=(8, 4))
+        ctk.CTkLabel(card, text="\u276f You", text_color=FG_ACCENT, font=("Consolas", self._fs(14), "bold")).pack(anchor="w", padx=14, pady=(10, 2))
+        lbl = ctk.CTkLabel(card, text=text, text_color=FG_WHITE, font=("Segoe UI", self._fs(16)), justify="left", anchor="w", wraplength=self._wrap_px)
+        lbl.pack(anchor="w", fill="x", padx=14, pady=(0, 12))
+        self._card_text_labels.append(lbl)
+        self._scroll_bottom()
+
+    def _create_assistant_card(self, model_name: str) -> dict[str, Any]:
+        self._dismiss_empty_card()
+        card = ctk.CTkFrame(self.feed, fg_color=BG_SURFACE, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        card.pack(fill="x", padx=12, pady=(4, 8))
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(10, 2))
+        ctk.CTkLabel(top, text=f"\u25c6 {model_name}", text_color=FG_GREEN, font=("Consolas", self._fs(14), "bold")).pack(side="left")
+        meta_lbl = ctk.CTkLabel(top, text="", text_color=FG_MUTED, font=("Consolas", self._fs(13)))
+        meta_lbl.pack(side="right")
+        think_host = ctk.CTkFrame(card, fg_color="transparent")
+        body_host = ctk.CTkFrame(card, fg_color="transparent")
+        body_host.pack(fill="x", padx=14, pady=(2, 12))
+        body_lbl = ctk.CTkLabel(body_host, text="...", text_color=FG_PRIMARY, font=("Segoe UI", self._fs(16)), justify="left", anchor="w", wraplength=self._wrap_px)
+        body_lbl.pack(anchor="w", fill="x")
+        self._card_text_labels.append(body_lbl)
+        self._scroll_bottom()
+        return {
+            "card": card, "meta_lbl": meta_lbl, "think_host": think_host,
+            "think_box": None, "think_lbl": None, "think_open": True,
+            "body_host": body_host, "body_lbl": body_lbl,
+            "think_parts": [], "ans_parts": [],
+        }
+
+
+    def _ensure_think_box(self, state: dict[str, Any]) -> ctk.CTkLabel:
+        if state["think_lbl"] is not None:
+            return state["think_lbl"]
+        th = state["think_host"]
+        th.pack(fill="x", padx=14, pady=(4, 4), before=state["body_host"])
+        box = ctk.CTkFrame(th, fg_color=BG_CODE, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE)
+        box.pack(fill="x")
+        bar = ctk.CTkFrame(box, fg_color="transparent")
+        bar.pack(fill="x", padx=10, pady=(6, 2))
+        lbl = ctk.CTkLabel(
+            box, text="", text_color=FG_MUTED, font=("Consolas", self._fs(14)),
+            justify="left", anchor="w", wraplength=max(220, self._wrap_px - 24),
+        )
+        lbl.pack(anchor="w", fill="x", padx=10, pady=(0, 8))
+        self._card_text_labels.append(lbl)
+
+        def _toggle_think() -> None:
+            state["think_open"] = not state["think_open"]
+            if state["think_open"]:
+                lbl.pack(anchor="w", fill="x", padx=10, pady=(0, 8))
+                tbtn.configure(text="\u25bc Thinking")
+            else:
+                lbl.pack_forget()
+                tbtn.configure(text="\u25b6 Thinking (hidden)")
+
+        tbtn = ctk.CTkButton(
+            bar, text="\u25bc Thinking", width=self._sz(130), height=self._sz(24), corner_radius=4,
+            fg_color="transparent", hover_color=BG_BTN_SEC, text_color=FG_MUTED,
+            font=("Consolas", self._fs(13), "bold"), anchor="w", command=_toggle_think,
+        )
+        tbtn.pack(side="left")
+        state["think_box"] = box
+        state["think_lbl"] = lbl
+        return lbl
+
+    def _render_final_markdown(self, state: dict[str, Any], full_text: str) -> None:
+        segs = parse_markdown_segments(full_text)
+        if not any(kind == "code" for kind, _, _ in segs):
+            state["body_lbl"].configure(text=full_text)
+            return
+        host = state["body_host"]
+        for ch in list(host.winfo_children()):
+            try:
+                ch.destroy()
+            except Exception:
+                pass
+        for kind, lang, content in segs:
+            if kind == "text":
+                tl = ctk.CTkLabel(host, text=content, text_color=FG_PRIMARY, font=("Segoe UI", self._fs(16)), justify="left", anchor="w", wraplength=self._wrap_px)
+                tl.pack(anchor="w", fill="x", pady=(2, 4))
+                self._card_text_labels.append(tl)
+            else:
+                cb = ctk.CTkFrame(host, fg_color=BG_CODE, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE)
+                cb.pack(fill="x", pady=(4, 6))
+                hdr = ctk.CTkFrame(cb, fg_color=BG_SURFACE, corner_radius=0, height=self._sz(30))
+                hdr.pack(fill="x")
+                hdr.pack_propagate(False)
+                ctk.CTkLabel(hdr, text=(lang or "code"), text_color=FG_MUTED, font=("Consolas", self._fs(13), "bold")).pack(side="left", padx=10)
+
+                def _copy_code(txt=content, btn_ref=None) -> None:
+                    try:
+                        self.clipboard_clear()
+                        self.clipboard_append(txt)
+                    except Exception:
+                        pass
+                    if btn_ref is not None:
+                        try:
+                            btn_ref.configure(text="Copied")
+                            self.after(1200, lambda b=btn_ref: b.configure(text="Copy") if b.winfo_exists() else None)
+                        except tk.TclError:
+                            pass
+
+                cbtn = ctk.CTkButton(
+                    hdr, text="Copy", width=self._sz(62), height=self._sz(24), corner_radius=4,
+                    fg_color=BG_BTN_SEC, hover_color=BG_BTN_SEC_H, text_color=FG_PRIMARY,
+                    font=("Segoe UI", self._fs(12), "bold"),
+                )
+                cbtn.configure(command=lambda t=content, b=cbtn: _copy_code(t, b))
+                cbtn.pack(side="right", padx=6, pady=3)
+                lines_n = max(2, min(18, content.count("\n") + 1))
+                code_box = ctk.CTkTextbox(
+                    cb, height=lines_n * self._sz(22) + self._sz(14), fg_color=BG_CODE, text_color="#a5d6ff",
+                    border_width=0, corner_radius=0, font=("Consolas", self._fs(14)), wrap="none",
+                )
+                code_box.insert("1.0", content)
+                code_box.configure(state="disabled")
+                code_box.pack(fill="x", padx=6, pady=(4, 6))
+
+    def _on_return_key(self, event: tk.Event) -> str | None:
+        if event.state & 0x0001:  # Shift+Enter -> newline
+            return None
+        self.send_message()
+        return "break"
+
+    def _on_action_btn(self) -> None:
+        if self._busy:
+            self.stop_stream()
+        else:
+            self.send_message()
+
+    def stop_stream(self) -> None:
+        if self._cancel_ev is not None:
+            self._cancel_ev.set()
+        self._set_status("Stopping...", FG_AMBER)
+
+    def _set_busy_ui(self, busy: bool) -> None:
+        self._busy = busy
+        try:
+            if busy:
+                self.action_btn.configure(text="Stop", fg_color=BG_BTN_STOP, hover_color=BG_BTN_STOP_H)
+            else:
+                self.action_btn.configure(text="Send", fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H)
+        except tk.TclError:
+            pass
+
+    def send_message(self, prompt_override: str | None = None) -> bool:
+        """Send composer text (or prompt_override) to the bound LLM slot with live streaming."""
+        if self._busy:
+            return False
+        raw = prompt_override if prompt_override is not None else self.input_box.get("1.0", "end")
+        prompt = (raw or "").strip()
+        if not prompt:
+            return False
+        try:
+            self.input_box.delete("1.0", "end")
+        except tk.TclError:
+            pass
+        low = prompt.lower()
+        if low in ("/exit", "/quit", "/cline"):
+            self._on_return_to_cline()
+            return True
+        if low == "/clear":
+            self.clear_history(show_cleared_note=True)
+            return True
+        if not self._slot:
+            self._set_status("No LLM selected", FG_RED)
+            return False
+
+        slot = dict(self._slot)
+        mdl = str(slot.get("model") or "").strip() or "local-model"
+        self.messages.append({"role": "user", "content": prompt})
+        msgs_snap = list(self.messages)
+        self._add_user_card(prompt)
+        self._active_card = self._create_assistant_card(mdl)
+        self._set_busy_ui(True)
+        self._set_status("Connecting...", FG_AMBER)
+        cancel_ev = threading.Event()
+        self._cancel_ev = cancel_ev
+        show_think = bool(self._show_thinking_provider())
+
+        def _worker() -> None:
+            try:
+                ok, full_txt, meta = bk.stream_simple_chat_turn(
+                    slot, msgs_snap, temperature=0.7, max_tokens=int(slot.get("max_tokens") or 4096),
+                    show_thinking=show_think,
+                    on_chunk=lambda tok, is_th: self._stream_q.put(("think" if is_th else "delta", tok)),
+                    on_status=lambda st: self._stream_q.put(("status", st)),
+                    cancel_event=cancel_ev, vault_path=self._vault_path,
+                )
+                self._stream_q.put(("done", (ok, full_txt, meta, cancel_ev.is_set())))
+            except Exception as ex:
+                self._stream_q.put(("done", (False, str(ex), {}, cancel_ev.is_set())))
+
+        threading.Thread(target=_worker, daemon=True, name="native-chat-ui").start()
+        self._schedule_drain()
+        return True
+
+    def _schedule_drain(self) -> None:
+        if self._drain_job is not None:
+            return
+        try:
+            self._drain_job = self.after(30, self._drain_stream)
+        except tk.TclError:
+            self._drain_job = None
+
+    def _drain_stream(self) -> None:
+        self._drain_job = None
+        st = self._active_card
+        finished = False
+        for _ in range(80):
+            try:
+                kind, payload = self._stream_q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                self._set_status(str(payload)[:44], FG_AMBER)
+            elif kind == "think" and st is not None:
+                st["think_parts"].append(str(payload))
+                tl = self._ensure_think_box(st)
+                try:
+                    tl.configure(text="".join(st["think_parts"]))
+                except tk.TclError:
+                    pass
+                self._set_status("Thinking...", FG_AMBER)
+                self._scroll_bottom()
+            elif kind == "delta" and st is not None:
+                st["ans_parts"].append(str(payload))
+                try:
+                    st["body_lbl"].configure(text="".join(st["ans_parts"]))
+                except tk.TclError:
+                    pass
+                self._set_status("Streaming...", FG_AMBER)
+                self._scroll_bottom()
+            elif kind == "done":
+                finished = True
+                ok, full_txt, meta, was_cancel = payload
+                ms = int((meta or {}).get("duration_ms") or 0)
+                if st is not None:
+                    if was_cancel:
+                        cur = "".join(st["ans_parts"]).strip()
+                        st["body_lbl"].configure(text=(cur + "\n[Stopped]") if cur else "[Stopped]", text_color=FG_AMBER)
+                        st["meta_lbl"].configure(text="stopped")
+                    elif ok:
+                        final_txt = "".join(st["ans_parts"]).strip() or str(full_txt or "")
+                        self._render_final_markdown(st, final_txt)
+                        st["meta_lbl"].configure(text=f"\u2713 {ms / 1000:.1f}s")
+                        self.messages.append({"role": "assistant", "content": final_txt})
+                    else:
+                        st["body_lbl"].configure(text=f"Error: {full_txt}", text_color=FG_RED)
+                        st["meta_lbl"].configure(text="error")
+                self._set_busy_ui(False)
+                self._cancel_ev = None
+                self._active_card = None
+                self._set_status("Stopped" if was_cancel else ("Ready" if ok else "Error"), FG_AMBER if was_cancel else (FG_GREEN if ok else FG_RED))
+                self._scroll_bottom()
+                break
+        if self._busy and not finished:
+            self._schedule_drain()
+
+    def get_transcript_text(self) -> str:
+        """Return concatenated visible text from all cards in the feed."""
+        parts: list[str] = []
+
+        def _walk(w) -> None:
+            for ch in w.winfo_children():
+                if isinstance(ch, ctk.CTkLabel):
+                    t = str(ch.cget("text") or "").strip()
+                    if t:
+                        parts.append(t)
+                elif isinstance(ch, ctk.CTkTextbox):
+                    t = str(ch.get("1.0", "end") or "").strip()
+                    if t:
+                        parts.append(t)
+                else:
+                    _walk(ch)
+
+        _walk(self.feed)
+        return "\n".join(parts)
+
+    def focus_input(self) -> None:
+        try:
+            self.input_box._textbox.focus_set()
+        except Exception:
+            pass

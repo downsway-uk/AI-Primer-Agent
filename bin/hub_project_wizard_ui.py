@@ -420,6 +420,11 @@ class InlineOpenCreateProjectForm(ttk.Frame):
         self._spurious_vars: dict[str, tk.BooleanVar] = {}
         self._spurious_items: list[dict[str, Any]] = []
         self.move_refs_var = tk.BooleanVar(value=False)
+        self.include_remote_var = tk.BooleanVar(value=True)
+        self.include_oi_var = tk.BooleanVar(value=False)
+        self.include_local_llm_var = tk.BooleanVar(value=False)
+        self.create_child_exe_var = tk.BooleanVar(value=False)
+        self._last_onboarding: dict[str, Any] = {}
 
         self._build_sections(body, on_cancel)
         self._refresh_spurious_scan()
@@ -517,8 +522,14 @@ class InlineOpenCreateProjectForm(ttk.Frame):
         )
         self._move_refs_chk.pack(anchor="w", pady=(4, 0))
 
-        self._cbox = ttk.LabelFrame(body, text="4. Auto-Generated Cline Project Files, Skills & Cross-OS Tools", padding=6)
+        self._cbox = ttk.LabelFrame(body, text="4. Onboarding Skills, Tools & Optional Child Application", padding=6)
         self._cbox.pack(fill="x", pady=(0, 4))
+        opt_row = ttk.Frame(self._cbox)
+        opt_row.pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(opt_row, text="Remote Access (SSH+Bash / PowerShell / RDP)", variable=self.include_remote_var, command=self._sync_ui).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(opt_row, text="Open Interpreter", variable=self.include_oi_var, command=self._sync_ui).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(opt_row, text="LocalLLM (Optional)", variable=self.include_local_llm_var, command=self._sync_ui).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(opt_row, text="Generate Child .exe in Folder (Optional)", variable=self.create_child_exe_var, command=self._sync_ui).pack(side="left")
         tk.Label(
             self._cbox, textvariable=self.connectors_var, bg=UI_BG, fg="#1e7a46",
             font=("Segoe UI", 8, "bold"), justify="left", anchor="w", wraplength=760,
@@ -648,14 +659,20 @@ class InlineOpenCreateProjectForm(ttk.Frame):
             if self._web_row.winfo_manager():
                 self._web_row.pack_forget()
 
-        skills = bk.resolve_skills_for_context(plats[0], extra_platforms=plats[1:])
-        mcps = bk.resolve_mcps_for_platforms(plats)
-        sk_str = ", ".join(f"/{s['name']}" for s in skills[:10]) + (f" (+{len(skills) - 10} more)" if len(skills) > 10 else "")
+        ob = bk.analyze_project_onboarding_needs(
+            self.dir_var.get().strip(), plats[0], extra_project_types=plats[1:],
+            include_remote_access=bool(self.include_remote_var.get()),
+            include_open_interpreter=bool(self.include_oi_var.get()),
+        )
+        self._last_onboarding = ob
+        rec_sks = list(ob.get("recommended_skills") or [])
+        sk_str = ", ".join(f"/{s}" for s in rec_sks[:10]) + (f" (+{len(rec_sks) - 10} more)" if len(rec_sks) > 10 else "")
+        stk_str = (", ".join(ob.get("detected_stacks") or []) or "Standard")
+        child_note = "  |  Child .exe: YES (stripped to profile)" if self.create_child_exe_var.get() else "  |  Child .exe: No (run inside AI Primer Agent)"
         self.connectors_var.set(
-            "Creates: Project.md (Quick State), .clinerules (platform-scoped), .clineignore + .gitignore + .ignore, "
-            "Specifications.md, Testing.md, Tasks\\, Logs\\\n"
-            f"Skills ({len(skills)}): {sk_str}\n"
-            f"MCP Tools: {', '.join(mcps)}  |  Target Shells: PowerShell (Windows) & Bash (macOS/Linux)"
+            f"Detected Stack: {stk_str}{child_note}\n"
+            f"Skills ({len(rec_sks)}): {sk_str}\n"
+            f"Tools: {', '.join(ob.get('recommended_tools') or [])}  |  MCPs: {', '.join(ob.get('recommended_mcps') or [])}"
         )
 
     def _submit(self) -> None:
@@ -698,6 +715,11 @@ class InlineOpenCreateProjectForm(ttk.Frame):
             "extra_folders": extra_flds,
             "extra_ignores": checked_ignores,
             "move_reference_docs": bool(self.move_refs_var.get()),
+            "include_remote_access": bool(self.include_remote_var.get()),
+            "include_open_interpreter": bool(self.include_oi_var.get()),
+            "include_local_llm": bool(self.include_local_llm_var.get()),
+            "create_child_exe": bool(self.create_child_exe_var.get()),
+            "onboarding": dict(self._last_onboarding or {}),
             "target_spec": {
                 "mode": mode,
                 "existing_target_id": int(ex_t["id"]) if ex_t else None,

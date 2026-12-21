@@ -18,6 +18,7 @@ import http.client
 import http.server
 import json
 import re
+import socket
 import socketserver
 import threading
 import time
@@ -1157,6 +1158,10 @@ class AutoRouterServer:
         on_confirm_loop_stop: Callable[[dict[str, Any]], bool] | None = None,
         cooldown_sec: float = _COOLDOWN_SEC,
         upstream_timeout: float = 300.0,
+        model_load_timeout: float = 480.0,
+        sse_keepalive_sec: float = 5.0,
+        model_load_probe: Callable[[dict[str, Any], str, str], dict[str, Any]] | None = None,
+        on_chat_ui_exit: Callable[[], None] | None = None,
     ) -> None:
         self._slots_provider = slots_provider
         self._states_provider = states_provider
@@ -1174,6 +1179,10 @@ class AutoRouterServer:
         self._on_confirm_loop_stop = on_confirm_loop_stop
         self._cooldown_sec = float(cooldown_sec)
         self._upstream_timeout = float(upstream_timeout)
+        self._model_load_timeout = float(model_load_timeout)
+        self._sse_keepalive_sec = max(0.2, float(sse_keepalive_sec))
+        self._model_load_probe = model_load_probe
+        self._on_chat_ui_exit = on_chat_ui_exit
         self._cooldown_until: dict[int, float] = {}
         self._think_ema_sec: dict[str, float] = {}
         self._thought_signatures: dict[str, dict[str, Any]] = {}
@@ -1315,13 +1324,8 @@ class AutoRouterServer:
         handler.wfile.write(b"data: [DONE]\n\n")
         handler.wfile.flush()
 
-    def _stream_upstream_to_client(
-        self, handler: http.server.BaseHTTPRequestHandler, conn: http.client.HTTPConnection | None,
-        resp: http.client.HTTPResponse, *, status: int, snum: int, model_id: str, prov: str,
-        base_url: str, ema_key: str, est_think: float, t_req_start: float, hide_thinking: bool,
-        is_cloud_slot: bool, use_ollama_native: bool,
-    ) -> tuple[_ThinkingStreamFilter, StreamLoopGuard, http.client.HTTPConnection | None]:
-        """Stream OpenAI SSE or Ollama NDJSON to client with live thought-loop & token-burn circuit breaking."""
+    @staticmethod
+    def _send_sse_headers(handler: http.server.BaseHTTPRequestHandler, status: int, snum: int, model_id: str) -> None:
         handler.send_response(status)
         handler.send_header("Content-Type", "text/event-stream")
         handler.send_header("Cache-Control", "no-cache")
@@ -1329,21 +1333,153 @@ class AutoRouterServer:
         handler.send_header("X-Auto-Router-Model", model_id)
         handler.send_header("Connection", "close")
         handler.end_headers()
+
+    def _probe_slot_load_state(self, slot: dict[str, Any], model_id: str, api_key: str) -> dict[str, Any]:
+        if self._model_load_probe is not None:
+            try:
+                res = self._model_load_probe(slot, model_id, api_key)
+                if isinstance(res, dict):
+                    return res
+            except Exception:
+                pass
+        try:
+            return bk.get_model_load_state(slot, model_id, api_key=api_key, timeout=1.5)
+        except Exception:
+            return {"online": False, "available": False, "state": "unknown", "backend": "unknown"}
+
+    def _compute_slot_wait_budget(
+        self, load_info: dict[str, Any], *, is_cloud: bool, has_backup: bool,
+    ) -> tuple[float, bool]:
+        """Return (eff_timeout_sec, is_cold_load). Never clamps confirmed cold loads to the 60s failover timeout."""
+        online = bool(load_info.get("online"))
+        avail = bool(load_info.get("available"))
+        state = str(load_info.get("state") or "unknown").lower()
+        is_cold = (not is_cloud) and online and avail and state in ("unloaded", "loading")
+        if is_cold:
+            return max(self._upstream_timeout, self._model_load_timeout), True
+        if has_backup:
+            if (not is_cloud) and online and avail:
+                return min(self._upstream_timeout, 120.0), False
+            return min(self._upstream_timeout, 60.0), False
+        return self._upstream_timeout, False
+
+    def _open_upstream_with_keepalive(
+        self,
+        handler: http.server.BaseHTTPRequestHandler,
+        open_fn: Callable[[], tuple[http.client.HTTPConnection, http.client.HTTPResponse]],
+        *,
+        want_stream: bool,
+        sse_headers_sent: bool,
+        snum: int,
+        model_id: str,
+        slot_name: str,
+        is_cold_load: bool,
+        allow_early_sse: bool,
+        t_req_start: float,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, bool]:
+        """Run blocking upstream open on a worker while flushing SSE keepalives so Cline never times out during model load."""
+        if not (want_stream and (is_cold_load or allow_early_sse or sse_headers_sent)):
+            conn, resp = open_fn()
+            return conn, resp, sse_headers_sent
+        box: dict[str, Any] = {}
+        done_ev = threading.Event()
+
+        def _worker() -> None:
+            try:
+                box["res"] = open_fn()
+            except Exception as ex:
+                box["err"] = ex
+            finally:
+                done_ev.set()
+
+        t_wait = time.monotonic()
+        threading.Thread(target=_worker, daemon=True, name="auto-router-load-wait").start()
+        if is_cold_load and not sse_headers_sent:
+            self._send_sse_headers(handler, 200, snum, model_id)
+            handler.wfile.write(b": loading model\n\n")
+            handler.wfile.flush()
+            sse_headers_sent = True
+        last_ka, last_ui = time.monotonic(), t_wait
+        ka_iv = self._sse_keepalive_sec
+        early_hdr_delay = min(2.0, ka_iv)
+        while not done_ev.wait(timeout=0.15):
+            now = time.monotonic()
+            if not sse_headers_sent and (now - t_wait >= early_hdr_delay):
+                self._send_sse_headers(handler, 200, snum, model_id)
+                handler.wfile.write(b": keepalive\n\n")
+                handler.wfile.flush()
+                sse_headers_sent = True
+                last_ka = now
+            elif sse_headers_sent and (now - last_ka >= ka_iv):
+                handler.wfile.write(b": loading model\n\n" if is_cold_load else b": keepalive\n\n")
+                handler.wfile.flush()
+                last_ka = now
+            if is_cold_load and (now - last_ui >= 0.5):
+                last_ui = now
+                self._emit_thinking({
+                    "phase": "loading", "model": model_id, "slot": snum,
+                    "server": slot_name, "elapsed_s": max(0.0, now - t_req_start),
+                })
+        if "err" in box:
+            raise box["err"]
+        conn, resp = box["res"]
+        return conn, resp, sse_headers_sent
+
+    def _stream_upstream_to_client(
+        self, handler: http.server.BaseHTTPRequestHandler, conn: http.client.HTTPConnection | None,
+        resp: http.client.HTTPResponse, *, status: int, snum: int, model_id: str, prov: str,
+        base_url: str, ema_key: str, est_think: float, t_req_start: float, hide_thinking: bool,
+        is_cloud_slot: bool, use_ollama_native: bool, headers_already_sent: bool = False,
+        first_token_timeout: float | None = None, is_cold_load: bool = False, slot_name: str = "",
+    ) -> tuple[_ThinkingStreamFilter, StreamLoopGuard, http.client.HTTPConnection | None]:
+        """Stream OpenAI SSE or Ollama NDJSON to client with live keepalives & thought-loop circuit breaking."""
+        if not headers_already_sent:
+            self._send_sse_headers(handler, status, snum, model_id)
         tfilter = _ThinkingStreamFilter(hide_thinking=hide_thinking)
         loop_guard = StreamLoopGuard(is_cloud=is_cloud_slot)
         sse_idx_to_id: dict[int, str] = {}
         oll_req_id, oll_tc_counter = f"chatcmpl-oll-{int(time.time())}", [0]
-        last_emit, last_ka, recorded_think = t_req_start, t_req_start, False
+        last_emit, last_ka, recorded_think = t_req_start, time.monotonic(), False
+        saw_any_chunk = False
+        first_tok_budget = float(first_token_timeout if first_token_timeout is not None else self._upstream_timeout)
+        last_data_t = time.monotonic()
+        poll_to = min(self._sse_keepalive_sec, 5.0)
         if conn is not None and conn.sock is not None:
             try:
-                conn.sock.settimeout(self._upstream_timeout)
+                conn.sock.settimeout(poll_to)
             except Exception:
                 pass
         while True:
-            raw_line = resp.readline()
+            try:
+                raw_line = resp.readline()
+            except (socket.timeout, TimeoutError):
+                now_t = time.monotonic()
+                silent_s = now_t - last_data_t
+                limit_s = first_tok_budget if not saw_any_chunk else self._upstream_timeout
+                if silent_s >= limit_s:
+                    raise TimeoutError(
+                        f"Upstream silent for {int(silent_s)}s (budget={int(limit_s)}s, cold_load={is_cold_load})"
+                    )
+                if now_t - last_ka >= self._sse_keepalive_sec:
+                    handler.wfile.write(b": loading model\n\n" if (is_cold_load and not saw_any_chunk) else b": keepalive\n\n")
+                    handler.wfile.flush()
+                    last_ka = now_t
+                if (not saw_any_chunk) and is_cold_load and (now_t - last_emit >= 0.5):
+                    last_emit = now_t
+                    self._emit_thinking({
+                        "phase": "loading", "model": model_id, "slot": snum,
+                        "server": slot_name, "elapsed_s": max(0.0, now_t - t_req_start),
+                    })
+                continue
             if not raw_line:
                 break
             now = time.monotonic()
+            last_data_t = now
+            if not saw_any_chunk:
+                saw_any_chunk = True
+                loop_guard.start_clock(now=now)
+                if is_cold_load:
+                    self._emit_thinking({"phase": "thinking", "model": model_id, "slot": snum, "elapsed_s": 0.0, "est_rem_s": est_think, "pct": 5})
             elapsed = max(0.0, now - t_req_start)
             stripped = raw_line.decode("utf-8", errors="replace").strip()
             if not stripped:
@@ -1700,6 +1836,7 @@ class AutoRouterServer:
         fail_err_for_switch = ""
         declined_msg = ""
         attempted_slots: set[int] = set()
+        sse_headers_sent = False
         queue_slots: list[tuple[dict[str, Any], bool]] = [(s, False) for s in ladder]
         idx = 0
         while idx < len(queue_slots):
@@ -1841,13 +1978,25 @@ class AutoRouterServer:
                 return
             conn: http.client.HTTPConnection | None = None
             try:
-                # Fail over faster (<=60s TTFB) when backup slots exist so a stalled server doesn't freeze Cline for 5 minutes
-                eff_timeout = min(self._upstream_timeout, 60.0) if idx < len(queue_slots) else self._upstream_timeout
+                slot_name = str(slot.get("name") or f"LLM {snum}")
+                load_info = self._probe_slot_load_state(slot, model_id, api_key) if not is_cloud_slot else {"online": True, "available": True, "state": "loaded", "backend": "cloud"}
+                eff_timeout, is_cold_load = self._compute_slot_wait_budget(
+                    load_info, is_cloud=is_cloud_slot, has_backup=(idx < len(queue_slots)),
+                )
+                allow_early_sse = bool((not is_cloud_slot) and load_info.get("online") and load_info.get("available"))
+                if is_cold_load:
+                    self._emit_status(f"Loading model '{model_id}' on {slot_name} (server online; cold load budget {int(eff_timeout)}s)...")
+                    self._emit_thinking({"phase": "loading", "model": model_id, "slot": snum, "server": slot_name, "elapsed_s": 0.0})
                 if use_ollama_native:
                     oll_payload = build_ollama_chat_payload(fwd_body, model_id, num_ctx=sticky_oll_ctx)
-                    conn, resp = rg.open_ollama_chat_request(base_url, oll_payload, api_key, timeout=eff_timeout)
+                    open_fn = lambda: rg.open_ollama_chat_request(base_url, oll_payload, api_key, timeout=eff_timeout)
                 else:
-                    conn, resp = _open_upstream_request(base_url, fwd_body, api_key, timeout=eff_timeout)
+                    open_fn = lambda: _open_upstream_request(base_url, fwd_body, api_key, timeout=eff_timeout)
+                conn, resp, sse_headers_sent = self._open_upstream_with_keepalive(
+                    handler, open_fn, want_stream=want_stream, sse_headers_sent=sse_headers_sent,
+                    snum=snum, model_id=model_id, slot_name=slot_name, is_cold_load=is_cold_load,
+                    allow_early_sse=allow_early_sse, t_req_start=t_req_start,
+                )
                 status = int(resp.status)
                 # Ollama OOM / HTTP 500 fallback when expanded num_ctx was too large for the remote host:
                 if use_ollama_native and status >= 500:
@@ -1951,12 +2100,18 @@ class AutoRouterServer:
                                 err_bytes = resp.read(8192)
                     if status >= 400:
                         self._emit_thinking({"phase": "done", "model": model_id, "slot": snum})
-                        handler.send_response(status)
-                        handler.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
-                        handler.send_header("Content-Length", str(len(err_bytes)))
-                        handler.send_header("Connection", "close")
-                        handler.end_headers()
-                        handler.wfile.write(err_bytes)
+                        if sse_headers_sent:
+                            err_msg = f"[Auto-Router] LLM {snum} ({model_id}) returned HTTP {status}: {err_bytes.decode('utf-8', errors='replace')[:400]}"
+                            self._write_sse_chunk(handler, {"id": "chatcmpl-err", "object": "chat.completion.chunk", "created": int(time.time()), "model": model_id, "choices": [{"index": 0, "delta": {"content": err_msg}, "finish_reason": "stop"}]})
+                            handler.wfile.write(b"data: [DONE]\n\n")
+                            handler.wfile.flush()
+                        else:
+                            handler.send_response(status)
+                            handler.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
+                            handler.send_header("Content-Length", str(len(err_bytes)))
+                            handler.send_header("Connection", "close")
+                            handler.end_headers()
+                            handler.wfile.write(err_bytes)
                         if conn is not None:
                             conn.close()
                         return
@@ -1985,6 +2140,8 @@ class AutoRouterServer:
                         prov=prov, base_url=base_url, ema_key=ema_key, est_think=est_think,
                         t_req_start=t_req_start, hide_thinking=hide_thinking,
                         is_cloud_slot=is_cloud_slot, use_ollama_native=use_ollama_native,
+                        headers_already_sent=sse_headers_sent, first_token_timeout=eff_timeout,
+                        is_cold_load=is_cold_load, slot_name=slot_name,
                     )
                     self._emit_thinking({"phase": "done", "model": model_id, "slot": snum})
                     self._emit_exchange({
@@ -2055,6 +2212,12 @@ class AutoRouterServer:
                         pass
                 continue
         self._emit_thinking({"phase": "done", "model": "", "slot": 0})
+        if sse_headers_sent:
+            msg_out = declined_msg if (declined_msg and len(attempted_slots) <= 1) else f"[Auto-Router] Request failed: {last_err}"
+            self._write_sse_chunk(handler, {"id": "chatcmpl-fail", "object": "chat.completion.chunk", "created": int(time.time()), "model": AUTO_ROUTER_MODEL_ID, "choices": [{"index": 0, "delta": {"content": msg_out}, "finish_reason": "stop"}]})
+            handler.wfile.write(b"data: [DONE]\n\n")
+            handler.wfile.flush()
+            return
         if declined_msg and not attempted_slots or (declined_msg and len(attempted_slots) <= 1):
             handler._send_json(409, {"error": {"message": declined_msg, "type": "user_declined_llm_switch"}})
             return
@@ -2081,6 +2244,7 @@ def start_auto_router(
     on_confirm_switch: Callable[[dict[str, Any]], bool] | None = None,
     is_auto_select_provider: Callable[[], bool] | None = None,
     on_confirm_loop_stop: Callable[[dict[str, Any]], bool] | None = None,
+    on_chat_ui_exit: Callable[[], None] | None = None,
 ) -> AutoRouterServer:
     global _ACTIVE_ROUTER
     with _ROUTER_LOCK:
@@ -2108,6 +2272,8 @@ def start_auto_router(
                 _ACTIVE_ROUTER._is_auto_select_provider = is_auto_select_provider
             if on_confirm_loop_stop is not None:
                 _ACTIVE_ROUTER._on_confirm_loop_stop = on_confirm_loop_stop
+            if on_chat_ui_exit is not None:
+                _ACTIVE_ROUTER._on_chat_ui_exit = on_chat_ui_exit
             return _ACTIVE_ROUTER
         srv = AutoRouterServer(
             slots_provider, states_provider,
@@ -2121,6 +2287,7 @@ def start_auto_router(
             on_confirm_switch=on_confirm_switch,
             is_auto_select_provider=is_auto_select_provider,
             on_confirm_loop_stop=on_confirm_loop_stop,
+            on_chat_ui_exit=on_chat_ui_exit,
         )
         srv.start()
         _ACTIVE_ROUTER = srv

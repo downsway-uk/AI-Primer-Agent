@@ -54,6 +54,12 @@ class StreamLoopGuard:
         self.reason = ""
         self.excerpt = ""
 
+    def start_clock(self, now: float | None = None) -> None:
+        """Reset reasoning checkpoint clock when first real model token arrives (excludes cold load & prefill)."""
+        t_now = time.monotonic() if now is None else float(now)
+        self._start_t = t_now
+        self._next_check_t = t_now + self.max_think_sec
+
     def snooze(self, now: float | None = None) -> None:
         """Resume streaming after user declines intervention; clear current loop buffer & advance checkpoint."""
         t_now = time.monotonic() if now is None else float(now)

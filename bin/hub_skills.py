@@ -115,10 +115,12 @@ SERVICE_SKILL_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = 
     (("c++", "cpp", "cmake", "lldb", "gdb"), ("cpp-pro", "mcp-live-debugging"), "C / C++ service"),
     (("excel", "vba", "office", "xlsx"), ("excel-vba-ops", "xlsx"), "Excel / VBA target"),
     (("git", "github", "repo", "repository", "release", "pr"), ("github-repo-ops", "security-reviewer"), "GitHub repository workflow"),
+    (("open interpreter", "open-interpreter", "interpreter", "openinterpreter"), ("open-interpreter-ops",), "Open Interpreter instance"),
 )
 
 ACTIVITY_SKILL_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
     (("onboard", "ownership", "living doc", "clinerules", "clineignore", "project files", "audit docs", "refresh docs", "drift"), ("app-owner-onboarding", "verification-before-completion"), "Application onboarding & living-docs ownership"),
+    (("open interpreter", "open-interpreter", "interpreter exec"), ("open-interpreter-ops",), "Open Interpreter delegation"),
     (("discover", "inventory", "audit", "baseline"), ("sysadmin-it-discovery",), "Discovery activity"),
     (("diagnos", "troubleshoot", "incident", "triage", "outage", "crash"), ("sysadmin-incident-diagnosis", "debugging-wizard", "monitoring-expert"), "Diagnosis / Troubleshooting"),
     (("deploy", "release", "rollout", "pipeline", "docker", "ci/cd"), ("devops-engineer", "sre-engineer", "verification-before-completion"), "Deployment activity"),

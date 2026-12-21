@@ -7,12 +7,13 @@ All skills in this folder conform to the **Agent Skills Open Standard** (`https:
 - **Isolated Bundled Cline Skills:** `<APP_ROOT>\Software\Cline\skills\` (non-destructively synced by `bin\hub_skills.py`).
 - **Portable Suite Mirror:** `C:\Development\AI\AI Agents\AI Primer Agent\Skills\` (bundled in `AI_Primer_Agent.exe` and non-destructively synced into `<APP_ROOT>\Software\Cline\skills\` and `%USERPROFILE%\.agents\skills\` by `Scripts\relocate_suite.ps1` / `hub_skills.py` — never overwriting user-edited skills).
 
-## Installed Skills (27 Total)
+## Installed Skills (28 Total)
 
-### 1. IT Services, App Ownership & Cross-OS Operations — Administration, Onboarding, Scripting, Discovery, Diagnosis & Deployment (12)
+### 1. IT Services, App Ownership & Cross-OS Operations — Administration, Onboarding, Scripting, Discovery, Diagnosis & Deployment (13)
 | Skill | Source | License | Domain |
 | :--- | :--- | :--- | :--- |
 | `app-owner-onboarding` | AI Primer Agent (Bespoke, Universal Default) | MIT | Onboard any new application folder or audit & refresh existing living project files (`.clinerules`, `.clineignore`, `Project.md`, `Specifications.md`, `Testing.md`, `README.md`) and identify missing skills, tools, or user info |
+| `open-interpreter-ops` | AI Primer Agent (Bespoke) | MIT | Deploy, adopt, configure, probe, and talk to local/remote Open Interpreter instances on Workspaces via `interpreter exec` and `open-interpreter` MCP |
 | `cross-os-target-admin` | AI Primer Agent (Bespoke, Universal Default) | MIT | Core IT Services across localhost & remote Windows (WinRM / RDP `:3389`), Linux & macOS (OpenSSH DPAPI): logs, networking, WordPress/app repair, debugging & safe software deployment |
 | `github-repo-ops` | AI Primer Agent (Bespoke, Universal Default) | MIT | Portable Git, GitHub CLI (`gh`), GitHub Desktop sync, secret & >50 MB pre-push auditing |
 | `powershell-scripting` | AI Primer Agent (Bespoke, Default Windows Host/Target) | MIT | Default Windows scripting skill: clean, compact, succinct PowerShell 5.1 / 7 (`pwsh`), AST `Parser::ParseFile`, remoting & Pester |

@@ -1396,7 +1396,7 @@ class SharedConsoleSetupForm(tk.Frame):
         self.ws_host_ent.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=9)
 
         self._mk_wrapped_caption(c2, "Workspace OS *:").grid(row=2, column=0, sticky="w", pady=9)
-        self.ws_os_cb = ttk.Combobox(c2, textvariable=self.wo_v, values=("Linux", "macOS", "Windows 10", "Windows 11", "Windows Server"), state="readonly", width=19)
+        self.ws_os_cb = ttk.Combobox(c2, textvariable=self.wo_v, values=("Linux", "macOS", "Network Device", "Windows 10", "Windows 11", "Windows Server"), state="readonly", width=19)
         self.ws_os_cb.grid(row=2, column=1, sticky="ew", padx=(8, 18), pady=9)
         self.ws_os_cb.bind("<<ComboboxSelected>>", self._on_workspace_os_change)
         self._mk_wrapped_caption(c2, "Protocol / Port:", wrap=self._spx(110)).grid(row=2, column=2, sticky="w", pady=9)

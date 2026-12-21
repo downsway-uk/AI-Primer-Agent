@@ -406,10 +406,66 @@ def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
     return "Core IT Services (SSH/WinRM/RDP/WP), App Ownership Onboarding Skill/Template & OS-aware default skills verified"
 
 
+def _verify_phases_1_2_3(tmp: Path) -> None:
+    import subprocess
+    import hub_remote_ops as hrem
+    import hub_open_interpreter as hoi
+    import hub_child_builder as hcb
+
+    def _mcp_tools(script_name: str, expected_srv: str) -> set[str]:
+        p = subprocess.Popen([sys.executable, "-u", str(BIN_DIR / script_name), "--mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", creationflags=_NO_WIN)
+        try:
+            assert p.stdin and p.stdout
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n" + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n")
+            p.stdin.flush()
+            r1, r2 = json.loads(p.stdout.readline()), json.loads(p.stdout.readline())
+            assert r1["result"]["serverInfo"]["name"] == expected_srv
+            return {t["name"] for t in r2["result"]["tools"]}
+        finally:
+            try:
+                p.stdin.close(); p.wait(timeout=3)
+            except Exception:
+                p.kill()
+
+    # Phase 1: Integrated Remote Access + remote-ops MCP
+    assert hrem.test_remote_connectivity("127.0.0.1", protocol="local")["ok"] is True
+    assert hrem.run_remote_command("127.0.0.1", "rm -rf /tmp/x", protocol="local", readonly=True, app_root=tmp)["ok"] is False
+    fake_cd = tmp / "cline_data"
+    assert "remote-ops" in json.loads(hrem.register_portable_remote_ops_mcp(IDE_ROOT, data_dir=fake_cd).read_text(encoding="utf-8"))["mcpServers"]
+    assert _mcp_tools("hub_remote_ops.py", "ai-primer-agent-remote-ops") == {"remote_list_workspaces", "remote_test_connection", "remote_exec_command", "remote_open_desktop"}
+
+    # Phase 2: Open Interpreter Deploy scripts, surgical config.toml, talk guardrail & MCP
+    for rel_oi in ("SysAdmin/OpenInterpreter/windows/deploy_open_interpreter.ps1", "SysAdmin/OpenInterpreter/linux/deploy_open_interpreter.sh", "Skills/open-interpreter-ops/SKILL.md"):
+        assert (IDE_ROOT / rel_oi).is_file(), f"Missing Phase 2 asset: {rel_oi}"
+    oi_cfg = tmp / "oi_home"
+    oi_cfg.mkdir()
+    (oi_cfg / "config.toml").write_text('model_provider = "network_ollama"\nmodel = "old"\n\n[model_providers.network_ollama]\nname = "Old"\nbase_url = "http://127.0.0.1:11434/v1"\nwire_api = "chat"\n\n[tui]\nscreen_reader_detection_done = true\n', encoding="utf-8")
+    hoi.set_oi_instance_llm(oi_cfg, {"provider": "network_ollama", "model": "qwen4:35b", "base_url": "http://192.168.0.16:11434/v1", "name": "Dell-XEON"})
+    assert (oi_cfg / "config.toml.bak").is_file() and hoi.read_oi_config(oi_cfg)["llm"]["model"] == "qwen4:35b"
+    assert "screen_reader_detection_done = true" in (oi_cfg / "config.toml").read_text(encoding="utf-8")
+    assert hoi.talk_to_open_interpreter("wipe disk now", host="localhost", readonly=True, app_root=tmp)["ok"] is False
+    assert "open-interpreter" in json.loads(hoi.register_portable_open_interpreter_mcp(IDE_ROOT, data_dir=fake_cd).read_text(encoding="utf-8"))["mcpServers"]
+    assert _mcp_tools("hub_open_interpreter.py", "ai-primer-agent-open-interpreter") == {"oi_list_instances", "oi_probe_instance", "oi_configure_llm", "oi_talk"}
+
+    # Phase 3: Onboarding scan, managed Projects\<Name>\ & stripped Child app_profile.json
+    wp_src = tmp / "ClientWP"
+    wp_src.mkdir()
+    (wp_src / "wp-config.php").write_text("<?php // wp", encoding="utf-8")
+    (wp_src / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx\n", encoding="utf-8")
+    ob = hcb.analyze_project_onboarding_needs(wp_src, "WordPress & Websites", include_remote_access=False, include_open_interpreter=False)
+    assert {"WordPress", "Docker / Compose"}.issubset(ob["detected_stacks"]) and "wp-project-triage" in ob["recommended_skills"] and "python-pro" in ob["recommended_skills"]
+    assert not ({"cpp-pro", "csharp-expert", "cross-os-target-admin", "open-interpreter-ops"} & set(ob["recommended_skills"]))
+    prov = hcb.provision_managed_project_workspace("Acme WP Site", "WordPress & Websites", wp_src, projects_root=tmp / "ManagedProjects", include_remote_access=False, include_local_llm=False, include_open_interpreter=False)
+    assert prov["ok"] and Path(prov["profile_path"]).is_file() and (Path(prov["managed_dir"]) / "Project.md").is_file()
+    prof = hcb.load_app_profile(prov["managed_dir"])
+    assert prof and prof["include_python_core"] is True and prof["include_remote_access"] is False and "WordPress & Websites" in prof["project_types"] and "C / C++" not in prof["project_types"]
+    assert (IDE_ROOT / "Scripts" / "build_child_exe.ps1").is_file()
+
+
 def test_08_workspaces_multi_type_connectors_and_skills_sync() -> str:
     with tempfile.TemporaryDirectory(prefix="t08_ws_") as td:
-        dbp = Path(td) / "hub.db"
-        pdir = Path(td) / "MultiApp"
+        tmp = Path(td)
+        dbp, pdir = tmp / "hub.db", tmp / "MultiApp"
         db.init_db(dbp)
         c = bk.upsert_target_db("computer", "web-01", host="10.0.0.10", os_type="Windows", protocol="rdp", port=3389, short_name="web01", db_path=dbp)
         s1 = bk.upsert_child_service_db(int(c["id"]), "WordPress", protocol="https", port=443, short_name="wp-live", db_path=dbp)
@@ -420,7 +476,8 @@ def test_08_workspaces_multi_type_connectors_and_skills_sync() -> str:
         assert "cross-os-target-admin" in supp["synced_skills"] and "wp-project-triage" in supp["synced_skills"]
         rtxt = (pdir / ".clinerules").read_text(encoding="utf-8")
         assert "Default Cross-OS Target Administration Rules" in rtxt and "WordPress & Websites Rules" in rtxt
-    return "Workspaces (incl. RDP :3389), unique @short_name & multi-type connector supplementing verified"
+        _verify_phases_1_2_3(tmp)
+    return "Workspaces, Remote Access MCP, Open Interpreter bridge & Profile-driven Onboarding/Child .exe verified"
 
 
 def test_09_enhancements_backend_and_cline_regression_export() -> str:
@@ -1171,7 +1228,77 @@ def test_10_auto_router_ollama_schema_and_thinking_filter() -> str:
         assert bk.unload_localhost_llm_models({"tier": "LAN", "base_url": "http://192.168.0.16:11434/v1"}) == []
     finally:
         rs_srv.shutdown(); rs_srv.server_close()
-    return "Auto-Router proxy, AutoSelect Yes/No switch confirmation, LocalLLM subfolder/preset router, LAN lock & unload-first verified"
+
+    # 7) Cold model load vs. thought-loop separation: load-state probe, generous cold-load budget & SSE keepalive heartbeats
+    cold_phases: list[dict] = []
+    class _ColdLoadH(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            if self.path.startswith("/api/ps"):
+                b = json.dumps({"models": []}).encode()
+            elif self.path.startswith("/api/tags"):
+                b = json.dumps({"models": [{"name": "qwen3-70b:latest"}]}).encode()
+            elif self.path.startswith("/v1/models"):
+                b = json.dumps({"data": [{"id": "big-gguf", "status": {"value": "unloaded"}}]}).encode()
+            else:
+                self.send_response(404); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            time.sleep(0.55)  # Simulate cold weights load off disk before HTTP headers
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            time.sleep(0.35)  # Simulate prefill pause before token #1
+            ch = {"id": "cmpl-cold", "object": "chat.completion.chunk", "created": 1, "model": "big-gguf", "choices": [{"index": 0, "delta": {"content": "COLD_LOAD_OK"}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(ch)}\n\ndata: [DONE]\n\n".encode()); self.wfile.flush()
+
+    cl_srv = ThreadingHTTPServer(("127.0.0.1", 0), _ColdLoadH)
+    threading.Thread(target=cl_srv.serve_forever, daemon=True).start()
+    try:
+        clp = cl_srv.server_address[1]
+        st_oll = bk.get_model_load_state({"tier": "LAN", "provider": "ollama", "base_url": f"http://127.0.0.1:{clp}/v1"}, "qwen3-70b")
+        assert st_oll["online"] is True and st_oll["available"] is True and st_oll["state"] == "unloaded", st_oll
+        st_llama = bk.get_model_load_state({"tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{clp}/v1"}, "big-gguf")
+        assert st_llama["online"] is True and st_llama["available"] is True and st_llama["state"] == "unloaded", st_llama
+        st_cloud = bk.get_model_load_state({"tier": "Cloud", "provider": "gemini", "base_url": ""}, "gemini-2.5")
+        assert st_cloud["state"] == "loaded", st_cloud
+        cl_slots = [
+            {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{clp}/v1", "model": "big-gguf", "context_window": 32768, "enabled": 1},
+            {"slot": 2, "name": "Cloud", "tier": "Cloud", "provider": "openai", "base_url": "http://127.0.0.1:19998/v1", "model": "cloud-m", "context_window": 128000, "enabled": 1},
+        ]
+        rtr_cl = ar.AutoRouterServer(
+            slots_provider=lambda: cl_slots,
+            states_provider=lambda: {1: ("green", "Ready"), 2: ("green", "Ready")},
+            on_thinking_progress=lambda info: cold_phases.append(dict(info)),
+            upstream_timeout=300.0,
+            model_load_timeout=480.0,
+            sse_keepalive_sec=0.2,
+        )
+        # Confirmed cold load must NEVER be clamped to the 60s backup-failover timeout!
+        bud_cold, flag_cold = rtr_cl._compute_slot_wait_budget(st_llama, is_cloud=False, has_backup=True)
+        assert flag_cold is True and bud_cold == 480.0, (bud_cold, flag_cold)
+        bud_cloud, flag_cloud = rtr_cl._compute_slot_wait_budget(st_cloud, is_cloud=True, has_backup=True)
+        assert flag_cloud is False and bud_cloud == 60.0, (bud_cloud, flag_cloud)
+        # StreamLoopGuard.start_clock resets reasoning checkpoint cleanly on token #1
+        lg_cold = ar.StreamLoopGuard(is_cloud=False, max_think_sec=10.0)
+        lg_cold.start_clock(now=1000.0)
+        assert lg_cold._start_t == 1000.0 and lg_cold._next_check_t == 1010.0
+        rtr_cl.start()
+        try:
+            req_cl = urllib.request.Request(
+                f"{rtr_cl.base_url}/chat/completions",
+                data=json.dumps({"model": "auto-router", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_cl, timeout=6.0) as resp_cl:
+                sse_txt = resp_cl.read().decode("utf-8")
+            assert ": loading model" in sse_txt and "COLD_LOAD_OK" in sse_txt, sse_txt[:300]
+            assert any(p.get("phase") == "loading" for p in cold_phases), cold_phases
+        finally:
+            rtr_cl.stop()
+    finally:
+        cl_srv.shutdown(); cl_srv.server_close()
+
+    return "Auto-Router proxy, cold-load SSE keepalives, AutoSelect switch confirm, LocalLLM router, LAN lock & unload-first verified"
 
 
 def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminHubApp) -> str:
@@ -1371,11 +1498,88 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             {"slot": 2, "name": "API Only Local", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:1234/v1", "model": "lm", "enabled": 1},
             {"slot": 3, "name": "Cloud (Google Gemini)", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-4", "enabled": 1},
         ]
+        app._llm_slot_states[1] = ("green", "Ready")
+        app._llm_slot_states[2] = ("green", "Ready")
+        app._llm_slot_states[3] = ("green", "Ready")
         app._refresh_context_strip()
         cl_map = getattr(app, "_console_llm_chat_links", {})
         assert 1 in cl_map and bool(cl_map[1].winfo_manager()) and getattr(cl_map[1], "_chat_url", "") == "http://127.0.0.1:8080/"
-        assert 2 in cl_map and (not bool(cl_map[2].winfo_manager())) and getattr(cl_map[2], "_chat_url", "") == ""
+        assert 2 in cl_map and bool(cl_map[2].winfo_manager()) and getattr(cl_map[2], "_chat_url", "") == "" and cl_map[2].cget("text") == "Chat UI"
         assert 3 in cl_map and bool(cl_map[3].winfo_manager()) and getattr(cl_map[3], "_chat_url", "") == "https://gemini.google.com/"
+        # Clicking 'Chat UI' toggles instantaneously between Embedded Cline UI and Native CustomTkinter Chat UI (zero Edge)!
+        assert app.toggle_simple_chat_ui(1) is True
+        assert app._simple_chat_active is True and app._simple_chat_slot == 1
+        assert cl_map[1].cget("text") == "Cline UI" and cl_map[1].cget("bg") == "#1d4ed8"
+        assert cl_map[2].cget("text") == "Chat UI" and cl_map[2].cget("bg") == "#e8f0fe"
+        assert bool(app.chat_ui_panel.winfo_manager()) and (not bool(app.console_split.winfo_manager()))
+        assert app.chat_ui_panel.active_slot_num == 1 and bool(app.chat_ui_panel.web_btn.winfo_manager())
+        assert app.chat_ui_panel._fs(16) >= 16 and app.chat_ui_panel._fs(14) >= 14
+        # Clicking '← Cline UI' button inside Chat UI toggles cleanly back to Embedded Cline UI
+        app.chat_ui_panel.cline_btn.invoke()
+        assert app._simple_chat_active is False and app._simple_chat_slot is None
+        assert cl_map[1].cget("text") == "Chat UI" and bool(app.console_split.winfo_manager()) and (not bool(app.chat_ui_panel.winfo_manager()))
+        # Live end-to-end test: toggle to Slot 2, type message, click Send, stream SSE tokens + thinking + code block, test /clear & /exit via Enter!
+        sc_chunks: list[tuple[str, bool]] = []
+        class _SimpleChatH(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path.startswith("/v1/models"):
+                    b = json.dumps({"data": [{"id": "local-model", "status": {"value": "loaded"}}]}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                else:
+                    self.send_response(404); self.end_headers()
+            def do_POST(self):
+                req_d = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8"))
+                assert req_d.get("stream") is True and req_d["messages"][-1]["content"] == "Say hello"
+                self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+                for delta in (
+                    {"reasoning_content": "thinking..."},
+                    {"content": "Hello World!\n```python\nprint('hi')\n```"},
+                ):
+                    ch = {"id": "sc1", "object": "chat.completion.chunk", "created": 1, "model": "local-model", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode()); self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+        sc_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SimpleChatH)
+        threading.Thread(target=sc_srv.serve_forever, daemon=True).start()
+        try:
+            scp = sc_srv.server_address[1]
+            app._llm_slots[1]["base_url"] = f"http://127.0.0.1:{scp}/v1"
+            app._llm_slots[1]["model"] = "local-model"
+            # Toggle to Slot 2 Chat UI (API-only -> no external Web UI button)
+            assert app.toggle_simple_chat_ui(2) is True
+            assert app._simple_chat_slot == 2 and cl_map[2].cget("text") == "Cline UI" and (not bool(app.chat_ui_panel.web_btn.winfo_manager()))
+            # Type message into input_box and press Send button
+            app.chat_ui_panel.input_box.delete("1.0", "end")
+            app.chat_ui_panel.input_box.insert("1.0", "Say hello")
+            app.chat_ui_panel._on_action_btn()
+            t_wait = time.time() + 5.0
+            while time.time() < t_wait and (app.chat_ui_panel.is_busy or len(app.chat_ui_panel.messages) < 2):
+                app.update()
+                time.sleep(0.02)
+            assert len(app.chat_ui_panel.messages) == 2, app.chat_ui_panel.messages
+            assert app.chat_ui_panel.messages[0] == {"role": "user", "content": "Say hello"}
+            assert "Hello World!" in app.chat_ui_panel.messages[1]["content"]
+            rendered = app.chat_ui_panel.get_transcript_text()
+            assert "Say hello" in rendered and "thinking..." in rendered and "Hello World!" in rendered and "print('hi')" in rendered, rendered
+            # Press Enter with '/clear' -> clears history & cards
+            class _FakeEvt:
+                state = 0
+            app.chat_ui_panel.input_box.insert("1.0", "/clear")
+            assert app.chat_ui_panel._on_return_key(_FakeEvt()) == "break"
+            assert app.chat_ui_panel.messages == [] and "Conversation history cleared" in app.chat_ui_panel.get_transcript_text()
+            # Press Enter with '/exit' -> toggles cleanly back to Embedded Cline UI!
+            app.chat_ui_panel.input_box.insert("1.0", "/exit")
+            assert app.chat_ui_panel._on_return_key(_FakeEvt()) == "break"
+            assert app._simple_chat_active is False and app._simple_chat_slot is None
+            assert cl_map[2].cget("text") == "Chat UI" and bool(app.console_split.winfo_manager()) and (not bool(app.chat_ui_panel.winfo_manager()))
+            # Also verify backend stream_simple_chat_turn directly
+            ok_sc, rep_sc, _m_sc = bk.stream_simple_chat_turn(
+                app._llm_slots[1], [{"role": "user", "content": "Say hello"}],
+                show_thinking=True, on_chunk=lambda tok, is_th: sc_chunks.append((tok, is_th)),
+            )
+            assert ok_sc is True and "Hello World!" in rep_sc and ("thinking...", True) in sc_chunks, (ok_sc, rep_sc, sc_chunks)
+        finally:
+            sc_srv.shutdown(); sc_srv.server_close()
         # Turning OFF LocalLLM (stopped / offline / disabled) MUST hide the Chat UI pill immediately, and show it again when online!
         orig_states_cu = dict(app._llm_slot_states)
         try:
@@ -1645,6 +1849,23 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             )
             subprocess.run([str(pyw), str(cap_scr)], timeout=12, creationflags=_NO_WIN)
             assert cap_out.is_file() and "LIVE_CLINE_CAPTURE_MARKER_777" in cap_out.read_text(encoding="utf-8"), "Real conhost.exe screen capture failed!"
+    # Verify optional side-by-side Cline | Workspace split pane, slider, arrows & minimum autoscale partial-clipping
+    g_auto = hub.ecl.compute_overlay_geometry(520, 400, 420)
+    assert g_auto["visible"] and g_auto["win_w"] == 520 and not g_auto["clipped"], g_auto
+    g_clip = hub.ecl.compute_overlay_geometry(240, 400, 420)
+    assert g_clip["visible"] and g_clip["win_w"] == 420 and g_clip["clipped"] and g_clip["clip_w"] == 240, g_clip
+    g_hide = hub.ecl.compute_overlay_geometry(4, 400, 420)
+    assert not g_hide["visible"], g_hide
+    assert app._console_split_mode == "cline_only" and len(app.console_split.panes()) == 1
+    assert app.cline_embed._min_autoscale_width >= 420 and app.workspace_embed._min_autoscale_width >= 380
+    app._on_split_right_arrow()
+    assert app._console_split_mode == "split" and len(app.console_split.panes()) == 2
+    app._on_split_left_arrow()
+    assert app._console_split_mode == "workspace_only" and len(app.console_split.panes()) == 1
+    app._on_split_left_arrow()
+    assert app._console_split_mode == "split" and len(app.console_split.panes()) == 2
+    app._on_split_right_arrow()
+    assert app._console_split_mode == "cline_only" and len(app.console_split.panes()) == 1
     # Thinking status/timer larger 10pt font & high-contrast darker navy/royal-blue palette
     assert "10" in str(app.thinking_progress_lbl.cget("font"))
     app._update_thinking_progress({"phase": "thinking", "pct": 42, "est_rem_s": 5})
@@ -1766,6 +1987,7 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert len(pbtn_dims) == 1 and len(sf.proj_action_btn_wraps) == 5, pbtn_dims
             assert not hasattr(sf, "proj_add_folder_btn"), "Bottom-right Add Folder button should be removed from Project Details"
             assert not hasattr(sf, "proj_gh_audit_btn"), "Redundant standalone Secret Audit button should be removed from Project Details"
+            assert not hasattr(sf, "ws_term_btn") and not hasattr(sf, "ws_rdp_btn"), "Target window launchers belong in Console split, not Workspace form"
             gh_pack_order = [w.winfo_children()[0].cget("text") for w in sf._gh_act_bar.pack_slaves()]
             assert gh_pack_order == ["GitHub Desktop", "Sync to GitHub"], gh_pack_order
             for w_p in sf.proj_action_btn_wraps:

@@ -157,6 +157,28 @@ if ($prev_root -ine $suite_root) {
             }) -Force
         }
 
+        $rem_py = Join-Path $suite_root "bin\hub_remote_ops.py"
+        if ((Test-Path -LiteralPath $rem_py) -and (Test-Path -LiteralPath $py_cmd)) {
+            $doc.mcpServers | Add-Member -NotePropertyName "remote-ops" -NotePropertyValue ([PSCustomObject]@{
+                command     = $py_cmd
+                args        = @("-u", $rem_py, "--mcp")
+                env         = [PSCustomObject]@{ AI_PRIMER_APP_ROOT = $suite_root }
+                disabled    = $false
+                autoApprove = @("remote_list_workspaces", "remote_test_connection")
+            }) -Force
+        }
+
+        $oi_py = Join-Path $suite_root "bin\hub_open_interpreter.py"
+        if ((Test-Path -LiteralPath $oi_py) -and (Test-Path -LiteralPath $py_cmd)) {
+            $doc.mcpServers | Add-Member -NotePropertyName "open-interpreter" -NotePropertyValue ([PSCustomObject]@{
+                command     = $py_cmd
+                args        = @("-u", $oi_py, "--mcp")
+                env         = [PSCustomObject]@{ AI_PRIMER_APP_ROOT = $suite_root }
+                disabled    = $false
+                autoApprove = @("oi_list_instances", "oi_probe_instance")
+            }) -Force
+        }
+
         [System.IO.File]::WriteAllText($mcp_path, ($doc | ConvertTo-Json -Depth 10), $utf8_nobom)
     } catch {
         Write-Host "  [WARN] Portable MCP relocation skipped: $_" -ForegroundColor Yellow

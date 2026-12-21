@@ -1,0 +1,9 @@
+{
+  "title": "Cold Model Load Timeout Separation & SSE Keepalive Heartbeat",
+  "item_type": "Error",
+  "status": "Done",
+  "priority": "High",
+  "created_at": "2026-12-20",
+  "closed_at": "2026-12-20",
+  "summary": "Separated cold model load timeouts (480s + SSE keepalive heartbeats + 'Loading...' UI status) from server-offline failover and StreamLoopGuard thought-loop detection."
+}

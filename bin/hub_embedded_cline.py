@@ -350,6 +350,26 @@ def _find_window_for_pids(target_pids: set[int]) -> int:
     return found[0]
 
 
+def _g32():
+    return ctypes.windll.gdi32
+
+
+def compute_overlay_geometry(vis_w: int, vis_h: int, min_autoscale_width: int = 0) -> dict[str, int | bool]:
+    """Compute target child window size and partial-clipping state for an embedded console pane.
+
+    When vis_w >= min_autoscale_width, the window autoscales to vis_w with no clipping.
+    When 8 <= vis_w < min_autoscale_width, the window holds its minimum autoscale width
+    and clips cleanly to vis_w so dragging the slider partially hides the pane without mangling text.
+    """
+    vw, vh = max(0, int(vis_w)), max(0, int(vis_h))
+    if vw < 8 or vh < 24:
+        return {"visible": False, "win_w": 0, "win_h": 0, "clip_w": 0, "clipped": False}
+    min_w = max(0, int(min_autoscale_width or 0))
+    win_w = max(vw, min_w) if min_w > 0 else max(120, vw)
+    clipped = (min_w > 0) and (vw < win_w)
+    return {"visible": True, "win_w": win_w, "win_h": max(40, vh), "clip_w": (vw if clipped else 0), "clipped": clipped}
+
+
 def _list_console_hwnds() -> set[int]:
     """List all ConsoleWindowClass HWNDs (visible OR hidden) so newly spawned SW_HIDE consoles are detected cleanly."""
     if not IS_WINDOWS:
@@ -384,6 +404,9 @@ class EmbeddedClineHost(tk.Frame):
         root_logs_dir_provider: Callable[[], Path] | None = None,
         context_provider: Callable[[], dict[str, str]] | None = None,
         headless: bool = False,
+        min_autoscale_width: int = 0,
+        placeholder_text: str = "",
+        enable_capture: bool = True,
     ) -> None:
         super().__init__(parent, bg="#1e1e1e")
         self._cmd_builder = command_builder
@@ -393,6 +416,9 @@ class EmbeddedClineHost(tk.Frame):
         self._root_logs_dir_provider = root_logs_dir_provider
         self._context_provider = context_provider
         self._headless = headless
+        self._min_autoscale_width: int = max(0, int(min_autoscale_width or 0))
+        self._enable_capture: bool = bool(enable_capture)
+        self._was_clipped: bool = False
         self._proc: subprocess.Popen | None = None
         self._child_hwnd: int = 0
         self._orig_style: int = WS_OVERLAPPEDWINDOW
@@ -419,7 +445,7 @@ class EmbeddedClineHost(tk.Frame):
         self.host_frame.pack(fill="both", expand=True)
         self.placeholder_lbl = tk.Label(
             self.host_frame,
-            text="Embedded Cline interactive terminal will attach here when Cline is started.",
+            text=placeholder_text or "Embedded Cline interactive terminal will attach here when Cline is started.",
             bg="#111111", fg="#d0d0d0", font=("Consolas", 9),
         )
         self.placeholder_lbl.place(relx=0.5, rely=0.5, anchor="center")
@@ -554,7 +580,8 @@ class EmbeddedClineHost(tk.Frame):
             if not self._is_embedded or not self._child_hwnd:
                 return
             self._sync_overlay()
-            self._poll_enter_key()
+            if self._enable_capture:
+                self._poll_enter_key()
             try:
                 self._sync_job = self.after(80, _tick)
             except tk.TclError:
@@ -680,10 +707,16 @@ class EmbeddedClineHost(tk.Frame):
             visible = bool(self.host_frame.winfo_ismapped()) and bool(top.winfo_viewable()) and (not bool(u.IsIconic(top_hwnd)))
             rx = int(self.host_frame.winfo_rootx())
             ry = int(self.host_frame.winfo_rooty())
-            rw = max(120, int(self.host_frame.winfo_width()))
-            rh = max(80, int(self.host_frame.winfo_height()))
+            vis_w = int(self.host_frame.winfo_width())
+            vis_h = int(self.host_frame.winfo_height())
         except tk.TclError:
             return
+        geom = compute_overlay_geometry(vis_w, vis_h, self._min_autoscale_width)
+        visible = visible and bool(geom["visible"])
+        rw = int(geom["win_w"])
+        rh = int(geom["win_h"])
+        clip_w = int(geom["clip_w"])
+        clipped = bool(geom["clipped"])
         drifted = False
         if visible:
             rc = _RECT()
@@ -693,7 +726,7 @@ class EmbeddedClineHost(tk.Frame):
                     drifted = True
             if not u.IsWindowVisible(self._child_hwnd):
                 drifted = True
-        state = (rx, ry, rw, rh, visible)
+        state = (rx, ry, rw, rh, clip_w, visible)
         if not force and not drifted and state == self._last_rect:
             return
         size_changed = (self._last_rect is None) or (self._last_rect[2] != rw) or (self._last_rect[3] != rh) or drifted
@@ -703,6 +736,17 @@ class EmbeddedClineHost(tk.Frame):
             return
         flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | (SWP_FRAMECHANGED if (force or size_changed) else 0)
         u.SetWindowPos(self._child_hwnd, 0, rx, ry, rw, rh, flags)
+        try:
+            if clipped:
+                rgn = _g32().CreateRectRgn(0, 0, clip_w, rh)
+                if rgn:
+                    u.SetWindowRgn(self._child_hwnd, rgn, True)
+                    self._was_clipped = True
+            elif self._was_clipped:
+                u.SetWindowRgn(self._child_hwnd, 0, True)
+                self._was_clipped = False
+        except Exception:
+            pass
         if not u.IsWindowVisible(self._child_hwnd):
             u.ShowWindow(self._child_hwnd, SW_SHOWNOACTIVATE)
 

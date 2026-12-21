@@ -41,6 +41,9 @@ import hub_skills as hsk  # noqa: E402
 import hub_web_search as hws  # noqa: E402
 import hub_docs_mcp as hdocs  # noqa: E402
 import hub_github as hgh  # noqa: E402
+import hub_remote_ops as hrem  # noqa: E402
+import hub_open_interpreter as hoi  # noqa: E402
+import hub_child_builder as hcb  # noqa: E402
 
 detect_git_and_github_tools = hgh.detect_git_and_github_tools
 get_github_repo_status = hgh.get_repo_status
@@ -49,6 +52,22 @@ sync_workspace_to_github_folder = hgh.sync_workspace_to_github_folder
 init_or_configure_git_repo = hgh.init_or_configure_git_repo
 find_github_desktop_exe = hgh.find_github_desktop_exe
 open_in_github_desktop = hgh.open_in_github_desktop
+test_remote_connectivity = hrem.test_remote_connectivity
+open_remote_session = hrem.open_remote_session
+run_remote_command = hrem.run_remote_command
+register_portable_remote_ops_mcp = hrem.register_portable_remote_ops_mcp
+find_local_open_interpreter = hoi.find_local_open_interpreter
+read_oi_config = hoi.read_oi_config
+set_oi_instance_llm = hoi.set_oi_instance_llm
+probe_oi_workspace = hoi.probe_oi_workspace
+talk_to_open_interpreter = hoi.talk_to_open_interpreter
+register_portable_open_interpreter_mcp = hoi.register_portable_open_interpreter_mcp
+analyze_project_onboarding_needs = hcb.analyze_project_onboarding_needs
+build_app_profile = hcb.build_app_profile
+load_app_profile = hcb.load_app_profile
+get_active_app_profile = hcb.get_active_app_profile
+provision_managed_project_workspace = hcb.provision_managed_project_workspace
+build_child_exe_from_profile = hcb.build_child_exe_from_profile
 
 detect_host_os_label = hdt.detect_host_os_label
 
@@ -1574,6 +1593,106 @@ def get_ollama_model_ctx_meta(base_url: str, model: str = "", timeout: float = 1
     return live_ctx, max_ctx
 
 
+def _model_id_matches(candidate: str, want: str) -> bool:
+    """Case-insensitive model ID match tolerating Ollama ':latest' or GGUF path prefix."""
+    c, w = (candidate or "").strip().lower(), (want or "").strip().lower()
+    if not c or not w:
+        return False
+    if c == w:
+        return True
+    cb = c[:-7] if c.endswith(":latest") else c
+    wb = w[:-7] if w.endswith(":latest") else w
+    return cb == wb or c.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] == w.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
+def _probe_llama_health_loading(origin: str, hdrs: dict[str, str], timeout: float) -> bool:
+    try:
+        ch, rh = _http_json_request(f"{origin}/health", headers=hdrs, timeout=min(timeout, 0.8))
+        return ch == 503 and "loading" in (rh or "").lower()
+    except Exception:
+        return False
+
+
+def _probe_ollama_load_state(origin: str, want: str, hdrs: dict[str, str], timeout: float) -> dict[str, Any]:
+    try:
+        c_ps, r_ps = _http_json_request(f"{origin}/api/ps", headers=hdrs, timeout=timeout)
+        if not (200 <= c_ps < 300 and r_ps.strip()):
+            return {"online": False, "available": False, "state": "unknown", "backend": "ollama"}
+        for m in (json.loads(r_ps).get("models") or []):
+            if isinstance(m, dict) and (_model_id_matches(str(m.get("name") or ""), want) or _model_id_matches(str(m.get("model") or ""), want)):
+                return {"online": True, "available": True, "state": "loaded", "backend": "ollama"}
+        c_t, r_t = _http_json_request(f"{origin}/api/tags", headers=hdrs, timeout=timeout)
+        if 200 <= c_t < 300 and r_t.strip():
+            for m in (json.loads(r_t).get("models") or []):
+                if isinstance(m, dict) and (_model_id_matches(str(m.get("name") or ""), want) or _model_id_matches(str(m.get("model") or ""), want)):
+                    return {"online": True, "available": True, "state": "unloaded", "backend": "ollama"}
+        return {"online": True, "available": False, "state": "unknown", "backend": "ollama"}
+    except Exception:
+        return {"online": False, "available": False, "state": "unknown", "backend": "ollama"}
+
+
+def get_model_load_state(
+    slot: dict | None, model: str = "", *, api_key: str = "", timeout: float = 1.5,
+) -> dict[str, Any]:
+    """Return {online, available, state ('loaded'|'loading'|'unloaded'|'unknown'), backend}."""
+    if not isinstance(slot, dict):
+        return {"online": False, "available": False, "state": "unknown", "backend": "unknown"}
+    tier, prov = str(slot.get("tier") or "Local").strip(), str(slot.get("provider") or "openai").strip().lower()
+    if tier == "Cloud" or prov in ("gemini", "anthropic"):
+        return {"online": True, "available": True, "state": "loaded", "backend": "cloud"}
+    url = str(slot.get("base_url") or "").strip().rstrip("/")
+    want = (model or str(slot.get("model") or "")).strip()
+    parsed = urllib.parse.urlparse(url) if url else None
+    host = (parsed.hostname or "") if parsed else ""
+    if not host or parsed is None:
+        return {"online": False, "available": False, "state": "unknown", "backend": "openai"}
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    origin = f"{parsed.scheme or 'http'}://{host}:{port}"
+    hdrs: dict[str, str] = {"Accept": "application/json"}
+    if api_key and api_key.lower() != "none":
+        hdrs["Authorization"] = f"Bearer {api_key}"
+    if is_ollama_slot(slot):
+        return _probe_ollama_load_state(origin, want, hdrs, timeout)
+
+    models_url = url if url.endswith("/models") else f"{url}/models"
+    try:
+        c_m, r_m = _http_json_request(models_url, headers=hdrs, timeout=timeout)
+        if 200 <= c_m < 300 and r_m.strip():
+            doc_m = json.loads(r_m)
+            items = doc_m.get("data") if isinstance(doc_m, dict) else (doc_m if isinstance(doc_m, list) else [])
+            for item in (items if isinstance(items, list) else []):
+                if not isinstance(item, dict) or not _model_id_matches(str(item.get("id") or item.get("name") or ""), want):
+                    continue
+                sv = str(((item.get("status") or {}).get("value") if isinstance(item.get("status"), dict) else "") or "").strip().lower()
+                if sv in ("loaded", "loading", "unloaded"):
+                    return {"online": True, "available": True, "state": sv, "backend": "llama-server"}
+                st_raw = str(item.get("state") or "").strip().lower()
+                if st_raw in ("loaded", "loading", "unloaded", "not-loaded"):
+                    return {"online": True, "available": True, "state": ("unloaded" if st_raw == "not-loaded" else st_raw), "backend": "lmstudio"}
+                if port == 1234 or "lm studio" in str(slot.get("name") or "").lower():
+                    try:
+                        c0, r0 = _http_json_request(f"{origin}/api/v0/models", headers=hdrs, timeout=min(timeout, 1.0))
+                        if 200 <= c0 < 300 and r0.strip():
+                            for m0 in (json.loads(r0).get("data") or []):
+                                if isinstance(m0, dict) and _model_id_matches(str(m0.get("id") or ""), want):
+                                    s0 = str(m0.get("state") or "").strip().lower()
+                                    if s0 in ("loaded", "loading", "unloaded", "not-loaded"):
+                                        return {"online": True, "available": True, "state": ("unloaded" if s0 == "not-loaded" else s0), "backend": "lmstudio"}
+                    except Exception:
+                        pass
+                if _probe_llama_health_loading(origin, hdrs, timeout):
+                    return {"online": True, "available": True, "state": "loading", "backend": "llama-server"}
+                return {"online": True, "available": True, "state": "unknown", "backend": "openai"}
+            return {"online": True, "available": False, "state": "unknown", "backend": "openai"}
+        if c_m == 503 and "loading" in (r_m or "").lower():
+            return {"online": True, "available": True, "state": "loading", "backend": "llama-server"}
+    except Exception:
+        pass
+    if _probe_llama_health_loading(origin, hdrs, timeout):
+        return {"online": True, "available": True, "state": "loading", "backend": "llama-server"}
+    return {"online": False, "available": False, "state": "unknown", "backend": "openai"}
+
+
 def detect_server_context_window(base_url: str, model: str = "", timeout: float = 1.2) -> int:
     """Detect live context length exposed by Ollama (/api/ps), llama.cpp (/props), or local Jan."""
     url = (base_url or "").strip()
@@ -3029,6 +3148,167 @@ def send_direct_chat_message(
         return True, txt, {"duration_ms": dur_ms, "usage": usage, "provider": prov, "model": model, "web_search": ws_meta}
     except Exception as ex:
         return False, str(ex), {"web_search": ws_meta}
+
+
+def _read_openai_sse_stream(resp, conn, *, eff_to: float, show_thinking: bool, on_chunk=None, cancel_event=None) -> tuple[bool, str]:
+    """Consume an OpenAI SSE HTTPResponse line-by-line, emitting (delta, is_thinking) chunks cleanly."""
+    import socket
+
+    if conn is not None and conn.sock is not None:
+        try:
+            conn.sock.settimeout(1.5)
+        except Exception:
+            pass
+    full_parts: list[str] = []
+    think_parts: list[str] = []
+    in_think = False
+    last_data = time.monotonic()
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "Cancelled by user."
+        try:
+            line = resp.readline()
+        except (socket.timeout, TimeoutError):
+            if time.monotonic() - last_data >= eff_to:
+                return False, f"Timed out after {int(eff_to)}s waiting for model stream."
+            continue
+        if not line:
+            break
+        last_data = time.monotonic()
+        s = line.decode("utf-8", errors="replace").strip()
+        if not s or s.startswith(":") or not s.startswith("data:"):
+            continue
+        data_s = s[5:].strip()
+        if data_s == "[DONE]":
+            break
+        try:
+            obj = json.loads(data_s)
+        except Exception:
+            continue
+        delta = ((obj.get("choices") or [{}])[0].get("delta") or {}) if isinstance(obj.get("choices"), list) and obj["choices"] else {}
+        r_tok = str(delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thought") or "")
+        if r_tok:
+            think_parts.append(r_tok)
+            if show_thinking and on_chunk:
+                on_chunk(r_tok, True)
+        c_tok = str(delta.get("content") or "")
+        if c_tok:
+            if not show_thinking:
+                if "<think>" in c_tok:
+                    in_think = True
+                    c_tok = c_tok.split("<think>", 1)[0]
+                if in_think:
+                    if "</think>" in c_tok:
+                        in_think = False
+                        c_tok = c_tok.split("</think>", 1)[1]
+                    else:
+                        c_tok = ""
+            if c_tok:
+                full_parts.append(c_tok)
+                if on_chunk:
+                    on_chunk(c_tok, False)
+    txt = "".join(full_parts).strip() or "".join(think_parts).strip()
+    return (bool(txt), txt or "Model returned an empty response.")
+
+
+def stream_simple_chat_turn(
+    slot: dict,
+    messages: list[dict[str, str]],
+    *,
+    api_key: str = "",
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    timeout: float = 120.0,
+    cold_load_timeout: float = 480.0,
+    show_thinking: bool = True,
+    on_chunk=None,
+    on_status=None,
+    cancel_event=None,
+    vault_path: Path | None = None,
+    data_dir: Path | None = None,
+) -> tuple[bool, str, dict]:
+    """Stream one simple OpenAI-compatible (or Gemini) chat turn token-by-token via stdlib http.client."""
+    import http.client
+
+    prov = str(slot.get("provider") or "openai").strip().lower()
+    model = str(slot.get("model") or "").strip() or "local-model"
+    base_url = str(slot.get("base_url") or "").strip().rstrip("/")
+    snum = slot.get("slot")
+    eff_key = (api_key or "").strip()
+    if not eff_key:
+        if snum is not None:
+            eff_key = get_llm_slot_api_key(int(snum), prov, vault_path=vault_path)
+        if not eff_key:
+            eff_key = _cline_saved_api_key(prov, data_dir=data_dir)
+    t0 = time.monotonic()
+    if prov == "gemini":
+        if on_status:
+            on_status(f"Chat UI -> Gemini/{model}...")
+        ok_g, txt_g, meta_g = _direct_chat_gemini(model, messages, "", eff_key, int(max_tokens or 4096), timeout, cancel_event=cancel_event)
+        if ok_g and txt_g and on_chunk:
+            on_chunk(txt_g, False)
+        return ok_g, txt_g, meta_g
+    if not base_url:
+        return False, "Base URL is blank — configure it on the LLMs tab.", {}
+
+    load_info = get_model_load_state(slot, model, api_key=eff_key, timeout=1.5)
+    is_cold = bool(
+        str(slot.get("tier") or "Local").strip() != "Cloud"
+        and load_info.get("online")
+        and load_info.get("available")
+        and str(load_info.get("state") or "") in ("unloaded", "loading")
+    )
+    eff_to = max(float(timeout), float(cold_load_timeout)) if is_cold else float(timeout)
+    if on_status:
+        on_status(f"Loading {model} on {slot.get('name') or base_url}..." if is_cold else f"Streaming from {slot.get('name') or prov}/{model}...")
+
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    parsed = urllib.parse.urlparse(endpoint)
+    host, is_https = (parsed.hostname or "127.0.0.1"), (parsed.scheme.lower() == "https")
+    port = parsed.port or (443 if is_https else 80)
+    path = (parsed.path or "/v1/chat/completions") + (f"?{parsed.query}" if parsed.query else "")
+    payload = {
+        "model": model,
+        "messages": [{"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")} for m in messages],
+        "stream": True,
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens or 4096),
+    }
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json", "Content-Length": str(len(raw))}
+    if eff_key and eff_key.lower() != "none":
+        headers["Authorization"] = f"Bearer {eff_key}"
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPSConnection(host, port, timeout=8.0) if is_https else http.client.HTTPConnection(host, port, timeout=8.0)
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(eff_to)
+        conn.request("POST", path, body=raw, headers=headers)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if not (200 <= status < 300):
+            err_raw = resp.read(4096).decode("utf-8", errors="replace").strip()
+            return False, (f"HTTP {status}: {err_raw[:400]}" if err_raw else f"HTTP {status}"), {}
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        if "text/event-stream" not in ctype and "application/json" in ctype:
+            doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+            txt = str(((doc.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+            if not show_thinking:
+                txt = _strip_empty_think_tags(txt)
+            if txt and on_chunk:
+                on_chunk(txt, False)
+            return bool(txt), (txt or "Model returned an empty response."), {"duration_ms": int((time.monotonic() - t0) * 1000), "model": model}
+        ok_s, txt_s = _read_openai_sse_stream(resp, conn, eff_to=eff_to, show_thinking=show_thinking, on_chunk=on_chunk, cancel_event=cancel_event)
+        return ok_s, txt_s, {"duration_ms": int((time.monotonic() - t0) * 1000), "model": model, "provider": prov}
+    except Exception as ex:
+        return False, str(ex), {"duration_ms": int((time.monotonic() - t0) * 1000)}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _sessions_db_path(data_dir: Path | None = None) -> Path:

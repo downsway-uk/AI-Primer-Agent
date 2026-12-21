@@ -1,0 +1,9 @@
+{
+  "title": "Chat UI Toggle Between Cline and Simple Python Chat UI",
+  "item_type": "Enhancement",
+  "status": "Done",
+  "priority": "Medium",
+  "created_at": "2026-12-20",
+  "closed_at": "2026-12-20",
+  "summary": "Enhanced Active Project LLM 'Chat UI' buttons to toggle directly between Embedded Cline and a built-in streaming Simple Python Chat UI with /clear, /exit, and live SSE streaming."
+}

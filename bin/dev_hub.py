@@ -43,6 +43,7 @@ for p in (BIN_DIR, IDE_ROOT / "SysAdmin", _hp.get_sysadmin_bin_dir(), _BUNDLE_RO
         sys.path.insert(0, str(p))
 
 import hub_backend as bk  # noqa: E402
+import hub_chat_ui as chat_ui  # noqa: E402
 import hub_console_setup_ui as setup_ui  # noqa: E402
 import hub_embedded_cline as ecl  # noqa: E402
 import hub_installer as inst  # noqa: E402
@@ -303,7 +304,9 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             pass
         self.withdraw()
-        self.title("AI Primer Agent")
+        self._active_app_profile = bk.get_active_app_profile()
+        app_title = str((self._active_app_profile or {}).get("app_name") or "AI Primer Agent")
+        self.title(app_title)
         self._apply_monochrome_theme()
         self._dpi_scale = max(1.0, self.winfo_fpixels("1i") / 96.0)
         self._start_hidden = start_hidden
@@ -496,6 +499,11 @@ class DevSysAdminHubApp(tk.Tk):
         try:
             bk.register_portable_web_search_mcp(IDE_ROOT)
             bk.register_portable_docs_mcp(IDE_ROOT, data_dir=data_dir)
+            prof = getattr(self, "_active_app_profile", None)
+            if (prof is None) or bool(prof.get("include_remote_access", True)):
+                bk.register_portable_remote_ops_mcp(IDE_ROOT, data_dir=data_dir)
+            if (prof is None) or bool(prof.get("include_open_interpreter", False)):
+                bk.register_portable_open_interpreter_mcp(IDE_ROOT, data_dir=data_dir)
         except Exception:
             pass
         try:
@@ -714,9 +722,19 @@ class DevSysAdminHubApp(tk.Tk):
                     except Exception:
                         pass
                     setattr(self, job_attr, None)
-            if hasattr(self, "cline_embed") and self.cline_embed is not None:
+            for emb_attr in ("cline_embed", "workspace_embed"):
+                emb = getattr(self, emb_attr, None)
+                if emb is not None:
+                    try:
+                        emb.stop()
+                    except Exception:
+                        pass
+            if hasattr(self, "chat_ui_panel") and self.chat_ui_panel is not None:
                 try:
-                    self.cline_embed.stop()
+                    self.chat_ui_panel.stop_stream()
+                    import customtkinter as _ctk
+                    _ctk.ScalingTracker.remove_window(self)
+                    self.chat_ui_panel.destroy()
                 except Exception:
                     pass
             try:
@@ -1254,10 +1272,50 @@ class DevSysAdminHubApp(tk.Tk):
         self._led_rows: dict[str, tuple[tk.Canvas, int, tk.Label]] = {}
         self.console_paned.add(self.ctx_box, minsize=0, height=self._px(112), stretch="never")
 
-        # Pane 2: Embedded Cline Interactive Console (with Direct Chat / Transcript fallback)
+        # Pane 2: Embedded Cline + Optional Side-by-Side Target Workspace Split (with slider & hide/show arrows)
         self.resp_box = ttk.Frame(self.console_paned)
+        self._console_split_mode: str = "cline_only"  # cline_only | split | workspace_only
+        self.split_ctrl_bar = tk.Frame(self.resp_box, bg=UI_HDR_BG, bd=1, relief="groove")
+        self.split_left_arrow_btn = tk.Button(
+            self.split_ctrl_bar, text="\u25c0", command=self._on_split_left_arrow,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=6, pady=0,
+        )
+        self.split_left_arrow_btn.pack(side="left", padx=(4, 4), pady=1)
+        self._bind_hover(self.split_left_arrow_btn, "Hide or restore the Cline window.")
+        self.split_cline_lbl = tk.Label(
+            self.split_ctrl_bar, text="Cline", bg=UI_HDR_BG, fg="#000000",
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        )
+        self.split_cline_lbl.pack(side="left", padx=(0, 8))
+        self.split_right_arrow_btn = tk.Button(
+            self.split_ctrl_bar, text="\u25c0 Workspace", command=self._on_split_right_arrow,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=6, pady=0,
+        )
+        self.split_right_arrow_btn.pack(side="right", padx=(4, 4), pady=1)
+        self._bind_hover(self.split_right_arrow_btn, "Show or hide the Target Workspace window side-by-side with Cline.")
+        self.split_ws_rdp_btn = tk.Button(
+            self.split_ctrl_bar, text="RDP", command=self._launch_active_workspace_rdp,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=6, pady=0,
+        )
+        self.split_ws_rdp_btn.pack(side="right", padx=(4, 0), pady=1)
+        self._bind_hover(self.split_ws_rdp_btn, "Launch native Remote Desktop (mstsc.exe) for the active remote Workspace.")
+        self.split_ws_var = tk.StringVar(value="Workspace: localhost")
+        self.split_ws_lbl = tk.Label(
+            self.split_ctrl_bar, textvariable=self.split_ws_var, bg=UI_HDR_BG, fg="#374151",
+            font=("Segoe UI", 8), anchor="e",
+        )
+        self.split_ws_lbl.pack(side="right", padx=(8, 4))
+
+        self.console_split = tk.PanedWindow(
+            self.resp_box, orient="horizontal", sashwidth=6, sashrelief="raised", bg="#cccccc",
+        )
+        self._cline_min_autoscale_w = self._px(420)
+        self._ws_min_autoscale_w = self._px(380)
         self.cline_embed = ecl.EmbeddedClineHost(
-            self.resp_box,
+            self.console_split,
             command_builder=self._build_embedded_cline_cmd,
             on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
             hover_binder=self._bind_hover,
@@ -1265,17 +1323,55 @@ class DevSysAdminHubApp(tk.Tk):
             root_logs_dir_provider=lambda: IDE_ROOT / "Logs",
             context_provider=self._get_cline_capture_context,
             headless=self._start_hidden,
+            min_autoscale_width=self._cline_min_autoscale_w,
         )
+        self.workspace_embed = ecl.EmbeddedClineHost(
+            self.console_split,
+            command_builder=self._build_embedded_workspace_cmd,
+            on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
+            hover_binder=self._bind_hover,
+            headless=self._start_hidden,
+            min_autoscale_width=self._ws_min_autoscale_w,
+            placeholder_text="Target Workspace terminal (SSH+Bash / PowerShell) will attach here.",
+            enable_capture=False,
+        )
+        self.console_split.add(self.cline_embed, minsize=0, stretch="always")
+        self.console_split.bind("<Configure>", lambda _e: self._sync_split_overlays())
+        self.console_split.bind("<B1-Motion>", lambda _e: self._sync_split_overlays())
+        self.console_split.bind("<ButtonRelease-1>", lambda _e: self._sync_split_overlays())
+
+        # Native pure-Python CustomTkinter Chat UI panel (toggles instantaneously with Embedded Cline UI; zero Edge)
+        self._simple_chat_active: bool = False
+        self._simple_chat_slot: int | None = None
+        self.chat_ui_panel = chat_ui.NativeChatUIFrame(
+            self.resp_box,
+            on_return_to_cline=lambda: self.toggle_simple_chat_ui(None),
+            show_thinking_provider=lambda: bool(self.show_thinking_var.get()) if hasattr(self, "show_thinking_var") else True,
+            on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
+            vault_path=self._vault_path,
+        )
+
         self.chat_out = scrolledtext.ScrolledText(
             self.resp_box, state="disabled", wrap="word", font=("Segoe UI", 10), bg=UI_CARD_BG, fg="#000000",
+            borderwidth=0, highlightthickness=0, padx=10, pady=8,
         )
         self.chat_out.tag_config("user", foreground="#000000", font=("Segoe UI", 10, "bold"))
         self.chat_out.tag_config("cline", foreground="#000000", font=("Segoe UI", 10, "bold"))
+        self.chat_out.tag_config("think", foreground="#475569", font=("Segoe UI", 9, "italic"))
         self.chat_out.tag_config("err", foreground=BRAG_STATUS_FG["red"], font=("Segoe UI", 10, "bold"))
         self.chat_out.tag_config("diag", foreground="#000000", font=("Segoe UI", 10, "bold"))
+        self.chat_out.tag_config("tui_box", foreground="#58a6ff", font=("Consolas", 9, "bold"))
+        self.chat_out.tag_config("tui_meta", foreground="#8b949e", font=("Consolas", 9))
+        self.chat_out.tag_config("tui_user_hdr", foreground="#58a6ff", font=("Consolas", 10, "bold"), spacing1=8)
+        self.chat_out.tag_config("tui_user_body", foreground="#ffffff", background="#161b22", font=("Consolas", 10), lmargin1=14, lmargin2=14, rmargin=10, spacing1=3, spacing3=5)
+        self.chat_out.tag_config("tui_ai_hdr", foreground="#3fb950", font=("Consolas", 10, "bold"), spacing1=8)
+        self.chat_out.tag_config("tui_ai_body", foreground="#e6edf3", font=("Consolas", 10), lmargin1=14, lmargin2=14, rmargin=10)
+        self.chat_out.tag_config("tui_think", foreground="#8b949e", font=("Consolas", 9, "italic"), lmargin1=14, lmargin2=14, rmargin=10)
+        self.chat_out.tag_config("tui_done", foreground="#6e7681", font=("Consolas", 8), lmargin1=14, spacing1=4, spacing3=6)
+        self.chat_out.tag_config("tui_err", foreground="#f85149", font=("Consolas", 10, "bold"), lmargin1=14)
         self.console_paned.add(self.resp_box, minsize=self._px(120), stretch="always")
 
-        # Pane 3: Fixed-Height Live Activity Pane (shown only in non-embedded modes e.g. Direct Chat)
+        # Pane 3: Fixed-Height Live Activity Pane (shown only in non-embedded modes e.g. Direct Chat / Chat UI)
         self.act_bar = tk.Frame(self.console_paned, bg=UI_BAR_BG, bd=1, relief="sunken", padx=6, pady=3)
         self.activity_var = tk.StringVar(value="Idle - Ready")
         w_stop, self.stop_btn = self._make_sq_btn(
@@ -1283,22 +1379,32 @@ class DevSysAdminHubApp(tk.Tk):
             "Disabled: no AI request is running and both Response and Send panels are empty.",
             size=38, state="disabled",
         )
+        self._stop_btn_wrap = w_stop
         self.cancel_clear_btn = self.stop_btn
         w_stop.pack(side="right", anchor="center")
-        tk.Label(self.act_bar, text="Activity:", bg=UI_BAR_BG, fg="#000000", font=("Segoe UI", 9, "bold")).pack(side="left")
-        tk.Label(self.act_bar, textvariable=self.activity_var, bg=UI_BAR_BG, fg="#000000",
-                 font=("Consolas", 9), anchor="w").pack(side="left", fill="both", expand=True, padx=6)
+        self._act_title_lbl = tk.Label(self.act_bar, text="Activity:", bg=UI_BAR_BG, fg="#000000", font=("Segoe UI", 9, "bold"))
+        self._act_title_lbl.pack(side="left")
+        self._act_msg_lbl = tk.Label(self.act_bar, textvariable=self.activity_var, bg=UI_BAR_BG, fg="#000000",
+                                     font=("Consolas", 9), anchor="w")
+        self._act_msg_lbl.pack(side="left", fill="both", expand=True, padx=6)
 
-        # Pane 4: User Input Pane (shown only in non-embedded modes e.g. Direct Chat)
-        self.inp_box = ttk.Frame(self.console_paned, padding=(0, 2, 0, 0))
+        # Pane 4: User Input Pane (shown only in non-embedded modes e.g. Direct Chat / Chat UI)
+        self.inp_box = tk.Frame(self.console_paned, bg=UI_BG, padx=2, pady=2)
         w_send, self.send_btn = self._make_sq_btn(
             self.inp_box, "Send", self._send_chat,
             "Send your instruction to the active AI agent (Enter; Shift+Enter for newline; enabled only when ready and input is non-empty).",
             size=72, state="disabled",
         )
+        self._send_btn_wrap = w_send
         w_send.pack(side="right", anchor="center")
-        self.chat_in = tk.Text(self.inp_box, height=4, wrap="word", font=("Segoe UI", 10), bg="#ffffff", fg="#000000", insertbackground="#000000")
-        self.chat_in.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        self._chat_in_frame = tk.Frame(self.inp_box, bg=UI_BG, bd=0, highlightthickness=0)
+        self._chat_in_frame.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        self._chat_prompt_lbl = tk.Label(
+            self._chat_in_frame, text="\u276f", bg="#0d1117", fg="#58a6ff",
+            font=("Consolas", 11, "bold"), anchor="n", padx=8, pady=6,
+        )
+        self.chat_in = tk.Text(self._chat_in_frame, height=4, wrap="word", font=("Segoe UI", 10), bg="#ffffff", fg="#000000", insertbackground="#000000")
+        self.chat_in.pack(side="left", fill="both", expand=True)
         self.chat_in.bind("<Return>", self._on_chat_in_return)
         self.chat_in.bind("<KP_Enter>", self._on_chat_in_return)
         self.chat_in.bind("<KeyRelease>", self._on_input_change)
@@ -1525,6 +1631,7 @@ class DevSysAdminHubApp(tk.Tk):
                 on_confirm_switch=self._confirm_auto_router_switch,
                 is_auto_select_provider=lambda: bool(self._llm_auto_var.get()),
                 on_confirm_loop_stop=self._confirm_thinking_loop_stop,
+                on_chat_ui_exit=lambda: self._q.put(("chat_ui_exit", None)),
             )
         except Exception:
             self._auto_router = None
@@ -1801,6 +1908,8 @@ class DevSysAdminHubApp(tk.Tk):
             llm_s = self._format_active_llm_summary()
             if self.ctx_active_llm_var.get() != llm_s:
                 self.ctx_active_llm_var.set(llm_s)
+        if hasattr(self, "_refresh_split_bar_state"):
+            self._refresh_split_bar_state()
 
     def _update_thinking_progress(self, info: dict) -> None:
         phase = str((info or {}).get("phase") or "done")
@@ -1820,7 +1929,7 @@ class DevSysAdminHubApp(tk.Tk):
                     self.thinking_progress_lbl.configure(bg=UI_BG, fg="#0c2d57")
                 except tk.TclError:
                     pass
-            if prev_phase in ("thinking", "responding") and hasattr(self, "cline_embed"):
+            if prev_phase in ("loading", "thinking", "responding") and hasattr(self, "cline_embed"):
                 self.cline_embed.flush_active_screen_log()
                 try:
                     self._snapshot_active_task_cline_session()
@@ -1829,6 +1938,19 @@ class DevSysAdminHubApp(tk.Tk):
             return
         if prev_phase == "done" and hasattr(self, "cline_embed"):
             self.cline_embed.trigger_capture_session(reason="turn_start")
+        if phase == "loading":
+            el_s = max(0, int(round(float(info.get("elapsed_s") or 0.0))))
+            mdl_lbl = str(info.get("model") or "").strip()
+            short_m = (mdl_lbl[:24] + "...") if len(mdl_lbl) > 27 else mdl_lbl
+            if hasattr(self, "thinking_progress_var"):
+                self.thinking_progress_var.set(
+                    f"Loading {short_m}... ({el_s}s)" if short_m else f"Loading model... ({el_s}s)"
+                )
+            if hasattr(self, "thinking_progress_lbl"):
+                self.thinking_progress_lbl.configure(bg="#fef3c7", fg="#92400e")
+            if getattr(self, "_thinking_pulse_job", None) is None:
+                self._tick_thinking_pulse()
+            return
         if phase == "responding":
             if getattr(self, "_thinking_pulse_job", None) is not None:
                 try:
@@ -1852,15 +1974,22 @@ class DevSysAdminHubApp(tk.Tk):
 
     def _tick_thinking_pulse(self) -> None:
         self._thinking_pulse_job = None
-        if str(self._thinking_state.get("phase") or "done") != "thinking":
+        cur_phase = str(self._thinking_state.get("phase") or "done")
+        if cur_phase not in ("loading", "thinking"):
             return
         self._thinking_pulse_on = not self._thinking_pulse_on
         if hasattr(self, "thinking_progress_lbl"):
             try:
-                self.thinking_progress_lbl.configure(
-                    bg="#dbeafe",
-                    fg=("#0c2d57" if self._thinking_pulse_on else "#1e40af"),
-                )
+                if cur_phase == "loading":
+                    self.thinking_progress_lbl.configure(
+                        bg="#fef3c7",
+                        fg=("#92400e" if self._thinking_pulse_on else "#b45309"),
+                    )
+                else:
+                    self.thinking_progress_lbl.configure(
+                        bg="#dbeafe",
+                        fg=("#0c2d57" if self._thinking_pulse_on else "#1e40af"),
+                    )
             except tk.TclError:
                 pass
         try:
@@ -1926,6 +2055,126 @@ class DevSysAdminHubApp(tk.Tk):
         if conv_id:
             args.extend(["--id", conv_id])
         return args
+
+    def _build_embedded_workspace_cmd(self, cwd: str, _conv_id: str | None = None) -> list[str] | None:
+        """Build embedded target Workspace terminal command (local PowerShell/Bash, WinRM PowerShell, or SSH+Bash)."""
+        info = self._resolve_scoped_workspace_info()
+        ws = info.get("ws") or {}
+        host = str(ws.get("host") or "127.0.0.1").strip()
+        proto = str(ws.get("protocol") or "local").strip().lower()
+        os_t = str(ws.get("os_type") or "").strip()
+        port = bk.hrem.resolve_port(proto, ws.get("port"))
+        work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(IDE_ROOT)
+        if bk.hrem.is_localhost(host) or proto == "local":
+            if sys.platform == "win32":
+                safe_d = work_dir.replace("'", "''")
+                return ["powershell.exe", "-NoProfile", "-NoExit", "-Command", f"Set-Location -LiteralPath '{safe_d}'"]
+            return ["bash"]
+        if proto in ("winrm", "winrm-https", "powershell") or (bk.hrem.is_windows_os(os_t) and proto not in ("ssh", "ssh-dpapi", "ssh-key")):
+            safe_h = host.replace("'", "''")
+            ps_cmd = f"Enter-PSSession -ComputerName '{safe_h}'"
+            if port and port not in (5985, 5986):
+                ps_cmd += f" -Port {port}"
+            if proto == "winrm-https" or port == 5986:
+                ps_cmd += " -UseSSL"
+            return ["powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_cmd]
+        ssh_exe = bk.hrem.find_ssh_exe(IDE_ROOT)
+        args = [ssh_exe, "-o", "ConnectTimeout=10"]
+        if port and port != 22:
+            args.extend(["-p", str(port)])
+        args.append(host)
+        return args
+
+    def _sync_split_overlays(self) -> None:
+        for emb_attr in ("cline_embed", "workspace_embed"):
+            emb = getattr(self, emb_attr, None)
+            if emb is not None:
+                try:
+                    emb._sync_overlay(force=True)
+                except Exception:
+                    pass
+
+    def _refresh_split_bar_state(self) -> None:
+        if not hasattr(self, "split_ws_var"):
+            return
+        info = self._resolve_scoped_workspace_info()
+        ws = info.get("ws") or {}
+        ws_name = str(ws.get("name") or "localhost").strip()
+        host = str(ws.get("host") or "127.0.0.1").strip()
+        os_t = str(ws.get("os_type") or "").strip()
+        lbl = f"Workspace: {ws_name} ({host})" if host else f"Workspace: {ws_name}"
+        if self.split_ws_var.get() != lbl:
+            self.split_ws_var.set(lbl)
+        is_rdp_ok = (not bk.hrem.is_localhost(host)) and ("network" not in os_t.lower())
+        if hasattr(self, "split_ws_rdp_btn") and self.split_ws_rdp_btn.winfo_exists():
+            try:
+                self._set_btn_state(
+                    self.split_ws_rdp_btn, "normal" if is_rdp_ok else "disabled",
+                    tip=(f"Launch Remote Desktop (mstsc.exe) for {host}." if is_rdp_ok else "RDP is available for remote GUI computers."),
+                )
+            except Exception:
+                pass
+        m = getattr(self, "_console_split_mode", "cline_only")
+        try:
+            if hasattr(self, "split_left_arrow_btn") and self.split_left_arrow_btn.winfo_exists():
+                self.split_left_arrow_btn.configure(text=("\u25b6 Cline" if m == "workspace_only" else "\u25c0"))
+            if hasattr(self, "split_right_arrow_btn") and self.split_right_arrow_btn.winfo_exists():
+                self.split_right_arrow_btn.configure(text=("\u25c0 Workspace" if m == "cline_only" else ("\u25b6" if m == "split" else "\u25c0 Split")))
+        except tk.TclError:
+            pass
+
+    def _launch_active_workspace_rdp(self) -> tuple[bool, str]:
+        info = self._resolve_scoped_workspace_info()
+        ws = info.get("ws") or {}
+        ok, msg = bk.open_remote_session(
+            str(ws.get("host") or ""), os_type=str(ws.get("os_type") or ""),
+            protocol="rdp", port=ws.get("port") or 3389, kind="rdp", app_root=IDE_ROOT,
+        )
+        if hasattr(self, "activity_var"):
+            self.activity_var.set(msg)
+        return ok, msg
+
+    def set_console_split_mode(self, mode: str, *, launch_workspace: bool = True) -> str:
+        """Switch Console split between 'cline_only', 'split' (side-by-side with slider), and 'workspace_only'."""
+        m = mode if mode in ("cline_only", "split", "workspace_only") else "cline_only"
+        self._console_split_mode = m
+        if not hasattr(self, "console_split"):
+            return m
+        for p in list(self.console_split.panes()):
+            try:
+                self.console_split.forget(p)
+            except tk.TclError:
+                pass
+        if m in ("cline_only", "split"):
+            self.console_split.add(self.cline_embed, minsize=0, stretch="always")
+        if m in ("split", "workspace_only"):
+            self.console_split.add(self.workspace_embed, minsize=0, stretch="always")
+            if launch_workspace and not self._start_hidden:
+                self.workspace_embed.start(self.topic_dir_var.get().strip() or str(IDE_ROOT), None)
+        if m == "split":
+            def _place_mid() -> None:
+                try:
+                    tot_w = int(self.console_split.winfo_width())
+                    if tot_w > 120:
+                        self.console_split.sash_place(0, int(tot_w * 0.55), 0)
+                    self._sync_split_overlays()
+                except Exception:
+                    pass
+            try:
+                self.after_idle(_place_mid)
+            except tk.TclError:
+                pass
+        self._refresh_split_bar_state()
+        self._sync_split_overlays()
+        return m
+
+    def _on_split_left_arrow(self) -> None:
+        m = getattr(self, "_console_split_mode", "cline_only")
+        self.set_console_split_mode("split" if m == "workspace_only" else "workspace_only")
+
+    def _on_split_right_arrow(self) -> None:
+        m = getattr(self, "_console_split_mode", "cline_only")
+        self.set_console_split_mode("cline_only" if m == "split" else "split")
 
     def _pro_fetch_models_adapter(self, provider: str, base_url: str, api_key: str = "", *, timeout: float = 4.0) -> tuple[bool, list[str], str]:
         slot = {"slot": 1, "provider": (provider or "openai").strip().lower(), "base_url": (base_url or "").strip(), "name": "Console Setup"}
@@ -2431,7 +2680,11 @@ class DevSysAdminHubApp(tk.Tk):
                 self._cline_gate_frame.destroy()
             except Exception:
                 pass
-        self.cline_embed.pack_forget()
+        if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
+            self.split_ctrl_bar.pack_forget()
+        if hasattr(self, "console_split") and self.console_split.winfo_manager():
+            self.console_split.pack_forget()
+        self._sync_split_overlays()
         self.chat_out.pack_forget()
         form = setup_ui.SharedConsoleSetupForm(
             self.resp_box,
@@ -2522,24 +2775,63 @@ class DevSysAdminHubApp(tk.Tk):
             except Exception:
                 pass
             self._cline_gate_frame = None
-        use_embed = (self.agent_var.get() == "Cline") and (not self._console_show_transcript)
+        is_chat_ui = bool(getattr(self, "_simple_chat_active", False))
+        use_embed = (self.agent_var.get() == "Cline") and (not self._console_show_transcript) and (not is_chat_ui)
         panes = self._pane_names() if hasattr(self, "console_paned") else []
-        if use_embed:
+        if is_chat_ui:
+            if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
+                self.split_ctrl_bar.pack_forget()
+            if hasattr(self, "console_split") and self.console_split.winfo_manager():
+                self.console_split.pack_forget()
             if self.chat_out.winfo_manager():
                 self.chat_out.pack_forget()
             if hasattr(self, "act_bar") and str(self.act_bar) in panes:
                 self.console_paned.forget(self.act_bar)
             if hasattr(self, "inp_box") and str(self.inp_box) in panes:
                 self.console_paned.forget(self.inp_box)
-            if not self.cline_embed.winfo_manager():
-                self.cline_embed.pack(fill="both", expand=True)
+            if hasattr(self, "cline_embed") and self.cline_embed is not None:
+                try:
+                    self.cline_embed.set_visible(False)
+                except Exception:
+                    pass
+            if hasattr(self, "workspace_embed") and self.workspace_embed is not None:
+                try:
+                    self.workspace_embed.set_visible(False)
+                except Exception:
+                    pass
+            if hasattr(self, "chat_ui_panel") and not self.chat_ui_panel.winfo_manager():
+                self.chat_ui_panel.pack(fill="both", expand=True)
+        elif use_embed:
+            if hasattr(self, "chat_ui_panel") and self.chat_ui_panel.winfo_manager():
+                self.chat_ui_panel.pack_forget()
+            if self.chat_out.winfo_manager():
+                self.chat_out.pack_forget()
+            if hasattr(self, "act_bar") and str(self.act_bar) in panes:
+                self.console_paned.forget(self.act_bar)
+            if hasattr(self, "inp_box") and str(self.inp_box) in panes:
+                self.console_paned.forget(self.inp_box)
+            if hasattr(self, "split_ctrl_bar") and not self.split_ctrl_bar.winfo_manager():
+                self.split_ctrl_bar.pack(fill="x")
+            if hasattr(self, "console_split") and not self.console_split.winfo_manager():
+                self.console_split.pack(fill="both", expand=True)
             if launch_cline and not self._start_hidden:
                 self.cline_embed.start(self.topic_dir_var.get().strip() or str(IDE_ROOT), self._conv_id)
-            self.cline_embed._sync_overlay(force=True)
+            if hasattr(self, "cline_embed") and self.cline_embed is not None:
+                try:
+                    self.cline_embed.set_visible(True)
+                except Exception:
+                    pass
+            self._refresh_split_bar_state()
+            self._sync_split_overlays()
         else:
-            if self.cline_embed.winfo_manager():
-                self.cline_embed.pack_forget()
-            self.cline_embed._sync_overlay(force=True)
+            if hasattr(self, "chat_ui_panel") and self.chat_ui_panel.winfo_manager():
+                self.chat_ui_panel.pack_forget()
+            if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
+                self.split_ctrl_bar.pack_forget()
+            if hasattr(self, "console_split") and self.console_split.winfo_manager():
+                self.console_split.pack_forget()
+            self._sync_split_overlays()
+            self._apply_chat_ui_theme(False)
             if not self.chat_out.winfo_manager():
                 self.chat_out.pack(fill="both", expand=True)
             if hasattr(self, "act_bar") and str(self.act_bar) not in panes:
@@ -2575,8 +2867,7 @@ class DevSysAdminHubApp(tk.Tk):
             self._top_panels_hidden = False
             self.toggle_panels_btn.configure(text="\u25b2")
             self._hover_tips[self.toggle_panels_btn] = "Collapse the Active Workspace panel."
-        if hasattr(self, "cline_embed") and self.cline_embed is not None:
-            self.after_idle(lambda: self.cline_embed._sync_overlay(force=True))
+        self.after_idle(self._sync_split_overlays)
 
     def _activity_sash_indices(self) -> tuple[int, int] | None:
         panes = self._pane_names()
@@ -4207,6 +4498,11 @@ class DevSysAdminHubApp(tk.Tk):
                 self.cline_embed.set_visible(False)
             except Exception:
                 pass
+        if hasattr(self, "workspace_embed") and self.workspace_embed is not None:
+            try:
+                self.workspace_embed.set_visible(False)
+            except Exception:
+                pass
         self.console_paned.pack_forget()
         self._console_inline_host.pack(fill="both", expand=True)
         panel.pack(fill="both", expand=True)
@@ -4224,11 +4520,7 @@ class DevSysAdminHubApp(tk.Tk):
         self._console_active_inline = None
         self._console_inline_host.pack_forget()
         self.console_paned.pack(fill="both", expand=True)
-        if hasattr(self, "cline_embed") and self.cline_embed is not None:
-            try:
-                self.cline_embed._sync_overlay(force=True)
-            except Exception:
-                pass
+        self._sync_split_overlays()
         self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
 
 
@@ -4527,6 +4819,30 @@ class DevSysAdminHubApp(tk.Tk):
             move_reference_docs=bool(res.get("move_reference_docs", False)),
         )
         self._attach_project_wizard_targets(res, pname, add_active_folders=False)
+        # Provision managed workspace under Projects\<Project Name>\ + app_profile.json + discovered skills
+        if not self._start_hidden or getattr(self, "_projects_root_override", None) is not None:
+            try:
+                prov = bk.provision_managed_project_workspace(
+                    pname, res["platform"], res["project_dir"],
+                    projects_root=getattr(self, "_projects_root_override", None),
+                    extra_project_types=extra_plats,
+                    include_remote_access=bool(res.get("include_remote_access", True)),
+                    include_local_llm=bool(res.get("include_local_llm", False)),
+                    include_open_interpreter=bool(res.get("include_open_interpreter", False)),
+                    description=res.get("description", ""),
+                )
+                self._last_provisioned_project = prov
+                if bool(res.get("create_child_exe", False)) and not self._start_hidden and prov.get("profile_path"):
+                    self.activity_var.set(f"Building stripped Child .exe for '{pname}' in background...")
+
+                    def _bg_child(pp: str = str(prov["profile_path"]), od: str = str(res["project_dir"])) -> None:
+                        bres = bk.build_child_exe_from_profile(pp, output_dir=od, app_root=IDE_ROOT)
+                        msg_b = f"Child .exe built in {od}." if bres.get("ok") else f"Child .exe build failed: {bres.get('error') or bres.get('stderr', '')[:120]}"
+                        self.after(0, lambda m=msg_b: self.activity_var.set(m))
+
+                    threading.Thread(target=_bg_child, daemon=True).start()
+            except Exception:
+                pass
         self._sync_active_skills_and_targets(sync_workspace=True)
         self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
 
@@ -4947,18 +5263,31 @@ class DevSysAdminHubApp(tk.Tk):
             except ValueError:
                 snum_k = 0
             if snum_k:
+                is_active_chat = bool(getattr(self, "_simple_chat_active", False) and getattr(self, "_simple_chat_slot", None) == snum_k)
                 link_lbl = tk.Label(
-                    row, text="Chat UI \u2197", bg="#e8f0fe", fg="#1d4ed8",
-                    font=("Segoe UI", 8, "bold", "underline"), cursor="hand2",
-                    padx=7, pady=1, highlightthickness=1, highlightbackground="#93c5fd",
+                    row,
+                    text=("Cline UI" if is_active_chat else "Chat UI"),
+                    bg=("#1d4ed8" if is_active_chat else "#e8f0fe"),
+                    fg=("#ffffff" if is_active_chat else "#1d4ed8"),
+                    font=("Segoe UI", 8, "bold"),
+                    cursor="hand2",
+                    padx=7, pady=1, highlightthickness=1,
+                    highlightbackground=("#1e40af" if is_active_chat else "#93c5fd"),
                 )
+                link_lbl._slot_num = snum_k  # type: ignore[attr-defined]
                 link_lbl._chat_url = (chat_url or "").strip()  # type: ignore[attr-defined]
-                link_lbl.bind("<Button-1>", lambda _e, lw=link_lbl: self._open_chat_url(getattr(lw, "_chat_url", "")))
-                link_lbl.bind("<Enter>", lambda _e, lw=link_lbl: lw.configure(bg="#dbeafe", fg="#1e40af"), add="+")
-                link_lbl.bind("<Leave>", lambda _e, lw=link_lbl: lw.configure(bg="#e8f0fe", fg="#1d4ed8"), add="+")
-                if link_lbl._chat_url:
+                link_lbl.bind("<Button-1>", lambda _e, sn=snum_k: self.toggle_simple_chat_ui(sn))
+                link_lbl.bind("<Enter>", lambda _e, lw=link_lbl, sn=snum_k: self._style_llm_chat_pill(lw, sn, hover=True), add="+")
+                link_lbl.bind("<Leave>", lambda _e, lw=link_lbl, sn=snum_k: self._style_llm_chat_pill(lw, sn, hover=False), add="+")
+                slot_obj_k = next((x for x in self._llm_slots if int(x.get("slot") or 0) == snum_k), None)
+                if slot_obj_k is not None and self._is_llm_chat_toggle_visible(snum_k, slot_obj_k):
                     link_lbl.pack(side="right", padx=(6, 4))
-                    self._bind_hover(link_lbl, f"Open Chat UI in browser: {link_lbl._chat_url}")
+                    self._bind_hover(
+                        link_lbl,
+                        "Toggle back to Embedded Cline console"
+                        if is_active_chat
+                        else f"Toggle to Simple Python Chat UI connected to LLM {snum_k}",
+                    )
                 self._console_llm_chat_links[snum_k] = link_lbl
                 self._folder_row_widgets.append(link_lbl)
         if end_badge is not None:
@@ -5144,39 +5473,171 @@ class DevSysAdminHubApp(tk.Tk):
         return {"col": "gray", "row_txt": row_txt, "tip_txt": tip_txt, "active": False, "muted": True, "is_on": is_on, "is_off": is_off, "hmode": hmode}
 
     def _effective_console_chat_url(self, slot_num: int, slot: dict) -> str:
-        """Return Chat UI URL only when the LLM slot is enabled, online, and not starting/stopping."""
-        snum = int(slot_num)
-        if not bool(slot.get("enabled", 1)):
-            return ""
-        if self._is_local_llm_slot(snum) and getattr(self, "_local_llm_toggle_busy", "") in ("starting", "stopping"):
-            return ""
-        if self._llm_slot_health_mode(snum) != "online":
+        """Return external browser Web UI URL only when the LLM slot is enabled, online, and not starting/stopping."""
+        if not self._is_llm_chat_toggle_visible(slot_num, slot):
             return ""
         return bk.resolve_llm_chat_url(slot, probe_webui=False)
 
+    def _is_llm_chat_toggle_visible(self, slot_num: int, slot: dict) -> bool:
+        """Show the in-app 'Chat UI' <-> 'Cline' toggle pill for any enabled, online LLM slot."""
+        snum = int(slot_num)
+        if not bool(slot.get("enabled", 1)):
+            return False
+        if self._is_local_llm_slot(snum) and getattr(self, "_local_llm_toggle_busy", "") in ("starting", "stopping"):
+            return False
+        return self._llm_slot_health_mode(snum) == "online"
+
+    def _style_llm_chat_pill(self, lw: tk.Label, slot_num: int, *, hover: bool = False) -> None:
+        is_act = bool(getattr(self, "_simple_chat_active", False) and getattr(self, "_simple_chat_slot", None) == int(slot_num))
+        try:
+            if is_act:
+                lw.configure(text="Cline UI", bg=("#1e40af" if hover else "#1d4ed8"), fg="#ffffff", highlightbackground="#1e40af")
+            else:
+                lw.configure(text="Chat UI", bg=("#dbeafe" if hover else "#e8f0fe"), fg=("#1e40af" if hover else "#1d4ed8"), highlightbackground="#93c5fd")
+        except tk.TclError:
+            pass
+
     def _sync_llm_chat_link(self, slot_num: int, slot: dict) -> None:
-        """Show, hide, or update an Active Project LLM row's clickable Chat UI hyperlink in-place (zero flicker)."""
+        """Show, hide, or update an Active Project LLM row's 'Chat UI' <-> 'Cline' toggle pill in-place."""
         snum = int(slot_num)
         clw = getattr(self, "_console_llm_chat_links", {}).get(snum)
         if clw is None:
             return
-        new_cu = self._effective_console_chat_url(snum, slot)
-        if getattr(clw, "_chat_url", "") == new_cu and bool(clw.winfo_manager()) == bool(new_cu):
-            return
-        clw._chat_url = new_cu  # type: ignore[attr-defined]
+        vis = self._is_llm_chat_toggle_visible(snum, slot)
+        clw._chat_url = bk.resolve_llm_chat_url(slot, probe_webui=False) if vis else ""  # type: ignore[attr-defined]
+        is_act = bool(getattr(self, "_simple_chat_active", False) and getattr(self, "_simple_chat_slot", None) == snum)
         row_lbl = self._led_rows.get(f"llm_{snum}", (None, None, None))[2]
         try:
-            if new_cu:
+            if vis:
                 if not clw.winfo_manager():
                     pack_kw: dict = {"side": "right", "padx": (6, 4)}
                     if row_lbl is not None and row_lbl.winfo_exists():
                         pack_kw["before"] = row_lbl
                     clw.pack(**pack_kw)
-                self._bind_hover(clw, f"Open Chat UI in browser: {new_cu}")
-            elif clw.winfo_manager():
-                clw.pack_forget()
+                self._style_llm_chat_pill(clw, snum, hover=False)
+                self._bind_hover(
+                    clw,
+                    "Toggle back to Embedded Cline console"
+                    if is_act
+                    else f"Toggle to Simple Python Chat UI connected to LLM {snum}",
+                )
+            else:
+                if clw.winfo_manager():
+                    clw.pack_forget()
+                if is_act:
+                    self.toggle_simple_chat_ui(None)
         except tk.TclError:
             pass
+
+    def _sync_all_llm_chat_pills(self) -> None:
+        for s in list(getattr(self, "_llm_slots", []) or []):
+            try:
+                self._sync_llm_chat_link(int(s.get("slot") or 0), s)
+            except Exception:
+                pass
+
+    def _apply_chat_ui_theme(self, dark_cline: bool) -> None:
+        """Apply Cline's dark TUI theme to Chat UI panels (or restore light theme for standard transcripts)."""
+        try:
+            if dark_cline:
+                self.chat_out.configure(
+                    bg="#0d1117", fg="#e6edf3", insertbackground="#58a6ff",
+                    selectbackground="#264f78", selectforeground="#ffffff",
+                    font=("Consolas", 10),
+                )
+                self.act_bar.configure(bg="#161b22", bd=0, relief="flat", highlightthickness=1, highlightbackground="#30363d")
+                self._act_title_lbl.configure(text="\u25cf", bg="#161b22", fg="#3fb950", font=("Consolas", 9, "bold"))
+                self._act_msg_lbl.configure(bg="#161b22", fg="#8b949e", font=("Consolas", 9))
+                self._stop_btn_wrap.configure(bg="#161b22")
+                self.inp_box.configure(bg="#161b22", padx=6, pady=6)
+                self._send_btn_wrap.configure(bg="#161b22")
+                self._chat_in_frame.configure(bg="#0d1117", highlightthickness=1, highlightbackground="#30363d", highlightcolor="#58a6ff")
+                if not self._chat_prompt_lbl.winfo_manager():
+                    self._chat_prompt_lbl.pack(side="left", fill="y", before=self.chat_in)
+                self.chat_in.configure(
+                    bg="#0d1117", fg="#e6edf3", insertbackground="#58a6ff",
+                    selectbackground="#264f78", selectforeground="#ffffff",
+                    font=("Consolas", 10), bd=0, highlightthickness=0, padx=2, pady=6,
+                )
+            else:
+                self.chat_out.configure(
+                    bg=UI_CARD_BG, fg="#000000", insertbackground="#000000",
+                    font=("Segoe UI", 10),
+                )
+                self.act_bar.configure(bg=UI_BAR_BG, bd=1, relief="sunken", highlightthickness=0)
+                self._act_title_lbl.configure(text="Activity:", bg=UI_BAR_BG, fg="#000000", font=("Segoe UI", 9, "bold"))
+                self._act_msg_lbl.configure(bg=UI_BAR_BG, fg="#000000", font=("Consolas", 9))
+                self._stop_btn_wrap.configure(bg=UI_BG)
+                self.inp_box.configure(bg=UI_BG, padx=2, pady=2)
+                self._send_btn_wrap.configure(bg=UI_BG)
+                self._chat_in_frame.configure(bg=UI_BG, highlightthickness=0)
+                if self._chat_prompt_lbl.winfo_manager():
+                    self._chat_prompt_lbl.pack_forget()
+                self.chat_in.configure(
+                    bg="#ffffff", fg="#000000", insertbackground="#000000",
+                    font=("Segoe UI", 10), bd=1, highlightthickness=0, padx=2, pady=2,
+                )
+        except tk.TclError:
+            pass
+
+    def _reset_simple_chat_view(self, *, cleared: bool = False) -> None:
+        """Reset Simple Python Chat UI history & render the Cline-style dark TUI banner."""
+        self._simple_chat_messages = []
+        self._simple_chat_in_think = False
+        snum = self._simple_chat_slot
+        slot = next((x for x in self._llm_slots if int(x.get("slot") or 0) == int(snum or 0)), None)
+        if slot is not None:
+            mdl = str(slot.get("model") or "").strip() or "local-model"
+            hdr_top = f"\u256d\u2500 Chat UI \u00b7 LLM {slot['slot']} [{slot.get('tier', 'Local')}] \u00b7 {slot.get('name', '')} ({mdl}) "
+            ep = str(slot.get("base_url") or "").strip() or str(slot.get("provider") or "Cloud")
+        else:
+            hdr_top = "\u256d\u2500 Chat UI \u00b7 Active LLM "
+            ep = ""
+        rule_w = max(8, 76 - len(hdr_top))
+        try:
+            self.chat_out.configure(state="normal")
+            self.chat_out.delete("1.0", "end")
+            self.chat_out.insert("end", f"{hdr_top}{'\u2500' * rule_w}\n", "tui_box")
+            if ep:
+                self.chat_out.insert("end", f"\u2502  Endpoint: {ep}\n", "tui_meta")
+            self.chat_out.insert("end", "\u2502  Commands: /clear reset history  \u00b7  /exit return to Cline  \u00b7  Enter send\n", "tui_meta")
+            self.chat_out.insert("end", f"\u2570{'\u2500' * 76}\n", "tui_box")
+            if cleared:
+                self.chat_out.insert("end", "\n  [Conversation history cleared]\n", "tui_meta")
+            self.chat_out.configure(state="disabled")
+            self.chat_out.see("end")
+        except tk.TclError:
+            pass
+        if cleared and hasattr(self, "activity_var"):
+            self.activity_var.set("Chat UI \u2014 Conversation history cleared.")
+
+    def toggle_simple_chat_ui(self, slot_num: int | None = None) -> bool:
+        """Toggle Console instantaneously between Embedded Cline UI and Native Python Chat UI (CustomTkinter)."""
+        if slot_num is None or (self._simple_chat_active and self._simple_chat_slot == int(slot_num)):
+            self._simple_chat_active = False
+            self._simple_chat_slot = None
+            self._sync_console_view_mode(launch_cline=True)
+            self._sync_all_llm_chat_pills()
+            self._update_send_state(set_activity=False)
+            if hasattr(self, "activity_var"):
+                self.activity_var.set("Switched back to Embedded Cline UI.")
+            return False
+
+        snum = int(slot_num)
+        slot = next((x for x in self._llm_slots if int(x.get("slot") or 0) == snum), None)
+        if slot is None:
+            return False
+        self._simple_chat_active = True
+        self._simple_chat_slot = snum
+        self.chat_ui_panel.set_slot(slot)
+        self._sync_console_view_mode(launch_cline=False)
+        self._sync_all_llm_chat_pills()
+        if not self._start_hidden:
+            self.chat_ui_panel.focus_input()
+        mdl = str(slot.get("model") or "").strip() or "local-model"
+        if hasattr(self, "activity_var"):
+            self.activity_var.set(f"Chat UI connected to LLM {snum} ({mdl}).")
+        return True
 
     def set_context_list_mode(self, mode: str) -> None:
         """Toggle Active Project list pane between 'llms' (LLM Servers/Models) and 'tasks' (Project Tasks)."""
@@ -5333,7 +5794,7 @@ class DevSysAdminHubApp(tk.Tk):
     ) -> dict:
         """Load/resume a Task in Embedded Cline together with its own stored Cline session history."""
         phase = str(getattr(self, "_thinking_state", {}).get("phase") or "done")
-        if confirm_if_busy and phase in ("thinking", "responding") and not self._start_hidden:
+        if confirm_if_busy and phase in ("loading", "thinking", "responding") and not self._start_hidden:
             ok_sw = messagebox.askyesno(
                 "Switch Active Task?",
                 "Cline is currently processing a turn.\n\nStop the current turn and switch to this Task?",
@@ -5788,6 +6249,11 @@ class DevSysAdminHubApp(tk.Tk):
         if busy:
             self._stop_chat()
             return
+        if getattr(self, "_simple_chat_active", False):
+            self._reset_simple_chat_view(cleared=True)
+            self._set_chat_in_text("")
+            self._update_send_state(set_activity=False)
+            return
         self._reset_console_transcript("Idle - Cleared Response and Send panels")
         self._set_chat_in_text("")
         self._update_send_state(set_activity=False)
@@ -5826,6 +6292,17 @@ class DevSysAdminHubApp(tk.Tk):
 
         if busy:
             self._set_btn_state(self.send_btn, "disabled", tip="Disabled while an AI request is running.")
+            self._sync_cancel_clear_btn()
+            return
+
+        if getattr(self, "_simple_chat_active", False):
+            if str(self.chat_in.cget("state")) != "normal":
+                self.chat_in.configure(state="normal", bg="#0d1117", fg="#e6edf3")
+            has_txt = bool(self.chat_in.get("1.0", "end").strip())
+            self._set_btn_state(
+                self.send_btn, ("normal" if has_txt else "disabled"),
+                tip=("Send message to Chat UI (Enter; /clear; /exit)." if has_txt else "Disabled: type a message, /clear, or /exit."),
+            )
             self._sync_cancel_clear_btn()
             return
 
@@ -6126,6 +6603,68 @@ class DevSysAdminHubApp(tk.Tk):
 
         threading.Thread(target=direct_worker, daemon=True).start()
 
+    def _send_simple_chat(self, prompt: str) -> None:
+        """Handle Simple Python Chat UI turn (/exit, /clear, or live streaming OpenAI/Gemini completion)."""
+        cmd_low = prompt.strip().lower()
+        self._set_chat_in_text("")
+        if cmd_low in ("/exit", "/quit", "/cline"):
+            self.toggle_simple_chat_ui(None)
+            return
+        if cmd_low == "/clear":
+            self._reset_simple_chat_view(cleared=True)
+            self._update_send_state(set_activity=False)
+            return
+
+        slot = next((x for x in self._llm_slots if int(x.get("slot") or 0) == int(self._simple_chat_slot or 0)), None)
+        if slot is None:
+            self._append_chat("Error:", "err", "Selected LLM slot is no longer available.")
+            self._update_send_state(set_activity=False)
+            return
+
+        self._simple_chat_messages.append({"role": "user", "content": prompt})
+        msgs_snap = list(self._simple_chat_messages)
+        mdl = str(slot.get("model") or "").strip() or "local-model"
+        snum = int(slot.get("slot") or 0)
+        self._simple_chat_in_think = False
+        try:
+            self.chat_out.configure(state="normal")
+            self.chat_out.insert("end", "\n\u276f You\n", "tui_user_hdr")
+            self.chat_out.insert("end", f"{prompt}\n", "tui_user_body")
+            self.chat_out.insert("end", f"\n\u25c6 {mdl}\n", "tui_ai_hdr")
+            self.chat_out.configure(state="disabled")
+            self.chat_out.see("end")
+        except tk.TclError:
+            pass
+
+        self._chat_busy = True
+        cancel_ev = threading.Event()
+        self._chat_cancel_ev = cancel_ev
+        self._set_btn_state(self.send_btn, "disabled", tip="Disabled while streaming response...")
+        self._sync_cancel_clear_btn()
+        show_think = bool(self.show_thinking_var.get()) if hasattr(self, "show_thinking_var") else True
+        self.activity_var.set(f"Streaming \u00b7 LLM {snum} ({mdl})...")
+
+        def _worker() -> None:
+            try:
+                ok, full_reply, meta = bk.stream_simple_chat_turn(
+                    slot, msgs_snap,
+                    temperature=0.7,
+                    max_tokens=int(slot.get("max_tokens") or 4096),
+                    show_thinking=show_think,
+                    on_chunk=lambda tok, is_th: self._q.put(("simple_chat_chunk", (tok, is_th))),
+                    on_status=lambda s: self._q.put(("act", s)),
+                    cancel_event=cancel_ev,
+                    vault_path=self._vault_path,
+                )
+                self._q.put(("simple_chat_done", (ok, full_reply, meta, cancel_ev.is_set(), snum, mdl)))
+            except Exception as ex:
+                self._q.put(("simple_chat_done", (False, str(ex), {}, cancel_ev.is_set(), snum, mdl)))
+            finally:
+                self._chat_busy = False
+                self._chat_cancel_ev = None
+
+        threading.Thread(target=_worker, daemon=True, name="simple-chat-ui").start()
+
     def _send_chat(self) -> None:
         if str(self.send_btn.cget("state")) == "disabled":
             return
@@ -6134,6 +6673,9 @@ class DevSysAdminHubApp(tk.Tk):
         prompt = self.chat_in.get("1.0", "end").strip()
         if not prompt:
             self.activity_var.set("Type a message in the input box below, then press Send (Enter).")
+            return
+        if getattr(self, "_simple_chat_active", False):
+            self._send_simple_chat(prompt)
             return
         agent = self.agent_var.get()
         cli_agent = self._effective_cli_agent(agent)
@@ -6531,6 +7073,51 @@ class DevSysAdminHubApp(tk.Tk):
                     hdr_txt = ag_name if str(ag_name).endswith(":") else f"{ag_name}:"
                     self._append_chat(hdr_txt, "cline", body)
                     self.mark_task_dirty()
+                elif kind == "chat_ui_exit":
+                    if getattr(self, "_simple_chat_active", False):
+                        self.toggle_simple_chat_ui(None)
+                elif kind == "simple_chat_chunk":
+                    tok, is_th = payload
+                    try:
+                        self.chat_out.configure(state="normal")
+                        if is_th:
+                            if not getattr(self, "_simple_chat_in_think", False):
+                                self._simple_chat_in_think = True
+                                self.chat_out.insert("end", "\u25cc Thinking: ", "tui_think")
+                            self.chat_out.insert("end", str(tok), "tui_think")
+                        else:
+                            if getattr(self, "_simple_chat_in_think", False):
+                                self._simple_chat_in_think = False
+                                self.chat_out.insert("end", "\n", "tui_think")
+                            self.chat_out.insert("end", str(tok), "tui_ai_body")
+                        self.chat_out.configure(state="disabled")
+                        self.chat_out.see("end")
+                    except tk.TclError:
+                        pass
+                elif kind == "simple_chat_done":
+                    ok_sc, reply_sc, meta_sc, was_cancel, snum_sc, mdl_sc = payload
+                    self._simple_chat_in_think = False
+                    ms_sc = int((meta_sc or {}).get("duration_ms") or 0)
+                    try:
+                        self.chat_out.configure(state="normal")
+                        if was_cancel:
+                            self.chat_out.insert("end", "\n[Cancelled]\n", "tui_err")
+                        elif ok_sc:
+                            self.chat_out.insert("end", f"\n\u2713 {ms_sc / 1000:.1f}s \u00b7 LLM {snum_sc} ({mdl_sc})\n", "tui_done")
+                            self._simple_chat_messages.append({"role": "assistant", "content": str(reply_sc)})
+                        else:
+                            self.chat_out.insert("end", f"\n\u2717 Error: {reply_sc}\n", "tui_err")
+                        self.chat_out.configure(state="disabled")
+                        self.chat_out.see("end")
+                    except tk.TclError:
+                        pass
+                    if was_cancel:
+                        self.activity_var.set("Chat UI \u2014 Cancelled.")
+                    elif ok_sc:
+                        self.activity_var.set(f"Ready \u00b7 {ms_sc / 1000:.1f}s \u00b7 LLM {snum_sc} ({mdl_sc})")
+                    else:
+                        self.activity_var.set(f"Chat UI error: {str(reply_sc)[:160]}")
+                    self._update_send_state(set_activity=False)
                 elif kind == "chat_err":
                     self._append_chat("Error:", "err", payload)
                     if not self._start_hidden or self._log_dir is not None:

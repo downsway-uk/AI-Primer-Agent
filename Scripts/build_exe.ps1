@@ -190,6 +190,8 @@ $hidden_mods = @(
     "hub_paths",
     "hub_auto_router",
     "hub_backend",
+    "hub_chat_ui",
+    "hub_child_builder",
     "hub_console_setup_ui",
     "hub_db",
     "hub_db_v3",
@@ -198,10 +200,12 @@ $hidden_mods = @(
     "hub_debug_tools",
     "hub_embedded_cline",
     "hub_enhancements_ui",
+    "customtkinter",
     "hub_github",
     "hub_installer",
     "hub_llm_discovery",
     "hub_logger",
+    "hub_open_interpreter",
     "hub_playbooks",
     "hub_playbook_ui",
     "hub_portable_llm",
@@ -209,6 +213,7 @@ $hidden_mods = @(
     "hub_projects",
     "hub_regression_llm_matrix",
     "hub_regression_runner",
+    "hub_remote_ops",
     "hub_router_guards",
     "hub_skills",
     "hub_setup_ui",
@@ -225,8 +230,11 @@ $data_pairs = @(
     "$(Join-Path $bin_dir 'gemini_relay_node.cjs');bin",
     "$(Join-Path $bin_dir 'hub_web_search.py');bin",
     "$(Join-Path $bin_dir 'hub_docs_mcp.py');bin",
+    "$(Join-Path $bin_dir 'hub_remote_ops.py');bin",
+    "$(Join-Path $bin_dir 'hub_open_interpreter.py');bin",
     "$(Join-Path $bin_dir 'regression_cases.json');bin",
     "$(Join-Path $root_dir 'Scripts\relocate_suite.ps1');Scripts",
+    "$(Join-Path $root_dir 'Scripts\build_child_exe.ps1');Scripts",
     "$(Join-Path $root_dir 'LICENSE');.",
     "$(Join-Path $root_dir 'README.md');.",
     "$(Join-Path $root_dir 'QUICKSTART.txt');.",
@@ -243,6 +251,7 @@ $data_pairs = @(
     "$(Join-Path $sysadmin_dir 'Windows\win-rm.ps1');SysAdmin\Windows",
     "$(Join-Path $sysadmin_dir 'MacOS\connect_macos_ssh.ps1');SysAdmin\MacOS",
     "$(Join-Path $sysadmin_dir 'Linux\connect_linux_ssh.ps1');SysAdmin\Linux",
+    "$(Join-Path $sysadmin_dir 'OpenInterpreter');SysAdmin\OpenInterpreter",
     "$(Join-Path $root_dir 'Skills');Skills",
     "$tpl_dir;Templates"
 )
@@ -272,7 +281,8 @@ foreach ($tb in $targets_to_build) {
         "--specpath", $spec_dir,
         "--paths", $bin_dir,
         "--paths", $sysadmin_dir,
-        "--paths", $sysadmin_bin
+        "--paths", $sysadmin_bin,
+        "--collect-data", "customtkinter"
     )
 
     foreach ($mod in $tb.Hidden) {
