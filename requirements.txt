@@ -1,0 +1,2 @@
+# AI Primer Agent — Python dependencies (everything else uses the Python 3 standard library)
+customtkinter>=5.2.2

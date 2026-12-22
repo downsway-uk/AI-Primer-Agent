@@ -11,6 +11,7 @@ import ctypes
 import datetime as _dt
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -170,21 +171,31 @@ def _find_descendant_pids(root_pid: int) -> list[int]:
     """Return child/grandchild PIDs spawned under conhost.exe (AttachConsole requires a console client PID, NOT conhost's PID)."""
     if not IS_WINDOWS or int(root_pid or 0) <= 0:
         return []
-    k32 = ctypes.windll.kernel32
-    snap = k32.CreateToolhelp32Snapshot(ctypes.c_ulong(TH32CS_SNAPPROCESS), ctypes.c_ulong(0))
-    if not snap or int(snap) == -1:
+    # Use a dedicated kernel32 handle so argtypes never collide with other modules mutating ctypes.windll.kernel32.
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_ulong, ctypes.c_ulong]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = ctypes.c_int
+    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    k32.Process32NextW.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
         return []
     pairs: list[tuple[int, int]] = []
     try:
         pe = _PROCESSENTRY32W()
         pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-        if k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe)):
+        if k32.Process32FirstW(snap, ctypes.byref(pe)):
             while True:
                 pairs.append((int(pe.th32ProcessID), int(pe.th32ParentProcessID)))
-                if not k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe)):
+                if not k32.Process32NextW(snap, ctypes.byref(pe)):
                     break
     finally:
-        k32.CloseHandle(ctypes.c_void_p(snap))
+        k32.CloseHandle(snap)
     out: list[int] = []
     frontier = {int(root_pid)}
     for _ in range(4):
@@ -459,11 +470,133 @@ class EmbeddedClineHost(tk.Frame):
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def _start_posix_pty(self, cwd: str, conv_id: str | None = None) -> bool:
+        """Pure-stdlib POSIX PTY terminal fallback for macOS & Linux."""
+        args = self._cmd_builder(cwd, conv_id)
+        if not args:
+            self.status_var.set("CLI tool not installed — install via install.sh or Software setup.")
+            return False
+        try:
+            import pty
+            import select
+        except Exception:
+            self.status_var.set("POSIX PTY unavailable on this Python build.")
+            return False
+        work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(Path.home())
+        try:
+            import hub_paths as _hp
+            cline_home = _hp.ensure_portable_cline_home()
+            env = _hp.clean_subprocess_env({"CLINE_DIR": str(cline_home), "TERM": "xterm-256color"})
+        except Exception:
+            env = dict(os.environ, TERM="xterm-256color")
+        master_fd, slave_fd = pty.openpty()
+        try:
+            self._proc = subprocess.Popen(
+                args, cwd=work_dir, env=env,
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                close_fds=True, start_new_session=True,
+            )
+        except Exception as ex:
+            os.close(master_fd)
+            os.close(slave_fd)
+            self.status_var.set(f"Failed to launch CLI: {ex}")
+            return False
+        os.close(slave_fd)
+        self._posix_master_fd = master_fd
+        self._is_embedded = True
+        try:
+            self.placeholder_lbl.place_forget()
+        except tk.TclError:
+            pass
+        if getattr(self, "_posix_text", None) is None or not self._posix_text.winfo_exists():
+            from tkinter import scrolledtext
+            self._posix_text = scrolledtext.ScrolledText(
+                self.host_frame, bg="#0d1117", fg="#e6edf3", insertbackground="#58a6ff",
+                font=("Menlo" if sys.platform == "darwin" else "DejaVu Sans Mono", 11),
+                borderwidth=0, highlightthickness=0, wrap="word",
+            )
+            self._posix_text.pack(fill="both", expand=True)
+            self._posix_text.bind("<Key>", self._on_posix_key)
+        else:
+            self._posix_text.delete("1.0", "end")
+        ansi_re = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
+        q_out: queue.Queue[str] = queue.Queue()
+        self._posix_q = q_out
+
+        def _reader(fd: int) -> None:
+            while True:
+                try:
+                    r, _, _ = select.select([fd], [], [], 0.25)
+                    if not r:
+                        if self._proc is None or self._proc.poll() is not None:
+                            break
+                        continue
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    clean_s = ansi_re.sub("", data.decode("utf-8", errors="replace")).replace("\r\n", "\n").replace("\r", "\n")
+                    q_out.put(clean_s)
+                except OSError:
+                    break
+
+        threading.Thread(target=_reader, args=(master_fd,), daemon=True).start()
+
+        def _drain() -> None:
+            if not self.winfo_exists() or getattr(self, "_posix_text", None) is None:
+                return
+            chunks: list[str] = []
+            while True:
+                try:
+                    chunks.append(q_out.get_nowait())
+                except queue.Empty:
+                    break
+            if chunks:
+                try:
+                    self._posix_text.insert("end", "".join(chunks))
+                    self._posix_text.see("end")
+                except tk.TclError:
+                    return
+            if self._posix_master_fd is not None:
+                try:
+                    self.after(60, _drain)
+                except tk.TclError:
+                    pass
+
+        self.after(60, _drain)
+        self.status_var.set(f"Embedded CLI running ({Path(work_dir).name})")
+        return True
+
+    def _on_posix_key(self, event: tk.Event) -> str | None:
+        fd = getattr(self, "_posix_master_fd", None)
+        if fd is None:
+            return None
+        ch = event.char or ""
+        if event.keysym in ("Return", "KP_Enter"):
+            ch = "\r"
+        elif event.keysym == "BackSpace":
+            ch = "\x7f"
+        elif event.keysym == "Tab":
+            ch = "\t"
+        elif event.keysym == "Escape":
+            ch = "\x1b"
+        if ch:
+            try:
+                os.write(int(fd), ch.encode("utf-8", errors="ignore"))
+            except OSError:
+                pass
+            return "break"
+        return None
+
     def start(self, cwd: str, conv_id: str | None = None, *, force_restart: bool = False) -> bool:
         self._cwd, self._conv_id = cwd, conv_id
-        if self._headless or not IS_WINDOWS:
+        if self._headless:
             self.status_var.set(f"Embedded Cline ready (cwd: {Path(cwd).name if cwd else 'default'})")
             return False
+        if not IS_WINDOWS:
+            if self.is_running and not force_restart:
+                return True
+            self.stop()
+            return self._start_posix_pty(cwd, conv_id)
         if self.is_running and not force_restart:
             self._sync_child_size()
             return True
@@ -784,7 +917,16 @@ class EmbeddedClineHost(tk.Frame):
         if not clean:
             return False
         self._last_sent_prompt = clean
-        if not IS_WINDOWS or self._headless:
+        if self._headless:
+            return True
+        if not IS_WINDOWS:
+            fd = getattr(self, "_posix_master_fd", None)
+            if fd is not None:
+                try:
+                    os.write(int(fd), (clean + ("\r" if auto_submit else "")).encode("utf-8", errors="ignore"))
+                    return True
+                except OSError:
+                    return False
             return True
 
         deadline = time.monotonic() + (max(1000, int(max_wait_ms)) / 1000.0)
@@ -1108,21 +1250,40 @@ class EmbeddedClineHost(tk.Frame):
             except Exception:
                 pass
             self._sync_job = None
+        child_pid = 0
         if IS_WINDOWS and self._child_hwnd and _u32().IsWindow(self._child_hwnd):
             try:
+                c_pid = ctypes.c_ulong(0)
+                _u32().GetWindowThreadProcessId(self._child_hwnd, ctypes.byref(c_pid))
+                child_pid = int(c_pid.value or 0)
                 _u32().ShowWindow(self._child_hwnd, SW_HIDE)
             except Exception:
                 pass
         self._child_hwnd = 0
-        if self._proc is not None:
-            pid = int(self._proc.pid)
+        if getattr(self, "_posix_master_fd", None) is not None:
             try:
-                if IS_WINDOWS:
+                os.close(int(self._posix_master_fd))
+            except OSError:
+                pass
+            self._posix_master_fd = None
+        kill_pids: set[int] = set()
+        if child_pid > 0:
+            kill_pids.add(child_pid)
+        if self._proc is not None:
+            kill_pids.add(int(self._proc.pid))
+        if IS_WINDOWS and kill_pids:
+            for kpid in sorted(kill_pids):
+                try:
                     subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        ["taskkill", "/F", "/T", "/PID", str(kpid)],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
+                except Exception:
+                    pass
+        if self._proc is not None:
+            try:
+                if IS_WINDOWS:
                     try:
                         self._proc.wait(timeout=2.0)
                     except Exception:
@@ -1150,3 +1311,223 @@ class EmbeddedClineHost(tk.Frame):
     @property
     def is_embedded(self) -> bool:
         return self._is_embedded and bool(self._child_hwnd)
+
+
+class EmbeddedFolderPane(ttk.Frame):
+    """Live Project / Task Folder browser + read-only text preview for the right-hand Console split pane."""
+
+    _PREVIEW_EXTS = frozenset({
+        ".txt", ".md", ".py", ".ps1", ".sh", ".bash", ".bat", ".cmd", ".json", ".jsonl",
+        ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".env", ".php", ".js", ".ts",
+        ".tsx", ".jsx", ".cjs", ".mjs", ".html", ".htm", ".css", ".scss", ".sql", ".xml",
+        ".csv", ".log", ".c", ".cpp", ".h", ".hpp", ".cs", ".vb", ".bas", ".cls", ".frm",
+        ".gitignore", ".clinerules", ".clineignore", ".ignore",
+    })
+    _SKIP_DIRS = frozenset({"__pycache__", ".git", "node_modules"})
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        *,
+        on_status: Callable[[str], None] | None = None,
+        hover_binder: Callable[[tk.Widget, str], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_status = on_status
+        self._root_dir: Path | None = None
+        self._cur_dir: Path | None = None
+        self._title_prefix: str = "Folder"
+        self._item_paths: dict[str, Path] = {}
+
+        hdr = tk.Frame(self, bg="#f3f4f6", bd=1, relief="groove")
+        hdr.pack(fill="x")
+        self.path_var = tk.StringVar(value="Folder: (none)")
+        self.path_lbl = tk.Label(
+            hdr, textvariable=self.path_var, bg="#f3f4f6", fg="#111827",
+            font=("Segoe UI", 8, "bold"), anchor="w", padx=6, pady=2,
+        )
+        self.path_lbl.pack(side="left", fill="x", expand=True)
+        for attr, txt, cmd, tip in (
+            ("open_btn", "Open", self.open_selected, "Open selected file or current folder in File Explorer / default app."),
+            ("refresh_btn", "\u21bb", self.refresh, "Refresh folder contents."),
+            ("up_btn", "\u2b06 Up", self.go_up, "Navigate up one folder (within the active root)."),
+        ):
+            btn = tk.Button(
+                hdr, text=txt, command=cmd, font=("Segoe UI", 8, "bold"),
+                relief="raised", bd=1, cursor="hand2", bg="#e5e7eb", fg="#111827", padx=6, pady=0,
+            )
+            btn.pack(side="right", padx=(2, 3), pady=1)
+            setattr(self, attr, btn)
+            if hover_binder:
+                hover_binder(btn, tip)
+
+        self.body_split = tk.PanedWindow(self, orient="vertical", sashwidth=5, sashrelief="raised", bg="#d1d5db")
+        self.body_split.pack(fill="both", expand=True)
+
+        tree_wrap = ttk.Frame(self.body_split)
+        self.tree = ttk.Treeview(tree_wrap, columns=("size", "mtime"), show="tree headings", selectmode="browse")
+        self.tree.heading("#0", text="Name", anchor="w")
+        self.tree.heading("size", text="Size", anchor="e")
+        self.tree.heading("mtime", text="Modified", anchor="w")
+        self.tree.column("#0", width=220, stretch=True)
+        self.tree.column("size", width=72, anchor="e", stretch=False)
+        self.tree.column("mtime", width=116, anchor="w", stretch=False)
+        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.body_split.add(tree_wrap, minsize=90, stretch="always")
+
+        from tkinter import scrolledtext
+        prev_wrap = ttk.Frame(self.body_split)
+        self.preview_lbl = tk.Label(
+            prev_wrap, text="Preview (select a file)", bg="#f9fafb", fg="#4b5563",
+            font=("Segoe UI", 8, "bold"), anchor="w", padx=6, pady=1,
+        )
+        self.preview_lbl.pack(fill="x")
+        self.preview_txt = scrolledtext.ScrolledText(
+            prev_wrap, state="disabled", wrap="none", font=("Consolas", 9),
+            bg="#ffffff", fg="#111827", height=8, borderwidth=0, highlightthickness=0, padx=6, pady=4,
+        )
+        self.preview_txt.pack(fill="both", expand=True)
+        self.body_split.add(prev_wrap, minsize=60, stretch="never")
+
+    @staticmethod
+    def _fmt_size(n: int) -> str:
+        if n < 1024:
+            return f"{n} B"
+        if n < 1024 * 1024:
+            return f"{n / 1024:.1f} KB"
+        return f"{n / (1024 * 1024):.1f} MB"
+
+    def set_root(self, folder_path: str | Path, *, title_prefix: str = "Folder") -> bool:
+        p = Path(folder_path) if folder_path else Path()
+        if not folder_path or not p.is_dir():
+            return False
+        rp = p.resolve()
+        self._title_prefix = title_prefix or "Folder"
+        if self._root_dir != rp:
+            self._root_dir = rp
+            self._cur_dir = rp
+        elif self._cur_dir is None or not self._cur_dir.is_dir():
+            self._cur_dir = rp
+        self.refresh()
+        return True
+
+    def refresh(self) -> None:
+        self._item_paths.clear()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        cur = self._cur_dir or self._root_dir
+        if cur is None or not cur.is_dir():
+            self.path_var.set(f"{self._title_prefix}: (not found)")
+            self._set_preview("Preview", "Folder not found.")
+            return
+        self.path_var.set(f"{self._title_prefix}: {cur}")
+        try:
+            can_up = (self._root_dir is not None) and (cur.resolve() != self._root_dir.resolve())
+            self.up_btn.configure(state=("normal" if can_up else "disabled"))
+        except Exception:
+            pass
+        try:
+            entries = list(cur.iterdir())
+        except OSError as ex:
+            self._set_preview("Error", str(ex))
+            return
+        dirs = sorted([e for e in entries if e.is_dir() and e.name not in self._SKIP_DIRS], key=lambda x: x.name.lower())
+        files = sorted([e for e in entries if e.is_file()], key=lambda x: x.name.lower())
+        for d in dirs[:300]:
+            try:
+                mt = _dt.datetime.fromtimestamp(d.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+            except OSError:
+                mt = ""
+            iid = self.tree.insert("", "end", text=f"\U0001f4c1 {d.name}", values=("<DIR>", mt))
+            self._item_paths[iid] = d
+        for f in files[:500]:
+            try:
+                st = f.stat()
+                sz = self._fmt_size(st.st_size)
+                mt = _dt.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+            except OSError:
+                sz, mt = "", ""
+            iid = self.tree.insert("", "end", text=f.name, values=(sz, mt))
+            self._item_paths[iid] = f
+        self._set_preview(f"Preview ({len(dirs)} folder(s), {len(files)} file(s))", "Select a file to preview, or double-click a folder to open it.")
+
+    def go_up(self) -> None:
+        if self._cur_dir is None or self._root_dir is None:
+            return
+        try:
+            if self._cur_dir.resolve() != self._root_dir.resolve():
+                self._cur_dir = self._cur_dir.parent
+                self.refresh()
+        except OSError:
+            pass
+
+    def selected_path(self) -> Path | None:
+        sel = self.tree.selection()
+        return self._item_paths.get(sel[0]) if sel else self._cur_dir
+
+    def _set_preview(self, title: str, body: str) -> None:
+        try:
+            self.preview_lbl.configure(text=title)
+            self.preview_txt.configure(state="normal")
+            self.preview_txt.delete("1.0", "end")
+            self.preview_txt.insert("1.0", body)
+            self.preview_txt.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _on_select(self, _evt=None) -> None:
+        p = self.selected_path()
+        if p is None or p.is_dir():
+            if p is not None:
+                self._set_preview(f"Folder: {p.name}", "Double-click to browse this folder, or click Open to view in File Explorer.")
+            return
+        ext = p.suffix.lower() or p.name.lower()
+        if ext not in self._PREVIEW_EXTS and p.name.lower() not in self._PREVIEW_EXTS:
+            try:
+                sz = self._fmt_size(p.stat().st_size)
+            except OSError:
+                sz = "?"
+            self._set_preview(f"File: {p.name} ({sz})", f"Binary / non-text file ({p.suffix or 'no extension'}). Click Open or double-click to launch in default app.")
+            return
+        try:
+            raw = p.read_bytes()[:65536]
+            txt = raw.decode("utf-8", errors="replace")
+            if p.stat().st_size > 65536:
+                txt += "\n\n... [preview truncated at 64 KB — click Open to view full file]"
+            self._set_preview(f"Preview: {p.name}", txt)
+        except OSError as ex:
+            self._set_preview(f"Preview error: {p.name}", str(ex))
+
+    def _on_double_click(self, _evt=None) -> None:
+        p = self.selected_path()
+        if p is None:
+            return
+        if p.is_dir():
+            self._cur_dir = p
+            self.refresh()
+        else:
+            self.open_selected()
+
+    def open_selected(self) -> bool:
+        p = self.selected_path() or self._cur_dir
+        if p is None or not p.exists():
+            return False
+        try:
+            if IS_WINDOWS:
+                os.startfile(str(p))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(p)])
+            else:
+                subprocess.Popen(["xdg-open", str(p)])
+            if self._on_status:
+                self._on_status(f"Opened {p.name}")
+            return True
+        except Exception as ex:
+            if self._on_status:
+                self._on_status(f"Failed to open {p.name}: {ex}")
+            return False

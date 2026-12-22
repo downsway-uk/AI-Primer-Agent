@@ -1,27 +1,26 @@
-AI Primer Agent - Quick Start Guide
-===================================
+AI Primer Agent - Quick Start Guide (Windows 11, macOS & Linux)
+===============================================================
+Repository: https://github.com/downsway-uk/AI-Primer-Agent
 
-Get Up & Running in 3 Steps (Windows — No Python, Git, or Admin Rights Needed)
-------------------------------------------------------------------------------
+Windows 11 (No Python, Git, or Admin Rights Needed)
+---------------------------------------------------
+Option 1 (PowerShell one-liner):
+  irm https://raw.githubusercontent.com/downsway-uk/AI-Primer-Agent/main/install.ps1 | iex
 
-1. Place AI_Primer_Agent.exe (~15.8 MB) in any writable folder where you want
-   AI Primer Agent to live (for example, D:\AI-Primer-Agent or a folder inside
-   your user profile).
+Option 2 (Single portable file):
+  1. Place AI_Primer_Agent.exe (~16.6 MB) in any writable folder (e.g. D:\AI-Primer-Agent).
+  2. Double-click AI_Primer_Agent.exe to run the built-in First-Run Setup (downloads
+     self-contained Python, Node.js, Git, GitHub CLI, and Cline into Software\ and
+     sets up LocalLLM or your Cloud LLM as LLM 1).
 
-2. Double-click AI_Primer_Agent.exe to launch the built-in First-Run Setup:
-   - Downloads required open-source core tools (Python, Node.js, Git,
-     GitHub CLI, and Cline) into that folder's Software\ subfolder without
-     modifying Windows system settings or requiring Administrator rights.
-   - Auto-detects running localhost / LAN LLM servers, or lets you deploy
-     LocalLLM (llama.cpp) and download a GGUF model from Hugging Face / direct
-     URL, or connect a Cloud API key (encrypted via Windows DPAPI) as LLM 1.
+macOS & Linux (Ubuntu / Debian / Fedora / Arch)
+-----------------------------------------------
+One-command installer:
+  curl -fsSL https://raw.githubusercontent.com/downsway-uk/AI-Primer-Agent/main/install.sh | bash
 
-3. Click Save LLM 1 & Launch AI Primer Agent:
-   - Initializes your execution folder as your default IT Services project
-     (automatically ignoring Software\, Data\, LocalLLM\, Logs\, and binaries).
-   - Opens directly into the Embedded Cline Console in Plan mode (Green),
-     where you can switch to Act mode (Amber), start/stop LocalLLM, open
-     Project Explorer, add LLM 2 / LLM 3, or open any project folder anytime.
+Creates ~/AI-Primer-Agent with an isolated Python venv (Software/venv), isolated
+Cline CLI (Software/Cline), and native launchers (~/Applications/AI Primer Agent.app
+on macOS; ~/.local/share/applications/ai-primer-agent.desktop on Linux).
 
 Workspace Layout & Useful Scripts
 ---------------------------------

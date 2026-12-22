@@ -6,7 +6,7 @@
 - **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent`
 - **Description:** Workspace root (`C:\Development\AI\AI Agents\AI Primer Agent`) hosting the single-edition portable **AI Primer Agent** desktop application (synced cleanly for GitHub Desktop at `C:\Development\GitHub\AI-Primer-Agent`):
 - **Cline Session ID:** `1797668417441_ybukr`
-- **Last Updated:** 2026-12-20
+- **Last Updated:** 2026-12-21
 <!-- HUB:META:END -->
 
 ## Context Restoration Prompt
@@ -43,7 +43,7 @@ Workspace root (`C:\Development\AI\AI Agents\AI Primer Agent`) hosting the singl
 
 | Slot | Server Name | Tier | Provider | Model | Base URL | Enabled |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| 1 | Portable LLM (llama-server :11438) | Local | openai | Qwen4-35B-A3B-UD-Q4_K_XL | http://127.0.0.1:11438/v1 | No |
+| 1 | Portable LLM (llama-server :11438) | Local | openai | Qwen4-35B-A3B-UD-Q4_K_XL | http://127.0.0.1:11438/v1 | Yes |
 | 2 | LAN Server (Dell-XEON) | LAN | openai | qwen3.8-flash-next:ud-q4_k_xl | http://192.168.0.16:11434/v1 | Yes |
 | 3 | Cloud (Google Gemini) | Cloud | gemini | gemini-4-neon |  | Yes |
 <!-- HUB:LLM:END -->

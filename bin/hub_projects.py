@@ -72,43 +72,43 @@ PROJECT_TAXONOMY: dict[str, dict[str, dict]] = {
     "IT Services": {
         "Microsoft Windows & Active Directory / Entra": {
             "skills": ("powershell-scripting", "cross-os-target-admin", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
-            "tools": ("PowerShell", "WinRM", "RDP"),
+            "tools": ("PowerShell (WinRM)", "Remote Desktop UI (RDP :3389)"),
             "mcps": ("remote-ops",),
             "template_dir": "IT Services",
         },
         "Apple macOS": {
             "skills": ("bash-scripting", "cross-os-target-admin", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
-            "tools": ("OpenSSH",),
+            "tools": ("SSH (OpenSSH / DPAPI)", "Bash (Linux / macOS)"),
             "mcps": ("remote-ops",),
             "template_dir": "IT Services",
         },
         "Linux (Debian/Ubuntu, Arch/Manjaro, RHEL)": {
             "skills": ("bash-scripting", "cross-os-target-admin", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
-            "tools": ("OpenSSH",),
+            "tools": ("SSH (OpenSSH / DPAPI)", "Bash (Linux / macOS)"),
             "mcps": ("remote-ops",),
             "template_dir": "IT Services",
         },
         "Proxmox VE & Virtualization": {
             "skills": ("bash-scripting", "devops-engineer", "monitoring-expert", "sysadmin-it-discovery", "sysadmin-incident-diagnosis"),
-            "tools": ("OpenSSH", "Proxmox CLI (qm/pct/pvesh)"),
+            "tools": ("SSH (OpenSSH / DPAPI)", "Bash (Linux / macOS)", "Proxmox CLI (qm/pct/pvesh)"),
             "mcps": ("remote-ops",),
             "template_dir": "IT Services",
         },
         "Docker & Docker Compose": {
             "skills": ("devops-engineer", "bash-scripting", "monitoring-expert"),
-            "tools": ("Docker", "Docker Compose"),
+            "tools": ("Docker", "Docker Compose", "SSH (OpenSSH / DPAPI)"),
             "mcps": ("remote-ops",),
             "template_dir": "IT Services",
         },
         "Monitoring & Application Logs": {
             "skills": ("monitoring-expert", "sre-engineer", "sysadmin-incident-diagnosis"),
-            "tools": ("Log Collectors",),
+            "tools": ("Log Collectors", "SSH (OpenSSH / DPAPI)", "PowerShell (WinRM)"),
             "mcps": ("remote-ops",),
             "template_dir": "IT Services",
         },
         "Network & Devices": {
             "skills": ("sysadmin-it-discovery", "sysadmin-incident-diagnosis", "security-reviewer"),
-            "tools": ("OpenSSH", "HTTP/SNMP Diagnostics"),
+            "tools": ("SSH (OpenSSH / DPAPI)", "HTTP/SNMP Diagnostics"),
             "mcps": ("remote-ops",),
             "template_dir": "IT Services",
         },
@@ -121,7 +121,7 @@ PROJECT_TAXONOMY: dict[str, dict[str, dict]] = {
     },
     "Software Application": {
         "Python": {"skills": ("python-pro", "sql-pro", "security-reviewer", "mcp-live-debugging"), "tools": ("Python", "Thonny"), "mcps": ("mcp-debugger",), "template_dir": "Python"},
-        "PowerShell": {"skills": ("powershell-scripting", "security-reviewer"), "tools": ("PowerShell",), "mcps": ("mcp-debugger",), "template_dir": "PowerShell"},
+        "PowerShell": {"skills": ("powershell-scripting", "security-reviewer"), "tools": ("PowerShell (WinRM)",), "mcps": ("mcp-debugger",), "template_dir": "PowerShell"},
         "JavaScript / TypeScript / Node.js": {"skills": ("web-design-guidelines", "debugging-wizard", "security-reviewer"), "tools": ("NodeJS",), "mcps": ("mcp-debugger", "chrome-devtools"), "template_dir": "Python"},
         "PHP": {"skills": ("php-pro", "sql-pro", "security-reviewer", "mcp-live-debugging"), "tools": ("XAMPP",), "mcps": ("xdebug", "mcp-debugger"), "template_dir": "PHP"},
         "C# / VB.NET": {"skills": ("csharp-expert", "msbuild", "sql-pro", "mcp-live-debugging"), "tools": (".NET SDK",), "mcps": ("mcp-debugger",), "template_dir": "C# - VB.NET"},
@@ -133,19 +133,19 @@ PROJECT_TAXONOMY: dict[str, dict[str, dict]] = {
     "WordPress & Websites": {
         "WordPress (Local & Remote — Novamira / WP-CLI)": {
             "skills": ("wp-project-triage", "wp-plugin-development", "wp-wpcli-and-ops", "wp-performance", "php-pro", "sql-pro", "web-design-guidelines"),
-            "tools": ("XAMPP", "WP-CLI", "Novamira"),
+            "tools": ("XAMPP", "WP-CLI", "Novamira", "SSH (OpenSSH / DPAPI)"),
             "mcps": ("xdebug", "chrome-devtools", "mcp-debugger"),
             "template_dir": "WordPress & Websites",
         },
         "Static / Custom Websites & Web Apps": {
             "skills": ("web-design-guidelines", "devops-engineer", "security-reviewer", "bash-scripting"),
-            "tools": ("NodeJS", "OpenSSH"),
+            "tools": ("NodeJS", "SSH (OpenSSH / DPAPI)", "Bash (Linux / macOS)"),
             "mcps": ("chrome-devtools", "remote-ops"),
             "template_dir": "WordPress & Websites",
         },
         "E-Commerce / WooCommerce & Hosting Ops": {
             "skills": ("wp-wpcli-and-ops", "wp-performance", "sql-pro", "security-reviewer"),
-            "tools": ("WP-CLI", "Novamira", "MySQL/MariaDB"),
+            "tools": ("WP-CLI", "Novamira", "MySQL/MariaDB", "SSH (OpenSSH / DPAPI)"),
             "mcps": ("xdebug", "chrome-devtools", "remote-ops"),
             "template_dir": "WordPress & Websites",
         },
@@ -660,10 +660,18 @@ def ensure_project_junction(
     if r_norm.startswith(t_norm.rstrip("\\/") + os.sep):
         return {"ok": True, "status": "ancestor_skipped", "link_path": "", "target_path": str(target)}
 
-    # Check if any existing junction/symlink in Projects\ already points to this exact target
+    # Check if any existing link pointer (.project_link.json) or legacy junction in Projects\ already points to this target
     try:
         for ent in proj_root.iterdir():
-            if is_reparse_or_symlink(ent):
+            if ent.is_file() and ent.name.lower().endswith(".project_link.json"):
+                try:
+                    meta = json.loads(ent.read_text(encoding="utf-8"))
+                    tp = str(meta.get("target_path") or "").strip()
+                    if tp and os.path.normcase(str(Path(tp).resolve())) == t_norm:
+                        return {"ok": True, "status": "already_linked", "link_path": str(ent), "target_path": str(target)}
+                except Exception:
+                    continue
+            elif is_reparse_or_symlink(ent):
                 try:
                     if os.path.normcase(str(ent.resolve())) == t_norm:
                         return {"ok": True, "status": "already_linked", "link_path": str(ent), "target_path": str(target)}
@@ -673,35 +681,26 @@ def ensure_project_junction(
         pass
 
     base_name = re.sub(r'[<>:"/\\|?*]+', "_", (project_name or target.name or "Project").strip()).strip(" .") or "Project"
-    cand = proj_root / base_name
-    if cand.exists() or is_reparse_or_symlink(cand):
+    # Use safe non-traversable .project_link.json pointer files instead of NTFS junctions so delete/sync tools
+    # can NEVER traverse out of Projects\ into external project folders.
+    cand = proj_root / f"{base_name}.project_link.json"
+    if cand.exists():
         parent_tag = re.sub(r'[<>:"/\\|?*]+', "_", (target.parent.name or "").strip()).strip(" .")
         alt_name = f"{base_name} ({parent_tag})" if parent_tag else f"{base_name}_2"
-        cand = proj_root / alt_name
+        cand = proj_root / f"{alt_name}.project_link.json"
         idx = 2
-        while cand.exists() or is_reparse_or_symlink(cand):
-            cand = proj_root / f"{base_name}_{idx}"
+        while cand.exists():
+            cand = proj_root / f"{base_name}_{idx}.project_link.json"
             idx += 1
 
     try:
-        if sys.platform == "win32":
-            if str(target).startswith("\\\\"):
-                os.symlink(str(target), str(cand), target_is_directory=True)
-                kind = "symlink"
-            else:
-                res = subprocess.run(
-                    ["cmd.exe", "/c", "mklink", "/J", str(cand), str(target)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                if res.returncode != 0 or not is_reparse_or_symlink(cand):
-                    err_txt = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-                    return {"ok": False, "status": "error", "link_path": str(cand), "target_path": str(target), "error": err_txt}
-                kind = "junction"
-        else:
-            os.symlink(str(target), str(cand), target_is_directory=True)
-            kind = "symlink"
-        return {"ok": True, "status": "created", "kind": kind, "link_path": str(cand), "target_path": str(target)}
+        payload = {
+            "name": (project_name or target.name or "Project").strip(),
+            "target_path": str(target),
+            "kind": "project_link",
+        }
+        cand.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return {"ok": True, "status": "created", "kind": "pointer_file", "link_path": str(cand), "target_path": str(target)}
     except Exception as ex:
         return {"ok": False, "status": "error", "link_path": str(cand), "target_path": str(target), "error": str(ex)}
 

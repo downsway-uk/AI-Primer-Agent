@@ -22,10 +22,10 @@ BUILTIN_TOOLS_CATALOG: dict[str, str] = {
     "Cline": "Embedded autonomous AI coding & operations CLI agent.",
     "Git": "Portable Git version control CLI.",
     "GitHubCLI": "Portable GitHub CLI (gh) for repos, issues, PRs, and releases.",
-    "OpenSSH": "Native OpenSSH client with Zero-Key DPAPI credential handling for Linux/macOS/Network targets.",
-    "PowerShell": "Windows PowerShell 5.1 / PowerShell 7 scripting & WinRM remoting.",
-    "WinRM": "Windows Remote Management for elevated PowerShell administration.",
-    "RDP": "Native Windows Remote Desktop (:3389) for remote GUI targets.",
+    "SSH (OpenSSH / DPAPI)": "Native OpenSSH remote terminal with Zero-Key DPAPI credentials for Linux, macOS & Network targets.",
+    "PowerShell (WinRM)": "Windows PowerShell 5.1 / 7 scripting and elevated WinRM remote administration.",
+    "Bash (Linux / macOS)": "POSIX/Bash shell scripting and remote SSH automation for Linux & macOS targets.",
+    "Remote Desktop UI (RDP :3389)": "Native Windows Remote Desktop GUI session (:3389) for interactive remote administration.",
     "Thonny": "Portable Python IDE bundled with AI Primer Agent.",
     "XAMPP": "Portable Apache, PHP, and MariaDB stack for local WordPress & PHP development.",
     "WP-CLI": "Official WordPress command-line management tool.",
@@ -202,10 +202,10 @@ def get_deployed_capabilities(
         osl = ws_os.lower()
         if "win" in osl:
             skills.extend(["cross-os-target-admin", "powershell-scripting", "sysadmin-it-discovery"])
-            tools.extend(["PowerShell", "WinRM", "RDP", "remote-ops MCP"])
+            tools.extend(["PowerShell (WinRM)", "Remote Desktop UI (RDP :3389)", "remote-ops MCP"])
         else:
             skills.extend(["cross-os-target-admin", "bash-scripting", "sysadmin-it-discovery"])
-            tools.extend(["OpenSSH", "remote-ops MCP"])
+            tools.extend(["SSH (OpenSSH / DPAPI)", "Bash (Linux / macOS)", "remote-ops MCP"])
         if "proxmox" in osl or any("proxmox" in str(s).lower() for s in services):
             skills.extend(["devops-engineer", "sre-engineer"])
             tools.append("Proxmox CLI (qm/pct/pvesh)")

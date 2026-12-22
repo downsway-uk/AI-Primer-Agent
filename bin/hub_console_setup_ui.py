@@ -69,6 +69,9 @@ class SharedConsoleSetupForm(tk.Frame):
         on_send_to_cline: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
         hidden_items_init: list[dict[str, Any]] | None = None,
         app_root: Path | None = None,
+        on_add_subproject: Callable[[], None] | None = None,
+        on_open_subproject: Callable[[str], None] | None = None,
+        on_build_standalone_exe: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         super().__init__(parent, bg=UI_BG, bd=1, relief="groove")
         self._app = app
@@ -93,6 +96,9 @@ class SharedConsoleSetupForm(tk.Frame):
         self._on_restore_deleted = on_restore_deleted
         self._on_permanent_delete = on_permanent_delete
         self._on_send_to_cline = on_send_to_cline
+        self._on_add_subproject = on_add_subproject
+        self._on_open_subproject = on_open_subproject
+        self._on_build_standalone_exe = on_build_standalone_exe
         self._last_sent_export: dict[str, Any] | None = None
         self.enhancements_panel = None
 
@@ -124,6 +130,7 @@ class SharedConsoleSetupForm(tk.Frame):
             "task": bool(v_init.get("task", False)),
         }
         self._services: list[dict[str, Any]] = hpb.normalize_service_entries((st.get("workspace") or {}).get("services") or [])
+        self._subprojects: list[dict[str, Any]] = list(st.get("subprojects") or [])
         self._tasks: list[dict[str, Any]] = list(st.get("tasks") or [])
         # Filter previously removed/hidden tasks, services & folders persisted in self._hidden_items across restarts
         hidden_task_uids = {str(hi.get("task_uid") or "") for hi in self._hidden_items if hi.get("kind") == "task" and hi.get("task_uid")}
@@ -588,6 +595,7 @@ class SharedConsoleSetupForm(tk.Frame):
         tree_wrap.rowconfigure(0, weight=1)
         tree_wrap.columnconfigure(0, weight=1)
         self.hierarchy_tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self.hierarchy_tree.bind("<Double-1>", self._on_tree_double_click)
 
         # RIGHT PANE: Full-height single Details workspace (Errors & Enhancements merged cleanly into Tasks form)
         detail_wrap = ttk.Frame(self._paned)
@@ -854,6 +862,12 @@ class SharedConsoleSetupForm(tk.Frame):
                 self.hierarchy_tree.insert("", "end", iid="project", text=pr_lbl, values=(_fmt_status(st_p),), tags=("branch_proj", tg_p), open=True, **_ico("project"))
                 self._node_meta["project"] = {"kind": "project", "card": "project", "label": pr_name}
 
+            for idx, sp in enumerate(self._subprojects):
+                sp_id = f"subproj_{sp.get('id') or idx}"
+                sp_lbl = f" Sub-Project: {sp.get('title') or 'Sub-Project'}  [{sp.get('platform') or 'Project'}]"
+                self.hierarchy_tree.insert("project", "end", iid=sp_id, text=sp_lbl, values=("Sub-Project",), tags=("branch_proj",), **_ico("project"))
+                self._node_meta[sp_id] = {"kind": "subproject", "parent": "project", "card": "project", "folder_path": str(sp.get("folder_path") or ""), "label": str(sp.get("title") or "")}
+
             for idx, fld in enumerate(self._split_folders(self.pf_extra_v.get())):
                 fid = f"pfld_{idx}"
                 fname = Path(fld).name or fld
@@ -1058,6 +1072,14 @@ class SharedConsoleSetupForm(tk.Frame):
                 target_card.pack(fill="both", expand=True, padx=4, pady=2)
             self._visible_card_key = card_key
         self._sync_tree_toolbar()
+
+    def _on_tree_double_click(self, _e=None) -> None:
+        sel = self.hierarchy_tree.selection()
+        if not sel:
+            return
+        meta = self._node_meta.get(sel[0]) or {}
+        if meta.get("kind") == "subproject" and meta.get("folder_path") and callable(self._on_open_subproject):
+            self._on_open_subproject(str(meta["folder_path"]))
 
     def _on_tree_select(self, _e=None) -> None:
         if self._suppress_tree_select:
@@ -1605,17 +1627,21 @@ class SharedConsoleSetupForm(tk.Frame):
         )
 
     def _build_deployed_capabilities_bar(self, parent: ttk.LabelFrame, scope_kind: str, row: int) -> ttk.Frame:
-        """Render read-only Skills / Tools / Templates dropdowns + '+ Add / Request' button."""
+        """Render wrapped 'Skills, Tools and Templates:' caption (col 0) + left-aligned dropdowns & '+ Add / Request' (col 1..3)."""
+        cap_lbl = self._mk_wrapped_caption(parent, "Skills, Tools and Templates:")
+        cap_lbl.grid(row=row, column=0, sticky="w", pady=(6, 4))
         bar = ttk.Frame(parent)
-        bar.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 4))
-        ttk.Label(bar, text="Deployed:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
-        entry: dict[str, Any] = {"frame": bar, "descriptions": {}}
-        for key, label in (("skills", "Skills"), ("tools", "Tools"), ("templates", "Templates")):
-            lbl = ttk.Label(bar, text=f"{label} (0):", font=("Segoe UI", 8))
-            lbl.pack(side="left", padx=(4, 2))
+        bar.grid(row=row, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
+        for ci in range(3):
+            bar.columnconfigure(ci, weight=1, uniform=f"cap_{scope_kind}")
+        bar.columnconfigure(3, weight=0)
+        entry: dict[str, Any] = {"frame": bar, "caption_lbl": cap_lbl, "descriptions": {}}
+        for idx, (key, label) in enumerate((("skills", "Skills"), ("tools", "Tools"), ("templates", "Templates"))):
+            lbl = ttk.Label(bar, text=f"{label} (0)", font=("Segoe UI", 8))
+            lbl.grid(row=0, column=idx, sticky="w", padx=(0, 6))
             var = tk.StringVar(value="")
             cb = ttk.Combobox(bar, textvariable=var, values=(), state="readonly", width=15)
-            cb.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            cb.grid(row=1, column=idx, sticky="ew", padx=(0, 6), pady=(1, 0))
             cb.bind("<<ComboboxSelected>>", lambda _e, sk=scope_kind, ak=key, v=var: self._on_capability_selected(sk, ak, v.get()))
             entry[f"{key}_lbl"] = lbl
             entry[f"{key}_v"] = var
@@ -1625,10 +1651,11 @@ class SharedConsoleSetupForm(tk.Frame):
             bg="#e6e6e6", fg="#000000", relief="raised", bd=1, padx=8, pady=2, cursor="hand2",
             command=lambda sk=scope_kind: self._open_capability_request_dialog(sk),
         )
-        add_btn.pack(side="right", padx=(4, 0))
+        add_btn.grid(row=1, column=3, sticky="e", padx=(2, 0), pady=(1, 0))
         entry["add_btn"] = add_btn
         self._cap_bars[scope_kind] = entry
         pfx = {"project": "proj", "workspace": "ws", "task": "task"}[scope_kind]
+        setattr(self, f"{pfx}_cap_caption_lbl", cap_lbl)
         setattr(self, f"{pfx}_skills_cb", entry["skills_cb"])
         setattr(self, f"{pfx}_tools_cb", entry["tools_cb"])
         setattr(self, f"{pfx}_templates_cb", entry["templates_cb"])
@@ -1679,7 +1706,7 @@ class SharedConsoleSetupForm(tk.Frame):
                     if extra not in vals:
                         vals.append(extra)
                 caps[key] = vals
-                bar[f"{key}_lbl"].configure(text=f"{label} ({len(vals)}):")
+                bar[f"{key}_lbl"].configure(text=f"{label} ({len(vals)})")
                 bar[f"{key}_cb"].configure(values=vals)
                 if bar[f"{key}_v"].get() not in vals:
                     bar[f"{key}_v"].set(vals[0] if vals else "(none)")
@@ -1769,7 +1796,7 @@ class SharedConsoleSetupForm(tk.Frame):
         c3.columnconfigure(1, weight=1, uniform="pcol")
         c3.columnconfigure(2, minsize=col2_w)
         c3.columnconfigure(3, weight=1, uniform="pcol")
-        c3.rowconfigure(6, weight=1)
+        c3.rowconfigure(9, weight=1)
 
         self._proj_lock_bar, self._proj_lock_lbl, self.proj_unlock_btn = self._build_lock_banner(c3, "project")
         self._proj_lock_bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 8))
@@ -1809,17 +1836,20 @@ class SharedConsoleSetupForm(tk.Frame):
         self.ptpl_cb.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=8)
         self.ptpl_cb.bind("<<ComboboxSelected>>", lambda _e: None if self.is_key_fields_locked("project") else self._on_template_selected("project"))
 
-        # Row 4: Dynamic Sub-Categories for the selected high-level Project Type
-        self._mk_wrapped_caption(c3, "Sub-Categories:").grid(row=4, column=0, sticky="nw", pady=(6, 4))
-        self._proj_subcats_frame = ttk.Frame(c3)
-        self._proj_subcats_frame.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
-        self._proj_subcats_frame.columnconfigure(0, weight=1)
-        self._proj_subcats_frame.columnconfigure(1, weight=1)
+        # Row 4: Skills, Tools and Templates bar directly under Project Template (left edge of Skills aligned with col 1)
+        self._build_deployed_capabilities_bar(c3, "project", row=4)
 
-        # Row 5: Project Scope / Description + Standalone App toggle + Preferred IDE (for Software Application)
-        self._mk_wrapped_caption(c3, "Scope & Options:").grid(row=5, column=0, sticky="nw", pady=(4, 4))
+        # Row 5: Compact 3-column Focus Presets (starter bundles driving Skills, Tools & Templates above)
+        self._mk_wrapped_caption(c3, "Focus Presets:").grid(row=5, column=0, sticky="nw", pady=(6, 4))
+        self._proj_subcats_frame = ttk.Frame(c3)
+        self._proj_subcats_frame.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
+        for _ci in range(3):
+            self._proj_subcats_frame.columnconfigure(_ci, weight=1)
+
+        # Row 6: Project Scope / Description + Standalone App toggle + Preferred IDE (for Software Application)
+        self._mk_wrapped_caption(c3, "Scope & Options:").grid(row=6, column=0, sticky="nw", pady=(4, 4))
         scope_box = ttk.Frame(c3)
-        scope_box.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
+        scope_box.grid(row=6, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
         sc_top = ttk.Frame(scope_box)
         sc_top.pack(fill="x")
         self.proj_scope_ent = ttk.Entry(sc_top, textvariable=self.p_scope_v, width=40)
@@ -1830,13 +1860,28 @@ class SharedConsoleSetupForm(tk.Frame):
             bg="#dbeafe", fg="#0c2d57", activebackground="#bfdbfe", padx=8, pady=1,
         )
         self.proj_ai_provision_btn.pack(side="right", padx=(6, 0))
+        self.proj_add_sub_btn = tk.Button(
+            sc_top, text="+ Sub-Project", command=lambda: self._on_add_subproject() if callable(self._on_add_subproject) else None,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", padx=8, pady=1,
+        )
+        if callable(self._on_add_subproject):
+            self.proj_add_sub_btn.pack(side="right", padx=(6, 0))
         sc_opt = ttk.Frame(scope_box)
         sc_opt.pack(fill="x", pady=(4, 0))
         self.proj_standalone_chk = ttk.Checkbutton(
             sc_opt, text="Standalone Application (bundle Core AI Primer Agent)",
-            variable=self.p_standalone_v, command=lambda: self._mark_dirty("project"),
+            variable=self.p_standalone_v, command=self._on_standalone_toggle,
         )
         self.proj_standalone_chk.pack(side="left")
+        self.proj_build_exe_btn = tk.Button(
+            sc_opt, text="Build Standalone .exe", command=self._trigger_build_standalone_exe,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#dcfce7", fg="#14532d", activebackground="#bbf7d0", padx=8, pady=1,
+        )
+        if callable(self._on_build_standalone_exe):
+            self.proj_build_exe_btn.pack(side="left", padx=(8, 0))
+            self._sync_build_exe_btn()
         self._proj_ide_wrap = ttk.Frame(sc_opt)
         ttk.Label(self._proj_ide_wrap, text="IDE:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(12, 4))
         self.proj_ide_cb = ttk.Combobox(
@@ -1858,7 +1903,7 @@ class SharedConsoleSetupForm(tk.Frame):
 
         self._proj_ai_status_lbl = ttk.Label(c3, textvariable=self.proj_ai_status_v, font=("Segoe UI", 8))
         self._proj_fields_frame = ttk.Frame(c3)
-        self._proj_fields_frame.grid(row=6, column=0, columnspan=4, sticky="nsew", pady=(4, 6))
+        self._proj_fields_frame.grid(row=9, column=0, columnspan=4, sticky="nsew", pady=(4, 6))
         self._proj_fields_frame.columnconfigure(0, minsize=col0_w)
         self._proj_fields_frame.columnconfigure(1, weight=1, uniform="pcol")
         self._proj_fields_frame.columnconfigure(2, minsize=col2_w)
@@ -1876,18 +1921,18 @@ class SharedConsoleSetupForm(tk.Frame):
     ) -> None:
         # GitHub Repository rows placed directly on the same 4-column grid (no nested frame offset, no hide/unhide)
         gh_hdr = ttk.Frame(c3)
-        gh_hdr.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(10, 4))
+        gh_hdr.grid(row=10, column=0, columnspan=4, sticky="ew", pady=(10, 4))
         ttk.Label(gh_hdr, text="GitHub Repository", font=("Segoe UI", 9, "bold"), foreground="#0c2d57").pack(side="left")
         ttk.Separator(gh_hdr, orient="horizontal").pack(side="left", fill="x", expand=True, padx=(10, 0))
         self._gh_box = gh_hdr
 
-        self._mk_wrapped_caption(c3, "GitHub Repo URL:").grid(row=8, column=0, sticky="w", pady=7)
+        self._mk_wrapped_caption(c3, "GitHub Repo URL:").grid(row=11, column=0, sticky="w", pady=7)
         self.proj_gh_url_ent = ttk.Entry(c3, textvariable=self.pg_url_v, width=48)
-        self.proj_gh_url_ent.grid(row=8, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
+        self.proj_gh_url_ent.grid(row=11, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
 
-        self._mk_wrapped_caption(c3, "GitHub Folder:").grid(row=9, column=0, sticky="w", pady=7)
+        self._mk_wrapped_caption(c3, "GitHub Folder:").grid(row=12, column=0, sticky="w", pady=7)
         gh_dir_row = ttk.Frame(c3)
-        gh_dir_row.grid(row=9, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
+        gh_dir_row.grid(row=12, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
         w_gh_browse, self.proj_gh_browse_btn = self._make_fixed_action_btn(
             gh_dir_row, "Browse...", self._pick_github_dir, px_w=btn_w, px_h=btn_h,
         )
@@ -1895,17 +1940,17 @@ class SharedConsoleSetupForm(tk.Frame):
         self.proj_gh_dir_ent = ttk.Entry(gh_dir_row, textvariable=self.pg_dir_v, width=40)
         self.proj_gh_dir_ent.pack(side="left", fill="x", expand=True)
 
-        # Row 10: Full-width GitHub status text (never collides with or crushes action buttons)
-        self._mk_wrapped_caption(c3, "GitHub Status:").grid(row=10, column=0, sticky="w", pady=(7, 3))
+        # Row 13: Full-width GitHub status text (never collides with or crushes action buttons)
+        self._mk_wrapped_caption(c3, "GitHub Status:").grid(row=13, column=0, sticky="w", pady=(7, 3))
         self.proj_gh_status_lbl = tk.Label(
             c3, textvariable=self.pg_status_v, bg=PANE_EN_BG, fg="#334155",
             font=("Segoe UI", 8), anchor="w", justify="left",
         )
-        self.proj_gh_status_lbl.grid(row=10, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(7, 3))
+        self.proj_gh_status_lbl.grid(row=13, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(7, 3))
 
-        # Row 11: Right-aligned GitHub action buttons — Sync to GitHub (auto-audits) | GitHub Desktop
+        # Row 14: Right-aligned GitHub action buttons — Sync to GitHub (auto-audits) | GitHub Desktop
         gh_act = ttk.Frame(c3)
-        gh_act.grid(row=11, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(2, 6))
+        gh_act.grid(row=14, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(2, 6))
         self._gh_act_bar = gh_act
         w_gh_desk, self.proj_gh_desktop_btn = self._make_fixed_action_btn(
             gh_act, "GitHub Desktop", self._open_project_github_desktop, px_w=btn_w, px_h=btn_h,
@@ -1916,12 +1961,9 @@ class SharedConsoleSetupForm(tk.Frame):
         )
         w_gh_sync.pack(side="right", padx=(0, 8))
 
-        # Row 12: Deployed Capabilities Bar (read-only Skills / Tools / Templates dropdowns + Add/Request)
-        self._build_deployed_capabilities_bar(c3, "project", row=12)
-
-        # Row 13: Clean Footer Action Bar (pack right-side buttons BEFORE expanding status badge so buttons never shrink)
+        # Row 15: Clean Footer Action Bar (pack right-side buttons BEFORE expanding status badge so buttons never shrink)
         p_foot = ttk.Frame(c3)
-        p_foot.grid(row=13, column=0, columnspan=4, sticky="ew", pady=(8, 2))
+        p_foot.grid(row=15, column=0, columnspan=4, sticky="ew", pady=(8, 2))
         w_p_save, self.verify_proj_btn = self._make_fixed_action_btn(
             p_foot, "Verify / Save", self._verify_save_project, px_w=btn_w, px_h=btn_h, accent=True,
         )
@@ -2440,6 +2482,25 @@ class SharedConsoleSetupForm(tk.Frame):
             return list(getattr(self, "_proj_selected_subcats", []) or [])
         return [name for name, var in self._proj_subcat_vars.items() if bool(var.get())]
 
+    def _sync_build_exe_btn(self) -> None:
+        if hasattr(self, "proj_build_exe_btn"):
+            on = bool(self.p_standalone_v.get())
+            self.proj_build_exe_btn.configure(state=("normal" if on else "disabled"))
+
+    def _on_standalone_toggle(self) -> None:
+        self._mark_dirty("project")
+        self._sync_build_exe_btn()
+
+    def _trigger_build_standalone_exe(self) -> None:
+        if not bool(self.p_standalone_v.get()) or not callable(self._on_build_standalone_exe):
+            return
+        self._verify_save_project()
+        self._on_build_standalone_exe({
+            "name": self.pn_v.get().strip(),
+            "folder": self.pd_v.get().strip(),
+            "project_type": self.pt_v.get().strip(),
+        })
+
     def _render_project_subcategories(self) -> None:
         if not hasattr(self, "_proj_subcats_frame") or not self._proj_subcats_frame.winfo_exists():
             return
@@ -2459,9 +2520,9 @@ class SharedConsoleSetupForm(tk.Frame):
             self._proj_subcat_vars[name] = v
             cb = ttk.Checkbutton(
                 self._proj_subcats_frame, text=name, variable=v,
-                command=lambda: (self._sync_templates_for_context(), self._mark_dirty("project")),
+                command=lambda: (self._sync_templates_for_context(), self.refresh_deployed_capabilities("project"), self._mark_dirty("project")),
             )
-            cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 10), pady=1)
+            cb.grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, 8), pady=1)
         if hasattr(self, "_proj_ide_wrap"):
             try:
                 if hi_pt == "Software Application":
@@ -2695,8 +2756,8 @@ class SharedConsoleSetupForm(tk.Frame):
         ai_row = self._proj_ai_row if is_proj else self._task_ai_row
         st_lbl = self._proj_ai_status_lbl if is_proj else self._task_ai_status_lbl
         if choice == hpb.AI_GENERATE_OPTION:
-            ai_row.grid(row=(4 if is_proj else 5), column=0, columnspan=4, sticky="ew", pady=(4, 0))
-            st_lbl.grid(row=(5 if is_proj else 6), column=0, columnspan=4, sticky="w", pady=(1, 0))
+            ai_row.grid(row=(7 if is_proj else 5), column=0, columnspan=4, sticky="ew", pady=(4, 0))
+            st_lbl.grid(row=(8 if is_proj else 6), column=0, columnspan=4, sticky="w", pady=(1, 0))
             tpl = self._active_proj_tpl if is_proj else self._active_task_tpl
             self._render_template_fields(kind, tpl if (tpl and tpl.get("is_ai_generated")) else None)
         elif (not is_proj) and choice == STANDARD_ITEM_TEMPLATE:

@@ -25,8 +25,8 @@ IS_WINDOWS = sys.platform == "win32"
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 LOCAL_LLM_PORTS: tuple[tuple[int, str], ...] = (
-    (8080, "llama.cpp"),
     (11438, "LocalLLM"),
+    (8080, "llama.cpp"),
     (11434, "Ollama"),
     (1234, "LM Studio"),
     (8000, "OpenAI-Compatible"),
@@ -194,7 +194,8 @@ def discover_llm_servers(
             if rec and rec["base_url"] not in seen_urls:
                 seen_urls.add(rec["base_url"])
                 found.append(rec)
-    found.sort(key=lambda r: (0 if r["tier"] == "Local" else 1, r["host"], r["port"]))
+    _port_prio = {11438: 0, 8080: 1, 11434: 2, 1234: 3, 8000: 4}
+    found.sort(key=lambda r: (0 if r["tier"] == "Local" else 1, _port_prio.get(int(r.get("port") or 0), 9), r["host"], int(r.get("port") or 0)))
     return found
 
 

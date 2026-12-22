@@ -1,0 +1,8 @@
+{
+  "title": "LocalLLM KV-Cache Pre-Warming & VS-Code-Style Multi-Line Cline Composer",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "priority": "High",
+  "created_at": "2026-12-21",
+  "summary": "Added localhost-only background LocalLLM KV-cache pre-warming on startup/Project/Task switch with instant cancel on real prompts, plus a dark VS-Code/Chat-UI-style multi-line Cline Composer Bar (Enter=newline, Ctrl+Enter / ➤ Send button, 📎 Attach File chips)."
+}

@@ -211,6 +211,130 @@ def run_remote_command(
         return {"ok": False, "returncode": -1, "stdout": "", "stderr": vault.redact_secrets(str(ex))}
 
 
+def find_scp_exe(app_root: Path | None = None) -> str:
+    root = Path(app_root) if app_root else _hp.get_app_root()
+    cand = _hp.resolve_software_path(Path("OpenSSH") / "scp.exe", root)
+    if cand.is_file():
+        return str(cand)
+    sys_scp = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "scp.exe"
+    if sys_scp.is_file():
+        return str(sys_scp)
+    return shutil.which("scp") or "scp"
+
+
+def transfer_remote_file(
+    host: str,
+    local_path: str,
+    remote_path: str,
+    *,
+    direction: str = "upload",
+    port: int | str | None = None,
+    user: str = "",
+    recursive: bool = False,
+    timeout: float = 60.0,
+    app_root: Path | None = None,
+) -> dict[str, Any]:
+    """Transfer files to/from a remote Linux/macOS host via native OpenSSH scp.exe (secret-redacted & audited)."""
+    h = (host or "").strip()
+    lpath, rpath = (local_path or "").strip(), (remote_path or "").strip()
+    dir_norm = (direction or "upload").strip().lower()
+    if not h or is_localhost(h):
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": "Remote host is required for SCP file transfer."}
+    if not lpath or not rpath or dir_norm not in ("upload", "download"):
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": "Valid local_path, remote_path, and direction ('upload'|'download') are required."}
+    if dir_norm == "upload" and not Path(lpath).exists():
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": f"Local source path does not exist: {lpath}"}
+    eff_port = resolve_port("ssh", port)
+    scp_exe = find_scp_exe(app_root)
+    target_spec = f"{user}@{h}" if user else h
+    argv = [scp_exe, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if eff_port and eff_port != 22:
+        argv.extend(["-P", str(eff_port)])
+    if recursive:
+        argv.append("-r")
+    remote_arg = f"{target_spec}:{rpath}"
+    argv.extend([lpath, remote_arg] if dir_norm == "upload" else [remote_arg, lpath])
+    try:
+        with _hp.isolated_child_dll_dir():
+            proc = subprocess.run(
+                argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=max(5.0, float(timeout)), creationflags=_NO_WIN,
+            )
+        ok = proc.returncode == 0
+        out = vault.redact_secrets((proc.stdout or "").strip())[:4000]
+        err = vault.redact_secrets((proc.stderr or "").strip())[:4000]
+        _audit_remote("remote_transfer", {"host": h, "direction": dir_norm, "rc": proc.returncode}, "OK" if ok else "Failed", app_root=app_root)
+        return {"ok": ok, "returncode": int(proc.returncode), "direction": dir_norm, "stdout": out, "stderr": err}
+    except subprocess.TimeoutExpired:
+        _audit_remote("remote_transfer", {"host": h, "direction": dir_norm, "error": "timeout"}, "Timeout", app_root=app_root)
+        return {"ok": False, "returncode": -3, "stdout": "", "stderr": f"SCP transfer timed out after {timeout}s."}
+    except Exception as ex:
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": vault.redact_secrets(str(ex))}
+
+
+def _safe_tmux_session(session: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", (session or "ai-primer").strip())[:40]
+    return clean or "ai-primer"
+
+
+def tmux_send_command(
+    host: str,
+    command: str,
+    *,
+    session: str = "ai-primer",
+    port: int | str | None = None,
+    user: str = "",
+    readonly: bool = True,
+    wait_sec: float = 0.8,
+    timeout: float = 25.0,
+    app_root: Path | None = None,
+) -> dict[str, Any]:
+    """Send a live command into the shared side-by-side Linux tmux session and return recent pane output."""
+    cmd_txt = (command or "").strip()
+    if not cmd_txt:
+        return {"ok": False, "returncode": -1, "stdout": "", "stderr": "Empty command."}
+    if readonly and _DESTRUCTIVE_RE.search(cmd_txt):
+        _audit_remote("remote_tmux_blocked", {"host": host, "cmd": cmd_txt[:120]}, "Blocked", app_root=app_root)
+        return {"ok": False, "returncode": -2, "stdout": "", "stderr": "Blocked by read-only guardrail. Pass readonly=false only after user approval."}
+    sess = _safe_tmux_session(session)
+    sq_cmd = cmd_txt.replace("'", "'\"'\"'")
+    sleep_s = max(0.1, min(5.0, float(wait_sec or 0.8)))
+    bash_script = (
+        f"command -v tmux >/dev/null 2>&1 || {{ echo 'TMUX_MISSING: install tmux on target for shared side-by-side console'; exit 127; }}; "
+        f"tmux has-session -t '{sess}' 2>/dev/null || tmux new-session -d -s '{sess}'; "
+        f"tmux send-keys -t '{sess}' -l -- '{sq_cmd}'; tmux send-keys -t '{sess}' C-m; "
+        f"sleep {sleep_s:.2f}; tmux capture-pane -t '{sess}' -p -S -80"
+    )
+    return run_remote_command(
+        host, bash_script, os_type="Linux", protocol="ssh-dpapi",
+        port=port, user=user, timeout=timeout, readonly=False, app_root=app_root,
+    )
+
+
+def tmux_capture_pane(
+    host: str,
+    *,
+    session: str = "ai-primer",
+    lines: int = 120,
+    port: int | str | None = None,
+    user: str = "",
+    timeout: float = 15.0,
+    app_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read the latest live screen output from the shared side-by-side Linux tmux session."""
+    sess = _safe_tmux_session(session)
+    n_lines = max(20, min(500, int(lines or 120)))
+    bash_script = (
+        f"command -v tmux >/dev/null 2>&1 || {{ echo 'TMUX_MISSING'; exit 127; }}; "
+        f"tmux has-session -t '{sess}' 2>/dev/null || {{ echo 'TMUX_NO_SESSION:{sess}'; exit 0; }}; "
+        f"tmux capture-pane -t '{sess}' -p -S -{n_lines}"
+    )
+    return run_remote_command(
+        host, bash_script, os_type="Linux", protocol="ssh-dpapi",
+        port=port, user=user, timeout=timeout, readonly=True, app_root=app_root,
+    )
+
+
 def _mcp_tools_spec() -> list[dict[str, Any]]:
     return [
         {
@@ -253,6 +377,47 @@ def _mcp_tools_spec() -> list[dict[str, Any]]:
                 "required": ["host"],
             },
         },
+        {
+            "name": "remote_transfer_file",
+            "description": "Upload or download files/folders over native OpenSSH SCP to/from a Linux/macOS Workspace (audited, zero plaintext credentials).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"}, "local_path": {"type": "string"}, "remote_path": {"type": "string"},
+                    "direction": {"type": "string", "enum": ["upload", "download"], "default": "upload"},
+                    "port": {"type": "integer", "default": 0}, "user": {"type": "string", "default": ""},
+                    "recursive": {"type": "boolean", "default": False}, "timeout": {"type": "number", "default": 60},
+                },
+                "required": ["host", "local_path", "remote_path"],
+            },
+        },
+        {
+            "name": "remote_tmux_send",
+            "description": "Send a command into the shared side-by-side Linux tmux terminal session ('ai-primer') so both user and Cline see live execution concurrently (read-only guarded by default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"}, "command": {"type": "string"},
+                    "session": {"type": "string", "default": "ai-primer"},
+                    "port": {"type": "integer", "default": 0}, "user": {"type": "string", "default": ""},
+                    "readonly": {"type": "boolean", "default": True}, "wait_sec": {"type": "number", "default": 0.8},
+                },
+                "required": ["host", "command"],
+            },
+        },
+        {
+            "name": "remote_tmux_capture",
+            "description": "Read the latest visible output from the shared side-by-side Linux tmux session ('ai-primer') to inspect what the user or Open Interpreter just ran.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"}, "session": {"type": "string", "default": "ai-primer"},
+                    "lines": {"type": "integer", "default": 120}, "port": {"type": "integer", "default": 0},
+                    "user": {"type": "string", "default": ""},
+                },
+                "required": ["host"],
+            },
+        },
     ]
 
 
@@ -284,6 +449,26 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any], *, db_path: Path | None =
             port=a.get("port"), kind=str(a.get("kind") or "rdp"), app_root=app_root,
         )
         return {"ok": ok, "text": msg}
+    if name == "remote_transfer_file":
+        res = transfer_remote_file(
+            str(a.get("host") or ""), str(a.get("local_path") or ""), str(a.get("remote_path") or ""),
+            direction=str(a.get("direction") or "upload"), port=a.get("port"), user=str(a.get("user") or ""),
+            recursive=bool(a.get("recursive", False)), timeout=float(a.get("timeout") or 60.0), app_root=app_root,
+        )
+        return {"ok": bool(res["ok"]), "text": json.dumps(res, indent=2)}
+    if name == "remote_tmux_send":
+        res = tmux_send_command(
+            str(a.get("host") or ""), str(a.get("command") or ""),
+            session=str(a.get("session") or "ai-primer"), port=a.get("port"), user=str(a.get("user") or ""),
+            readonly=bool(a.get("readonly", True)), wait_sec=float(a.get("wait_sec") or 0.8), app_root=app_root,
+        )
+        return {"ok": bool(res["ok"]), "text": json.dumps(res, indent=2)}
+    if name == "remote_tmux_capture":
+        res = tmux_capture_pane(
+            str(a.get("host") or ""), session=str(a.get("session") or "ai-primer"),
+            lines=int(a.get("lines") or 120), port=a.get("port"), user=str(a.get("user") or ""), app_root=app_root,
+        )
+        return {"ok": bool(res["ok"]), "text": json.dumps(res, indent=2)}
     return {"ok": False, "text": f"Unknown tool: {name}"}
 
 

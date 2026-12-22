@@ -17,6 +17,7 @@ import hashlib
 import http.client
 import http.server
 import json
+import queue
 import re
 import socket
 import socketserver
@@ -730,15 +731,17 @@ def _fold_middle_messages(
     *,
     low_ratio: float = 0.52,
     min_tail_msgs: int = 14,
-) -> tuple[int, int, dict[str, Any] | None]:
-    """Chunk-fold oldest middle messages to ~low_ratio while preserving a healthy recent tail & mode/edit digest."""
+    archive_dir: Path | str | None = None,
+    trigger_reason: str = "",
+) -> tuple[int, int, dict[str, Any] | None, str]:
+    """Chunk-fold oldest middle messages to ~low_ratio while archiving them to disk & preserving mode/edit digest."""
     head_end = 0
     while head_end < len(msgs) and isinstance(msgs[head_end], dict) and msgs[head_end].get("role") in ("system", "developer"):
         head_end += 1
     if head_end < len(msgs) and isinstance(msgs[head_end], dict) and msgs[head_end].get("role") == "user":
         head_end += 1
     if len(msgs) - head_end <= 4:
-        return 0, head_end, None
+        return 0, head_end, None, ""
 
     low_target_tok = min(target_tok, max(2048, int(int(max_ctx_tokens or 32768) * float(low_ratio))))
     tools_tok = estimate_payload_tokens({"messages": [], "tools": work.get("tools") or work.get("functions") or []})
@@ -756,9 +759,10 @@ def _fold_middle_messages(
     if tail_start <= head_end:
         tail_start = rg.align_tail_boundary(msgs, head_end, max(head_end + 1, len(msgs) - min_tail_msgs))
 
-    folded, chosen_msg = 0, None
+    folded, chosen_msg, arch_path, last_middle = 0, None, "", []
     while head_end < tail_start < len(msgs):
         middle = msgs[head_end:tail_start]
+        last_middle = middle
         digest = rg.extract_folded_digest(
             middle, msgs[:head_end],
             strip_thinking_fn=strip_thinking_from_text,
@@ -775,7 +779,20 @@ def _fold_middle_messages(
         if nxt >= len(msgs) - 1 or nxt == tail_start:
             break
         tail_start = nxt
-    return folded, tail_start, chosen_msg
+    if folded > 0 and last_middle and archive_dir:
+        arch_path = rg.archive_compacted_messages(
+            last_middle, archive_dir, trigger_reason=trigger_reason, redact_fn=bk.vault.redact_secrets,
+        )
+        if arch_path:
+            digest = rg.extract_folded_digest(
+                last_middle, msgs[:head_end],
+                strip_thinking_fn=strip_thinking_from_text,
+                redact_fn=bk.vault.redact_secrets,
+                archive_path=arch_path,
+            )
+            chosen_msg = {"role": "user", "content": digest}
+            work["messages"] = msgs[:head_end] + [chosen_msg] + msgs[tail_start:]
+    return folded, tail_start, chosen_msg, arch_path
 
 
 def compact_payload_for_context(
@@ -786,16 +803,20 @@ def compact_payload_for_context(
     low_ratio: float = 0.52,
     anchor_cache: dict[str, dict[str, Any]] | None = None,
     anchor_key: str = "",
+    archive_dir: Path | str | None = None,
+    trigger_reason: str = "",
+    min_tail_msgs: int = 14,
+    bypass_anchor: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Chunk-compact an oversized OpenAI chat payload with sticky KV-cache prefix reuse & mode/edit preservation."""
+    """Chunk-compact & archive an oversized OpenAI chat payload with sticky KV-cache prefix reuse & mode/edit preservation."""
     before_tok = estimate_payload_tokens(body)
     target_tok = max(2048, int(int(max_ctx_tokens or 32768) * float(target_ratio)))
     raw_msgs = body.get("messages")
     if not isinstance(raw_msgs, list) or len(raw_msgs) <= 1:
-        return body, {"compacted": False, "before_tokens": before_tok, "after_tokens": before_tok, "summary": ""}
+        return body, {"compacted": False, "before_tokens": before_tok, "after_tokens": before_tok, "summary": "", "archive_path": ""}
 
     key = anchor_key or _compaction_anchor_key(raw_msgs, max_ctx_tokens)
-    if anchor_cache is not None and key in anchor_cache:
+    if (not bypass_anchor) and anchor_cache is not None and key in anchor_cache:
         anc = anchor_cache[key]
         he, fe, fmsg = int(anc.get("head_end") or 0), int(anc.get("fold_end") or 0), anc.get("fold_msg")
         if 0 < he < fe < len(raw_msgs) and isinstance(fmsg, dict):
@@ -815,32 +836,43 @@ def compact_payload_for_context(
                     "after_tokens": reused_tok,
                     "trimmed_tools": 0,
                     "folded_turns": fe - he,
+                    "archive_path": str(anc.get("archive_path") or ""),
                     "summary": f"Reused KV-cached compaction anchor: ~{before_tok:,} → ~{reused_tok:,} tok (prefix locked at msg {fe})",
                 }
 
     if before_tok <= target_tok:
-        return body, {"compacted": False, "before_tokens": before_tok, "after_tokens": before_tok, "summary": ""}
+        return body, {"compacted": False, "before_tokens": before_tok, "after_tokens": before_tok, "summary": "", "archive_path": ""}
 
     msgs = [dict(m) if isinstance(m, dict) else m for m in raw_msgs]
     work = dict(body, messages=msgs)
     trimmed, stripped, folded, fold_end = 0, 0, 0, 0
     fold_msg: dict[str, Any] | None = None
+    arch_path = ""
+    deduped = rg.deduplicate_superseded_tool_reads(msgs)
 
-    tool_idxs = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "tool"]
+    # Proactive archive triggers (cold_resume / mode_switch / watermark) fold & archive the original untrimmed
+    # middle slice first so full history is preserved on disk and the KV-cache prefix anchor locks immediately.
+    if trigger_reason in ("cold_resume", "mode_switch", "watermark") and len(msgs) > max(8, int(min_tail_msgs)):
+        folded, fold_end, fold_msg, arch_path = _fold_middle_messages(
+            work, msgs, max_ctx_tokens, target_tok, low_ratio=low_ratio,
+            min_tail_msgs=min_tail_msgs, archive_dir=archive_dir, trigger_reason=trigger_reason,
+        )
+
+    tool_idxs = [i for i, m in enumerate(work["messages"]) if isinstance(m, dict) and m.get("role") == "tool"]
     protected = set(tool_idxs[-4:])
     for cap in (2400, 1000):
         if estimate_payload_tokens(work) <= target_tok:
             break
         for i in tool_idxs:
             if i not in protected:
-                txt = _msg_content_to_text(msgs[i].get("content"))
+                txt = _msg_content_to_text(work["messages"][i].get("content"))
                 if len(txt) > cap:
-                    _set_msg_text(msgs[i], _trim_text_head_tail(txt, cap, "earlier tool output"))
+                    _set_msg_text(work["messages"][i], _trim_text_head_tail(txt, cap, "earlier tool output"))
                     trimmed += 1
 
     if estimate_payload_tokens(work) > target_tok:
-        for i in range(max(0, len(msgs) - 4)):
-            m = msgs[i]
+        for i in range(max(0, len(work["messages"]) - 4)):
+            m = work["messages"][i]
             if isinstance(m, dict) and m.get("role") == "assistant":
                 for rk in ("reasoning_content", "reasoning", "thought"):
                     if rk in m:
@@ -852,8 +884,11 @@ def compact_payload_for_context(
                     _set_msg_text(m, cleaned)
                     stripped += 1
 
-    if estimate_payload_tokens(work) > target_tok and len(msgs) > 8:
-        folded, fold_end, fold_msg = _fold_middle_messages(work, msgs, max_ctx_tokens, target_tok, low_ratio=low_ratio)
+    if folded == 0 and estimate_payload_tokens(work) > target_tok and len(msgs) > 8:
+        folded, fold_end, fold_msg, arch_path = _fold_middle_messages(
+            work, msgs, max_ctx_tokens, target_tok, low_ratio=low_ratio,
+            min_tail_msgs=min_tail_msgs, archive_dir=archive_dir, trigger_reason=trigger_reason,
+        )
 
     if estimate_payload_tokens(work) > target_tok:
         for cap in (4000, 1800, 900):
@@ -874,15 +909,21 @@ def compact_payload_for_context(
             he += 1
         if len(anchor_cache) >= 16:
             anchor_cache.pop(next(iter(anchor_cache)))
-        anchor_cache[key] = {"head_end": he, "fold_end": fold_end, "fold_msg": dict(fold_msg)}
+        anchor_cache[key] = {"head_end": he, "fold_end": fold_end, "fold_msg": dict(fold_msg), "archive_path": arch_path}
 
     after_tok = estimate_payload_tokens(work)
-    parts = [p for p in (f"trimmed {trimmed} tool output(s)" if trimmed else "", f"stripped {stripped} reasoning block(s)" if stripped else "", f"folded {folded} older message(s)" if folded else "") if p]
-    summary = f"Auto-compacted context: ~{before_tok:,} → ~{after_tok:,} tok" + (f" ({', '.join(parts)})" if parts else "")
+    parts = [p for p in (
+        f"deduped {deduped} read(s)" if deduped else "",
+        f"trimmed {trimmed} tool output(s)" if trimmed else "",
+        f"stripped {stripped} reasoning block(s)" if stripped else "",
+        f"archived {folded} older message(s)" if (folded and arch_path) else (f"folded {folded} older message(s)" if folded else ""),
+    ) if p]
+    arch_note = f" → {Path(arch_path).name}" if arch_path else ""
+    summary = f"Auto-compacted context: ~{before_tok:,} → ~{after_tok:,} tok" + (f" ({', '.join(parts)}{arch_note})" if parts else "")
     return work, {
         "compacted": after_tok < before_tok, "reused_anchor": False, "fold_end": fold_end,
-        "before_tokens": before_tok, "after_tokens": after_tok,
-        "trimmed_tools": trimmed, "folded_turns": folded, "summary": summary,
+        "before_tokens": before_tok, "after_tokens": after_tok, "deduped_reads": deduped,
+        "trimmed_tools": trimmed, "folded_turns": folded, "archive_path": arch_path, "summary": summary,
     }
 
 
@@ -965,13 +1006,13 @@ def build_failover_ladder(
             if is_sensitive:
                 return (
                     [],
-                    f"Blocked: {sens_detail} cannot route to Cloud, and prompt (~{est_tokens:,} tok) exceeds all Local/LAN context windows (max {max_ctx:,} tok). Start a New Cline Session or increase Local/LAN context_window.",
+                    f"Blocked: {sens_detail} cannot route to Cloud, and prompt (~{est_tokens:,} tok) exceeds all Local/LAN context windows (max {max_ctx:,} tok). Click 'Clear Cline' or increase Local/LAN context_window.",
                     est_tokens,
                     True,
                 )
             return (
                 [],
-                f"Prompt (~{est_tokens:,} tok) exceeds the maximum context window of all available LLMs ({max_ctx:,} tok). Start a New Cline Session or enable a larger-context LLM.",
+                f"Prompt (~{est_tokens:,} tok) exceeds the maximum context window of all available LLMs ({max_ctx:,} tok). Click 'Clear Cline' or enable a larger-context LLM.",
                 est_tokens,
                 False,
             )
@@ -1098,6 +1139,67 @@ def _forward_gemini_slot(
     return True, 200, "application/json", json.dumps(out, ensure_ascii=False).encode("utf-8")
 
 
+def format_user_friendly_router_error(
+    status: int,
+    err_txt: str,
+    *,
+    slot_name: str = "",
+    model_id: str = "",
+    base_url: str = "",
+    snum: int = 0,
+) -> str:
+    """Translate raw HTTP / LLM server JSON errors into calm, plain-English guidance for non-technical users."""
+    sname = (slot_name or f"LLM {snum}" if snum else "the active AI server").strip()
+    low = (err_txt or "").lower()
+    ov = bk.parse_context_overflow_error(err_txt)
+    if ov is not None or _CTX_OVERFLOW_STATUS_RE.search(err_txt or ""):
+        req_tok = int(ov[0]) if (ov and ov[0]) else 0
+        avail_tok = int(ov[1]) if (ov and ov[1]) else 0
+        is_lmstudio = (":1234" in (base_url or "")) or ("lm studio" in sname.lower())
+        if avail_tok and avail_tok <= 12288 and (is_lmstudio or (":11438" not in (base_url or ""))):
+            return (
+                f"The active AI server ({sname}) currently only has room for {avail_tok:,} tokens, "
+                f"which is too small for Cline's tools ({req_tok:,} needed). "
+                "Open LLM Setup to switch LLM 1 to the built-in Portable LocalLLM (32,768+ context), "
+                "increase the Context Length setting in your local AI server to at least 32,768, "
+                "or switch to Chat UI for quick questions."
+            )
+        if req_tok and avail_tok:
+            return (
+                f"This conversation has grown larger than {sname} can hold at once ({req_tok:,} vs {avail_tok:,} tokens). "
+                "Click 'Clear Cline' above to save a summary and start fresh, or select an AI model with a larger context window."
+            )
+        return (
+            f"This conversation exceeded {sname}'s memory limit. "
+            "Click 'Clear Cline' above to archive this chat and continue fresh, or choose a larger AI model."
+        )
+    if status in (401, 403) or "api key" in low or "unauthorized" in low or "authentication" in low:
+        return (
+            f"Could not connect to {sname} because its API key is missing or not accepted. "
+            "Open LLM Setup to enter or update your API key."
+        )
+    if status == 429 or "rate limit" in low or "quota" in low or "resource_exhausted" in low:
+        return (
+            f"{sname} is temporarily busy (rate or usage limit reached). "
+            "Please wait a moment and try again, or choose another online AI model."
+        )
+    if status == 404 or "model not found" in low or "not loaded" in low:
+        mdl_part = f" ('{model_id}')" if model_id else ""
+        return (
+            f"The selected AI model{mdl_part} is not currently loaded on {sname}. "
+            "Open LLM Setup to choose an available model or start LocalLLM."
+        )
+    if status >= 500 or "timed out" in low or "timeout" in low:
+        return (
+            f"{sname} had a temporary server hiccup (HTTP {status}). "
+            "Please try sending your message again, or pick another online AI model."
+        )
+    return (
+        f"{sname} could not complete that request right now. "
+        "Please try again, click 'Clear Cline' to start a fresh chat, or check Logs\\errors.jsonl for technical details."
+    )
+
+
 def _open_upstream_request(
     base_url: str,
     payload: dict[str, Any],
@@ -1136,6 +1238,99 @@ def _open_upstream_request(
     return conn, resp
 
 
+_PREFILL_LOG_RE = re.compile(
+    r"prompt processing,\s*n_tokens\s*=\s*(\d+),\s*progress\s*=\s*([0-9.]+),\s*t\s*=\s*([0-9.]+)\s*s\s*/\s*([0-9.]+)\s*tokens per second"
+)
+
+
+def _read_local_prefill_progress(base_url: str, req_wall_start: float) -> dict[str, Any] | None:
+    """Read the latest live llama-server.log prefill progress line for localhost LocalLLM without extra HTTP load."""
+    if not bk.is_localhost_url(base_url or ""):
+        return None
+    try:
+        log_p = bk.IDE_ROOT / "LocalLLM" / "llama-server.log"
+        if not log_p.is_file():
+            return None
+        st = log_p.stat()
+        if st.st_mtime < (req_wall_start - 1.0):
+            return None
+        with open(log_p, "rb") as fh:
+            if st.st_size > 4096:
+                fh.seek(-4096, 2)
+            tail = fh.read().decode("utf-8", errors="ignore")
+        matches = list(_PREFILL_LOG_RE.finditer(tail))
+        if not matches:
+            return None
+        m = matches[-1]
+        n_tok = int(m.group(1))
+        prog = max(0.0, min(1.0, float(m.group(2))))
+        el_s = max(0.1, float(m.group(3)))
+        tps = max(0.1, float(m.group(4)))
+        pct = max(1, min(99, int(round(prog * 100.0))))
+        est_rem = max(1.0, el_s * ((1.0 - prog) / prog)) if 0.01 <= prog < 0.995 else 0.0
+        return {"pct": pct, "n_tokens": n_tok, "tps": round(tps, 1), "elapsed_s": round(el_s, 1), "est_rem_s": round(est_rem, 1)}
+    except Exception:
+        return None
+
+
+def _abort_http_conn(conn: http.client.HTTPConnection | None, resp: http.client.HTTPResponse | None = None) -> None:
+    """Shutdown and close the raw socket so a blocked resp.readline() thread unblocks immediately on Windows."""
+    socks = []
+    if conn is not None and getattr(conn, "sock", None) is not None:
+        socks.append(conn.sock)
+    raw = getattr(getattr(resp, "fp", None), "raw", None)
+    rsock = getattr(raw, "_sock", None)
+    if rsock is not None and rsock not in socks:
+        socks.append(rsock)
+    for s in socks:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            if hasattr(s, "_real_close"):
+                s._real_close()
+            else:
+                s.close()
+        except Exception:
+            pass
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _start_sse_line_reader(
+    resp: http.client.HTTPResponse,
+    conn: http.client.HTTPConnection | None,
+    *,
+    max_timeout: float,
+) -> tuple[queue.Queue[tuple[str, Any]], threading.Event]:
+    """Read resp.readline() on a daemon thread so keepalive polling never sets a short socket timeout (avoids SocketIO poisoning)."""
+    if conn is not None and conn.sock is not None:
+        try:
+            conn.sock.settimeout(max(float(max_timeout), 10.0) + 10.0)
+        except Exception:
+            pass
+    line_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+    stop_ev = threading.Event()
+
+    def _reader() -> None:
+        try:
+            while not stop_ev.is_set():
+                ln = resp.readline()
+                line_q.put(("line", ln))
+                if not ln:
+                    break
+        except Exception as ex:
+            if not stop_ev.is_set():
+                line_q.put(("err", ex))
+
+    threading.Thread(target=_reader, daemon=True, name="auto-router-sse-reader").start()
+    return line_q, stop_ev
+
+
 class AutoRouterServer:
     """In-process loopback OpenAI-compatible proxy routing per request across LLM 1 -> LLM 2 -> LLM 3."""
 
@@ -1162,6 +1357,7 @@ class AutoRouterServer:
         sse_keepalive_sec: float = 5.0,
         model_load_probe: Callable[[dict[str, Any], str, str], dict[str, Any]] | None = None,
         on_chat_ui_exit: Callable[[], None] | None = None,
+        archive_dir_provider: Callable[[], Path | str | None] | None = None,
     ) -> None:
         self._slots_provider = slots_provider
         self._states_provider = states_provider
@@ -1183,6 +1379,7 @@ class AutoRouterServer:
         self._sse_keepalive_sec = max(0.2, float(sse_keepalive_sec))
         self._model_load_probe = model_load_probe
         self._on_chat_ui_exit = on_chat_ui_exit
+        self._archive_dir_provider = archive_dir_provider
         self._cooldown_until: dict[int, float] = {}
         self._think_ema_sec: dict[str, float] = {}
         self._thought_signatures: dict[str, dict[str, Any]] = {}
@@ -1192,6 +1389,11 @@ class AutoRouterServer:
         self._ollama_ctx: dict[tuple[int, str], int] = {}
         self._ollama_max_cap: dict[tuple[int, str], int] = {}
         self._compaction_anchors: dict[str, dict[str, Any]] = {}
+        self._session_state: dict[str, dict[str, Any]] = {}
+        self._declined_switches: dict[tuple[str, int, int], str] = {}
+        self._warm_lock = threading.Lock()
+        self._warm_conn: http.client.HTTPConnection | None = None
+        self._warm_gen: int = 0
         self._last_route: dict[str, Any] = {}
         self._httpd: _ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1204,6 +1406,71 @@ class AutoRouterServer:
                 cb(str(msg))
             except Exception:
                 pass
+
+    def _get_archive_dir(self) -> Path | None:
+        fn = self._archive_dir_provider
+        if fn is None:
+            return None
+        try:
+            d = fn()
+            return Path(d) if d else None
+        except Exception:
+            return None
+
+    def _maybe_proactive_compact_for_slot(
+        self,
+        req_body: dict[str, Any],
+        slot: dict[str, Any],
+        *,
+        is_cloud_slot: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Proactively archive & prune stale context on Local/LAN slots only at KV-cache-friendly boundaries."""
+        msgs = req_body.get("messages")
+        if is_cloud_slot or not isinstance(msgs, list) or len(msgs) <= 8:
+            return req_body, {"compacted": False}
+        snum = int(slot.get("slot") or 0)
+        slot_ctx = max(8192, int(bk._effective_slot_context(slot) or 32768))
+        est_tok = estimate_payload_tokens(req_body)
+        conv_key = _compaction_anchor_key(msgs, 0)
+        anc_key = _compaction_anchor_key(msgs, slot_ctx)
+        cur_mode = rg.detect_latest_session_mode(msgs)
+        with self._lock:
+            prev = dict(self._session_state.get(conv_key) or {})
+            has_anchor = anc_key in self._compaction_anchors
+        prev_slot = int(prev.get("slot") or 0)
+        prev_mode = str(prev.get("mode") or "")
+        is_cold = (prev_slot != snum)
+        mode_flipped = bool(prev_mode and cur_mode and cur_mode != prev_mode)
+        cold_thresh = max(18000, int(slot_ctx * 0.45))
+        watermark_thresh = int(slot_ctx * 0.72)
+
+        trigger = ""
+        target_ratio, low_ratio, bypass_anc, min_tail = 0.72, 0.45, False, 10
+        if mode_flipped and est_tok > 20000:
+            trigger, target_ratio, low_ratio, bypass_anc, min_tail = "mode_switch", 0.48, 0.40, True, 8
+        elif is_cold and est_tok > cold_thresh:
+            trigger, target_ratio, low_ratio, bypass_anc, min_tail = "cold_resume", 0.45, 0.38, False, 8
+        elif has_anchor or est_tok > watermark_thresh:
+            trigger, target_ratio, low_ratio, bypass_anc, min_tail = "watermark", 0.72, 0.45, False, 10
+
+        with self._lock:
+            if len(self._session_state) >= 16 and conv_key not in self._session_state:
+                self._session_state.pop(next(iter(self._session_state)))
+            self._session_state[conv_key] = {"slot": snum, "mode": cur_mode or prev_mode}
+        if not trigger:
+            return req_body, {"compacted": False}
+        arch_dir = self._get_archive_dir()
+        with self._lock:
+            out_b, cinfo = compact_payload_for_context(
+                req_body, slot_ctx,
+                target_ratio=target_ratio, low_ratio=low_ratio,
+                anchor_cache=self._compaction_anchors, anchor_key=anc_key,
+                archive_dir=arch_dir, trigger_reason=trigger,
+                min_tail_msgs=min_tail, bypass_anchor=bypass_anc,
+            )
+        if cinfo.get("compacted") and not cinfo.get("reused_anchor"):
+            self._emit_status(cinfo["summary"])
+        return out_b, cinfo
 
     def _is_auto_select_active(self, sel_nums: list[int] | None) -> bool:
         if self._is_auto_select_provider is not None:
@@ -1254,10 +1521,12 @@ class AutoRouterServer:
         from_ctx: int,
         to_ctx: int,
         is_mandatory: bool,
-    ) -> bool:
+        cur_offline: bool = False,
+    ) -> str:
+        """Return normalized decision: 'switch' | 'stay' | 'compact' | 'new_session' | 'cancel'."""
         cb = self._on_confirm_switch
         if cb is None:
-            return True
+            return "switch"
         req = {
             "from_slot": int(cur_info.get("slot") or 0),
             "from_name": str(cur_info.get("name") or ""),
@@ -1269,15 +1538,24 @@ class AutoRouterServer:
             "to_model": str(cand_slot.get("model") or ""),
             "reason": why_text,
             "is_mandatory": bool(is_mandatory),
+            "cur_offline": bool(cur_offline),
+            "can_compact": (not cur_offline) and (from_ctx > 0) and (est_tokens > int(from_ctx * 0.70)),
             "est_tokens": int(est_tokens),
             "from_ctx": int(from_ctx),
             "to_ctx": int(to_ctx),
         }
         with self._confirm_lock:
             try:
-                return bool(cb(req))
+                raw_ans = cb(req)
             except Exception:
-                return False
+                return "cancel" if is_mandatory else "stay"
+        if isinstance(raw_ans, str):
+            norm = raw_ans.strip().lower()
+            if norm in ("switch", "yes", "approve", "true"):
+                return "switch"
+            if norm in ("compact", "new_session", "cancel", "stay"):
+                return norm
+        return "switch" if bool(raw_ans) else ("cancel" if is_mandatory else "stay")
 
     @staticmethod
     def _send_synthetic_chat_reply(
@@ -1443,20 +1721,22 @@ class AutoRouterServer:
         saw_any_chunk = False
         first_tok_budget = float(first_token_timeout if first_token_timeout is not None else self._upstream_timeout)
         last_data_t = time.monotonic()
-        poll_to = min(self._sse_keepalive_sec, 5.0)
-        if conn is not None and conn.sock is not None:
-            try:
-                conn.sock.settimeout(poll_to)
-            except Exception:
-                pass
+        req_wall_start = time.time() - max(0.0, last_data_t - t_req_start)
+        line_q, stop_reader = _start_sse_line_reader(
+            resp, conn, max_timeout=max(first_tok_budget, self._upstream_timeout),
+        )
+        poll_iv = min(0.5, self._sse_keepalive_sec)
         while True:
             try:
-                raw_line = resp.readline()
-            except (socket.timeout, TimeoutError):
+                kind, item = line_q.get(timeout=poll_iv)
+            except queue.Empty:
                 now_t = time.monotonic()
                 silent_s = now_t - last_data_t
                 limit_s = first_tok_budget if not saw_any_chunk else self._upstream_timeout
                 if silent_s >= limit_s:
+                    stop_reader.set()
+                    _abort_http_conn(conn, resp)
+                    conn = None
                     raise TimeoutError(
                         f"Upstream silent for {int(silent_s)}s (budget={int(limit_s)}s, cold_load={is_cold_load})"
                     )
@@ -1464,13 +1744,32 @@ class AutoRouterServer:
                     handler.wfile.write(b": loading model\n\n" if (is_cold_load and not saw_any_chunk) else b": keepalive\n\n")
                     handler.wfile.flush()
                     last_ka = now_t
-                if (not saw_any_chunk) and is_cold_load and (now_t - last_emit >= 0.5):
+                if (not saw_any_chunk) and (now_t - last_emit >= 0.75):
                     last_emit = now_t
-                    self._emit_thinking({
-                        "phase": "loading", "model": model_id, "slot": snum,
-                        "server": slot_name, "elapsed_s": max(0.0, now_t - t_req_start),
-                    })
+                    el_now = max(0.0, now_t - t_req_start)
+                    if is_cold_load:
+                        self._emit_thinking({
+                            "phase": "loading", "model": model_id, "slot": snum,
+                            "server": slot_name, "elapsed_s": el_now,
+                        })
+                    elif (not is_cloud_slot) and el_now >= 1.5:
+                        pf = _read_local_prefill_progress(base_url, req_wall_start)
+                        if pf is not None:
+                            self._emit_thinking({
+                                "phase": "prefill", "model": model_id, "slot": snum,
+                                "pct": pf["pct"], "n_tokens": pf["n_tokens"],
+                                "tps": pf["tps"], "est_rem_s": pf["est_rem_s"], "elapsed_s": el_now,
+                            })
+                        else:
+                            self._emit_thinking({
+                                "phase": "prefill", "model": model_id, "slot": snum,
+                                "pct": 0, "elapsed_s": el_now,
+                            })
                 continue
+            if kind == "err":
+                stop_reader.set()
+                raise item
+            raw_line = item
             if not raw_line:
                 break
             now = time.monotonic()
@@ -1536,12 +1835,9 @@ class AutoRouterServer:
                     loop_guard.snooze(now=time.monotonic())
                     self._emit_status(f"User chose to let LLM {snum} ({model_id}) continue thinking.")
                 else:
-                    if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                        conn = None
+                    stop_reader.set()
+                    _abort_http_conn(conn, resp)
+                    conn = None
                     stop_notice = f"\n\n[Auto-Router stopped generation after loop detection: {trip_reason}. Please redirect or clarify.]"
                     self._emit_status(f"Loop breaker stopped LLM {snum}: {trip_reason}")
                     self._write_sse_chunk(handler, {"id": "chatcmpl-loopstop", "object": "chat.completion.chunk", "created": int(time.time()), "model": model_id, "choices": [{"index": 0, "delta": {"content": stop_notice}, "finish_reason": "stop"}]})
@@ -1570,6 +1866,9 @@ class AutoRouterServer:
             if is_oll_done:
                 self._flush_sse_done(handler, tfilter, model_id)
                 break
+        stop_reader.set()
+        _abort_http_conn(conn, resp)
+        conn = None
         return tfilter, loop_guard, conn
 
     def _emit_thinking(self, info: dict[str, Any]) -> None:
@@ -1623,6 +1922,7 @@ class AutoRouterServer:
     def reset_cooldowns(self) -> None:
         with self._lock:
             self._cooldown_until.clear()
+            self._declined_switches.clear()
 
     def mark_slot_failed(self, slot_num: int) -> None:
         with self._lock:
@@ -1680,7 +1980,126 @@ class AutoRouterServer:
         self._thread.start()
         return self.base_url
 
+    def cancel_prewarm(self) -> None:
+        """Immediately abort any in-flight background KV-cache pre-warm so real user prompts never wait."""
+        with self._warm_lock:
+            self._warm_gen += 1
+            conn = self._warm_conn
+            self._warm_conn = None
+        if conn is not None:
+            _abort_http_conn(conn)
+
+    def prewarm_local_context(
+        self,
+        slot: dict[str, Any],
+        messages_path: str | Path | None,
+        cache_dir: str | Path | None,
+        *,
+        mode: str = "plan",
+    ) -> bool:
+        """Speculatively pre-warm localhost LocalLLM's KV cache in the background (strictly Local/localhost only)."""
+        if not isinstance(slot, dict) or (slot.get("tier") or "Local") != "Local":
+            return False
+        base_url = str(slot.get("base_url") or "").strip().rstrip("/")
+        model_id = str(slot.get("model") or "").strip()
+        snum = int(slot.get("slot") or 1)
+        if not base_url or not model_id or not bk.is_localhost_url(base_url):
+            return False
+        snap = rg.load_kv_prefix_snapshot(cache_dir, mode=mode)
+        sys_msg = snap.get("system") if isinstance(snap, dict) else None
+        tools = snap.get("tools") if isinstance(snap, dict) else []
+        msgs = rg.build_prewarm_openai_messages(messages_path, sys_msg)
+        if not msgs:
+            return False
+        # Ensure payload ends cleanly with a user turn so llama-server prefills the full prefix and emits 1 token
+        if msgs[-1].get("role") != "user":
+            msgs.append({"role": "user", "content": "Ready."})
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "messages": msgs,
+            "max_tokens": 1,
+            "stream": False,
+            "cache_prompt": True,
+        }
+        if tools:
+            payload["tools"] = tools
+        est_tok = estimate_payload_tokens(payload)
+        slot_ctx = max(8192, int(bk._effective_slot_context(slot) or 32768))
+        if est_tok > int(slot_ctx * 0.90):
+            return False
+        self.cancel_prewarm()
+        with self._warm_lock:
+            my_gen = self._warm_gen
+
+        def _warm_worker() -> None:
+            t0 = time.monotonic()
+            wall0 = time.time()
+            self._emit_thinking({"phase": "warming", "model": model_id, "slot": snum, "pct": 0, "elapsed_s": 0.0})
+            done_ev = threading.Event()
+            ok_flag = [False]
+
+            def _do_req() -> None:
+                conn = None
+                try:
+                    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+                    parsed = urllib.parse.urlparse(endpoint)
+                    host = parsed.hostname or "127.0.0.1"
+                    port = parsed.port or 80
+                    path = (parsed.path or "/v1/chat/completions") + (f"?{parsed.query}" if parsed.query else "")
+                    conn = http.client.HTTPConnection(host, port, timeout=8.0)
+                    conn.connect()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(180.0)
+                    with self._warm_lock:
+                        if my_gen != self._warm_gen:
+                            _abort_http_conn(conn)
+                            return
+                        self._warm_conn = conn
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    conn.request("POST", path, body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))})
+                    resp = conn.getresponse()
+                    _ = resp.read(2048)
+                    ok_flag[0] = (200 <= int(resp.status) < 300)
+                except Exception:
+                    ok_flag[0] = False
+                finally:
+                    with self._warm_lock:
+                        if self._warm_conn is conn:
+                            self._warm_conn = None
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    done_ev.set()
+
+            threading.Thread(target=_do_req, daemon=True, name="auto-router-kv-prewarm-io").start()
+            while not done_ev.wait(timeout=0.75):
+                with self._warm_lock:
+                    if my_gen != self._warm_gen:
+                        return
+                el = max(0.0, time.monotonic() - t0)
+                pf = _read_local_prefill_progress(base_url, wall0)
+                if pf is not None:
+                    self._emit_thinking({
+                        "phase": "warming", "model": model_id, "slot": snum,
+                        "pct": pf["pct"], "tps": pf["tps"], "est_rem_s": pf["est_rem_s"], "elapsed_s": el,
+                    })
+                else:
+                    self._emit_thinking({"phase": "warming", "model": model_id, "slot": snum, "pct": 0, "elapsed_s": el})
+            with self._warm_lock:
+                if my_gen != self._warm_gen:
+                    return
+            if ok_flag[0]:
+                self._emit_thinking({"phase": "warm_ready", "model": model_id, "slot": snum, "elapsed_s": round(time.monotonic() - t0, 1)})
+            else:
+                self._emit_thinking({"phase": "done", "model": "", "slot": 0})
+
+        threading.Thread(target=_warm_worker, daemon=True, name="auto-router-kv-prewarm").start()
+        return True
+
     def stop(self) -> None:
+        self.cancel_prewarm()
         srv = self._httpd
         self._httpd = None
         self.port = 0
@@ -1692,6 +2111,7 @@ class AutoRouterServer:
                 pass
 
     def _handle_chat(self, handler: http.server.BaseHTTPRequestHandler, body: dict[str, Any]) -> None:
+        self.cancel_prewarm()
         all_slots = list(self._slots_provider() or [])
         sel_nums = None
         if self._selected_slots_provider is not None:
@@ -1707,8 +2127,32 @@ class AutoRouterServer:
         states = dict(self._states_provider() or {})
         with self._lock:
             cd_snap = dict(self._cooldown_until)
-        ladder, reason, est_tokens, is_sens = build_failover_ladder(body, slots, states, cooldown_until=cd_snap)
+            prev_r_snap = dict(self._last_route)
         ctx_mgmt_note = ""
+        # Proactively archive & compact for an online Local/sticky slot BEFORE build_failover_ladder() so
+        # Auto-Router does NOT needlessly escalate to LAN/Cloud and spam switch popups when Local fits cleanly!
+        last_u_pre, _ = _extract_texts(body)
+        pre_ov = _detect_inline_override(last_u_pre)
+        if pre_ov not in ("lan", "cloud", "llm2", "llm3") and isinstance(body.get("messages"), list) and len(body["messages"]) > 8:
+            now_m = time.monotonic()
+            online_local = [
+                s for s in sorted(slots, key=lambda x: int(x.get("slot") or 0))
+                if s.get("enabled", 1)
+                and (s.get("model") or "").strip()
+                and (s.get("tier") or "Local") == "Local"
+                and (states.get(int(s["slot"])) or ("green", ""))[0] not in ("red", "amber")
+                and cd_snap.get(int(s["slot"]), 0.0) <= now_m
+            ]
+            pref_loc = None
+            if prev_r_snap.get("slot"):
+                pref_loc = next((s for s in online_local if int(s["slot"]) == int(prev_r_snap["slot"])), None)
+            if pref_loc is None and online_local:
+                pref_loc = online_local[0]
+            if pref_loc is not None:
+                body, pre_cinfo = self._maybe_proactive_compact_for_slot(body, pref_loc, is_cloud_slot=False)
+                if pre_cinfo.get("compacted") and not pre_cinfo.get("reused_anchor"):
+                    ctx_mgmt_note = f" [archived {pre_cinfo['before_tokens']:,}→{pre_cinfo['after_tokens']:,} tok]"
+        ladder, reason, est_tokens, is_sens = build_failover_ladder(body, slots, states, cooldown_until=cd_snap)
         if not ladder and ("exceeds" in (reason or "").lower()):
             # Option A: (1) Auto-expand managed LocalLLM context first if hardware allows;
             #           (2) Otherwise transparently compact older tool outputs/turns to fit the ceiling.
@@ -1763,6 +2207,7 @@ class AutoRouterServer:
                 with self._lock:
                     body, cinfo = compact_payload_for_context(
                         body, max_avail_ctx, target_ratio=0.80, anchor_cache=self._compaction_anchors,
+                        archive_dir=self._get_archive_dir(), trigger_reason="overflow",
                     )
                 if cinfo.get("compacted"):
                     self._emit_status(cinfo["summary"])
@@ -1770,13 +2215,21 @@ class AutoRouterServer:
                     ladder, reason, est_tokens, is_sens = build_failover_ladder(body, slots, states, cooldown_until=cd_snap)
         if not ladder:
             self._emit_status(reason)
+            self._emit_exchange({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "slot": 0, "name": "Auto-Router", "model": AUTO_ROUTER_MODEL_ID,
+                "provider": "auto-router", "base_url": self.base_url, "reason": reason,
+                "status": 503, "ok": False, "elapsed_ms": 0,
+                "error_body": bk.vault.redact_secrets(str(reason)),
+                "request": summarize_exchange_payload(body, include_full_on_error=True),
+            })
             low_r = (reason or "").lower()
             if "no active (online)" in low_r or "no enabled llm" in low_r:
                 friendly = (
                     "No active (online) LLM server/model is currently available.\n\n"
                     "To continue:\n"
                     "- Turn ON the LocalLLM toggle switch in the Active Project strip, OR\n"
-                    "- Enable/configure an online LAN or Cloud LLM server via 'Change' in Active Project."
+                    "- Enable/configure an online LAN or Cloud LLM server via 'Setup' in Active Project."
                 )
                 self._send_synthetic_chat_reply(
                     handler, AUTO_ROUTER_MODEL_ID, friendly, want_stream=bool(body.get("stream")), slot_num=0,
@@ -1835,6 +2288,8 @@ class AutoRouterServer:
         last_err = "All eligible LLM slots failed."
         fail_err_for_switch = ""
         declined_msg = ""
+        declined_action = ""
+        conv_key_sw = _compaction_anchor_key(body.get("messages") or [], 0)
         attempted_slots: set[int] = set()
         sse_headers_sent = False
         queue_slots: list[tuple[dict[str, Any], bool]] = [(s, False) for s in ladder]
@@ -1858,11 +2313,23 @@ class AutoRouterServer:
                         fail_err=fail_err_for_switch, est_tokens=est_tokens,
                         from_ctx=from_ctx, to_ctx=to_ctx, cur_offline=cur_offline,
                     )
-                    approved = self._request_switch_approval(
-                        baseline_info, slot, why_sw,
-                        est_tokens=est_tokens, from_ctx=from_ctx, to_ctx=to_ctx, is_mandatory=is_mand,
-                    )
-                    if approved:
+                    sw_key = (conv_key_sw, cur_snum, snum)
+                    with self._lock:
+                        cached_dec = self._declined_switches.get(sw_key, "")
+                    if cached_dec:
+                        decision = cached_dec
+                    else:
+                        decision = self._request_switch_approval(
+                            baseline_info, slot, why_sw,
+                            est_tokens=est_tokens, from_ctx=from_ctx, to_ctx=to_ctx,
+                            is_mandatory=is_mand, cur_offline=cur_offline,
+                        )
+                        if decision in ("stay", "cancel", "new_session"):
+                            with self._lock:
+                                if len(self._declined_switches) >= 32 and sw_key not in self._declined_switches:
+                                    self._declined_switches.pop(next(iter(self._declined_switches)))
+                                self._declined_switches[sw_key] = decision
+                    if decision == "switch":
                         self._emit_status(f"User approved LLM switch -> LLM {snum} ({slot.get('name', '')} / {cand_model}).")
                         baseline_info = {
                             "slot": snum,
@@ -1871,13 +2338,30 @@ class AutoRouterServer:
                             "model": cand_model,
                         }
                     else:
+                        declined_action = decision
                         declined_msg = (
                             f"LLM switch from LLM {cur_snum} ({cur_model}) to LLM {snum} ({cand_model}) "
                             "was declined by user."
                         )
+                        if decision == "new_session":
+                            declined_msg = (
+                                f"Started a fresh Cline session instead of switching to LLM {snum} ({cand_model}). "
+                                "Please send your prompt again in the new session."
+                            )
                         self._emit_status(f"{declined_msg} Staying on LLM {cur_snum}.")
-                        # If current slot is still online and hasn't failed yet, stay on it (compacting context if needed)
-                        if cur_slot_obj is not None and (not cur_offline) and cur_snum not in attempted_slots:
+                        if not cached_dec:
+                            self._emit_exchange({
+                                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                "slot": snum, "name": str(slot.get("name") or f"LLM {snum}"), "model": cand_model,
+                                "provider": str(slot.get("provider") or "openai"), "base_url": str(slot.get("base_url") or ""),
+                                "reason": why_sw, "status": 409, "ok": False, "elapsed_ms": 0,
+                                "error_body": bk.vault.redact_secrets(f"{declined_msg} [choice={decision}] ({why_sw})"),
+                                "request": summarize_exchange_payload(body, include_full_on_error=False),
+                            })
+                        if decision == "new_session":
+                            break
+                        # If user chose stay/compact and current slot is online & not yet tried, retry compacted on current slot!
+                        if decision in ("stay", "compact") and cur_slot_obj is not None and (not cur_offline) and cur_snum not in attempted_slots:
                             queue_slots.insert(idx, (cur_slot_obj, True))
                         continue
             attempted_slots.add(snum)
@@ -1897,11 +2381,23 @@ class AutoRouterServer:
             req_body = dict(body)
             if not is_cloud_slot:
                 req_body, _pruned_t = rg.prune_unused_local_tools(req_body, is_cloud=False)
+                # Snapshot exact (system, pruned_tools) prefix per mode so future startups pre-warm a 100% KV hit
+                _arch_d = self._get_archive_dir()
+                if _arch_d is not None and isinstance(req_body.get("messages"), list) and req_body["messages"]:
+                    _sys0 = req_body["messages"][0]
+                    if isinstance(_sys0, dict) and _sys0.get("role") in ("system", "developer"):
+                        _m_snap = rg.detect_latest_session_mode(req_body["messages"]) or "plan"
+                        rg.save_kv_prefix_snapshot(
+                            _arch_d, _m_snap, _sys0, req_body.get("tools") or [],
+                            redact_fn=bk.vault.redact_secrets,
+                        )
+                req_body, _cinfo_pro = self._maybe_proactive_compact_for_slot(req_body, slot, is_cloud_slot=False)
             if stay_compacted:
                 stay_ctx = int(bk._effective_slot_context(slot) or 32768)
                 with self._lock:
                     req_body, cinfo_s = compact_payload_for_context(
                         req_body, stay_ctx, target_ratio=0.78, anchor_cache=self._compaction_anchors,
+                        archive_dir=self._get_archive_dir(), trigger_reason="stay_compacted",
                     )
                 if cinfo_s.get("compacted"):
                     self._emit_status(f"Staying on LLM {snum}: {cinfo_s['summary']}")
@@ -1967,14 +2463,18 @@ class AutoRouterServer:
                         self._on_route(route_info)
                     except Exception:
                         pass
-                handler.send_response(st_g)
-                handler.send_header("Content-Type", ctype_g)
-                handler.send_header("Content-Length", str(len(out_g)))
-                handler.send_header("X-Auto-Router-Slot", str(snum))
-                handler.send_header("X-Auto-Router-Model", model_id)
-                handler.send_header("Connection", "close")
-                handler.end_headers()
-                handler.wfile.write(out_g)
+                if sse_headers_sent and want_stream:
+                    handler.wfile.write(out_g)
+                    handler.wfile.flush()
+                else:
+                    handler.send_response(st_g)
+                    handler.send_header("Content-Type", ctype_g)
+                    handler.send_header("Content-Length", str(len(out_g)))
+                    handler.send_header("X-Auto-Router-Slot", str(snum))
+                    handler.send_header("X-Auto-Router-Model", model_id)
+                    handler.send_header("Connection", "close")
+                    handler.end_headers()
+                    handler.wfile.write(out_g)
                 return
             conn: http.client.HTTPConnection | None = None
             try:
@@ -2059,18 +2559,24 @@ class AutoRouterServer:
                         "request": summarize_exchange_payload(fwd_body, include_full_on_error=True),
                     })
                     if _CTX_OVERFLOW_STATUS_RE.search(err_txt):
+                        ov_learn = bk.parse_context_overflow_error(err_txt)
+                        if ov_learn and ov_learn[1] and int(ov_learn[1]) > 0:
+                            bk.set_live_slot_context(snum, int(ov_learn[1]))
                         self.mark_slot_failed(snum)
                     if idx < len(queue_slots):
                         last_err = f"LLM {snum} HTTP {status}: {err_txt[:220]}"
                         fail_err_for_switch = last_err
                         conn.close()
                         continue
-                    # Reactive Option A recovery on final slot: if server returned context-overflow HTTP 400,
-                    # try managed LocalLLM auto-grow first, otherwise compact payload and retry once transparently.
+                    # Reactive auto-recovery on final slot:
+                    # (1) Managed LocalLLM -> auto-grow ctx-size, (2) Ollama -> retry with larger num_ctx,
+                    # (3) External server -> compact conversation history.
                     if _CTX_OVERFLOW_STATUS_RE.search(err_txt) and not getattr(self, "_in_reactive_retry", False):
                         ov = bk.parse_context_overflow_error(err_txt)
                         req_t = int(ov[0]) if ov else max(est_tokens + 2048, 36000)
                         avail_t = int(ov[1]) if (ov and ov[1]) else int(bk._effective_slot_context(slot) or 32768)
+                        if avail_t > 0:
+                            bk.set_live_slot_context(snum, avail_t)
                         conn.close()
                         conn = None
                         retry_body = None
@@ -2083,6 +2589,14 @@ class AutoRouterServer:
                                 with self._lock:
                                     self._cooldown_until.pop(snum, None)
                                 retry_body = dict(fwd_body)
+                        if retry_body is None and (":11434" in (base_url or "") or "ollama" in str(slot.get("name") or "").lower()):
+                            want_ollama_ctx = max(32768, min(131072, ((req_t + 4096) // 4096 + 1) * 4096))
+                            ol_body = dict(fwd_body)
+                            ol_opts = dict(ol_body.get("options") or {}) if isinstance(ol_body.get("options"), dict) else {}
+                            ol_opts["num_ctx"] = want_ollama_ctx
+                            ol_body["options"] = ol_opts
+                            self._emit_status(f"Auto-expanding Ollama context to {want_ollama_ctx:,} tokens and retrying...")
+                            retry_body = ol_body
                         if retry_body is None:
                             with self._lock:
                                 comp_b, cinfo = compact_payload_for_context(
@@ -2098,20 +2612,36 @@ class AutoRouterServer:
                                 fwd_body = retry_body
                             else:
                                 err_bytes = resp.read(8192)
+                                err_txt = err_bytes.decode("utf-8", errors="replace")
                     if status >= 400:
                         self._emit_thinking({"phase": "done", "model": model_id, "slot": snum})
+                        friendly_msg = format_user_friendly_router_error(
+                            status, err_txt,
+                            slot_name=str(slot.get("name") or f"LLM {snum}"),
+                            model_id=model_id, base_url=base_url, snum=snum,
+                        )
+                        try:
+                            bk.log_error(
+                                "auto_router_upstream_http",
+                                f"LLM {snum} ({model_id}) HTTP {status}: {err_txt[:500]}",
+                                context={"slot": snum, "model": model_id, "base_url": base_url, "status": status},
+                            )
+                        except Exception:
+                            pass
                         if sse_headers_sent:
-                            err_msg = f"[Auto-Router] LLM {snum} ({model_id}) returned HTTP {status}: {err_bytes.decode('utf-8', errors='replace')[:400]}"
-                            self._write_sse_chunk(handler, {"id": "chatcmpl-err", "object": "chat.completion.chunk", "created": int(time.time()), "model": model_id, "choices": [{"index": 0, "delta": {"content": err_msg}, "finish_reason": "stop"}]})
+                            self._write_sse_chunk(handler, {"id": "chatcmpl-err", "object": "chat.completion.chunk", "created": int(time.time()), "model": model_id, "choices": [{"index": 0, "delta": {"content": friendly_msg}, "finish_reason": "stop"}]})
                             handler.wfile.write(b"data: [DONE]\n\n")
                             handler.wfile.flush()
+                        elif want_stream:
+                            self._send_synthetic_chat_reply(handler, model_id, friendly_msg, want_stream=True, slot_num=snum)
                         else:
+                            out_b = json.dumps({"error": {"message": friendly_msg, "type": "user_friendly_error"}}).encode("utf-8")
                             handler.send_response(status)
-                            handler.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
-                            handler.send_header("Content-Length", str(len(err_bytes)))
+                            handler.send_header("Content-Type", "application/json")
+                            handler.send_header("Content-Length", str(len(out_b)))
                             handler.send_header("Connection", "close")
                             handler.end_headers()
-                            handler.wfile.write(err_bytes)
+                            handler.wfile.write(out_b)
                         if conn is not None:
                             conn.close()
                         return
@@ -2135,12 +2665,15 @@ class AutoRouterServer:
 
                 ctype = "text/event-stream" if (want_stream or (not use_ollama_native and "text/event-stream" in (resp.getheader("Content-Type") or "").lower())) else "application/json"
                 if want_stream or "text/event-stream" in ctype.lower():
+                    if not sse_headers_sent:
+                        self._send_sse_headers(handler, status, snum, model_id)
+                        sse_headers_sent = True
                     tfilter, loop_guard, conn = self._stream_upstream_to_client(
                         handler, conn, resp, status=status, snum=snum, model_id=model_id,
                         prov=prov, base_url=base_url, ema_key=ema_key, est_think=est_think,
                         t_req_start=t_req_start, hide_thinking=hide_thinking,
                         is_cloud_slot=is_cloud_slot, use_ollama_native=use_ollama_native,
-                        headers_already_sent=sse_headers_sent, first_token_timeout=eff_timeout,
+                        headers_already_sent=True, first_token_timeout=eff_timeout,
                         is_cold_load=is_cold_load, slot_name=slot_name,
                     )
                     self._emit_thinking({"phase": "done", "model": model_id, "slot": snum})
@@ -2205,20 +2738,43 @@ class AutoRouterServer:
                     "request": summarize_exchange_payload(fwd_body, include_full_on_error=True),
                 })
                 self.mark_slot_failed(snum)
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+                _abort_http_conn(conn, locals().get("resp"))
                 continue
         self._emit_thinking({"phase": "done", "model": "", "slot": 0})
+        final_err_msg = declined_msg if (declined_msg and len(attempted_slots) <= 1) else f"Auto-Router failover exhausted: {last_err}"
+        final_code = 409 if (declined_msg and len(attempted_slots) <= 1) else 502
+        if not attempted_slots:
+            self._emit_exchange({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "slot": 0, "name": "Auto-Router", "model": AUTO_ROUTER_MODEL_ID,
+                "provider": "auto-router", "base_url": self.base_url, "reason": reason,
+                "status": final_code, "ok": False, "elapsed_ms": 0,
+                "error_body": bk.vault.redact_secrets(final_err_msg),
+                "request": summarize_exchange_payload(body, include_full_on_error=False),
+            })
         if sse_headers_sent:
             msg_out = declined_msg if (declined_msg and len(attempted_slots) <= 1) else f"[Auto-Router] Request failed: {last_err}"
             self._write_sse_chunk(handler, {"id": "chatcmpl-fail", "object": "chat.completion.chunk", "created": int(time.time()), "model": AUTO_ROUTER_MODEL_ID, "choices": [{"index": 0, "delta": {"content": msg_out}, "finish_reason": "stop"}]})
             handler.wfile.write(b"data: [DONE]\n\n")
             handler.wfile.flush()
             return
-        if declined_msg and not attempted_slots or (declined_msg and len(attempted_slots) <= 1):
+        if declined_msg and (not attempted_slots or len(attempted_slots) <= 1):
+            # On streaming Cline requests, return a clean HTTP 200 SSE guidance reply so Cline's built-in
+            # 4xx auto-retry loop does NOT immediately re-send the request and spam the user again!
+            if want_stream:
+                guidance = (
+                    declined_msg
+                    if declined_action == "new_session"
+                    else (
+                        f"[Auto-Router] {declined_msg}\n\n"
+                        "Because the current LLM could not complete this request as-is, you can:\n"
+                        "- Click 'Clear Cline' to archive & clear accumulated context and continue on your Local LLM,\n"
+                        "- Increase the Context Window in LLM 'Setup' (or turn ON LocalLLM if stopped), OR\n"
+                        "- Select another online LLM in the Active Project dropdown."
+                    )
+                )
+                self._send_synthetic_chat_reply(handler, AUTO_ROUTER_MODEL_ID, guidance, want_stream=True, slot_num=0)
+                return
             handler._send_json(409, {"error": {"message": declined_msg, "type": "user_declined_llm_switch"}})
             return
         handler._send_json(502, {"error": {"message": f"Auto-Router failover exhausted: {last_err}"}})
@@ -2245,6 +2801,7 @@ def start_auto_router(
     is_auto_select_provider: Callable[[], bool] | None = None,
     on_confirm_loop_stop: Callable[[dict[str, Any]], bool] | None = None,
     on_chat_ui_exit: Callable[[], None] | None = None,
+    archive_dir_provider: Callable[[], Path | str | None] | None = None,
 ) -> AutoRouterServer:
     global _ACTIVE_ROUTER
     with _ROUTER_LOCK:
@@ -2274,6 +2831,8 @@ def start_auto_router(
                 _ACTIVE_ROUTER._on_confirm_loop_stop = on_confirm_loop_stop
             if on_chat_ui_exit is not None:
                 _ACTIVE_ROUTER._on_chat_ui_exit = on_chat_ui_exit
+            if archive_dir_provider is not None:
+                _ACTIVE_ROUTER._archive_dir_provider = archive_dir_provider
             return _ACTIVE_ROUTER
         srv = AutoRouterServer(
             slots_provider, states_provider,
@@ -2288,6 +2847,7 @@ def start_auto_router(
             is_auto_select_provider=is_auto_select_provider,
             on_confirm_loop_stop=on_confirm_loop_stop,
             on_chat_ui_exit=on_chat_ui_exit,
+            archive_dir_provider=archive_dir_provider,
         )
         srv.start()
         _ACTIVE_ROUTER = srv

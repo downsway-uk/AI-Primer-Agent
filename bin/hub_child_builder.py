@@ -230,10 +230,10 @@ def load_app_profile(search_dir: str | Path) -> dict[str, Any] | None:
 
 
 def get_active_app_profile() -> dict[str, Any] | None:
-    """Return active Child .exe profile if running with a bundled/root app_profile.json; else None."""
+    """Return active Child .exe profile only when a bundled/root app_profile.json marks is_standalone_app=True."""
     for base in (_hp.get_app_root(), _hp.get_bundle_root()):
         prof = load_app_profile(base)
-        if prof and prof.get("project_type"):
+        if prof and prof.get("project_type") and bool(prof.get("is_standalone_app", False)):
             return prof
     return None
 
@@ -291,6 +291,255 @@ def provision_managed_project_workspace(
         "ok": True, "managed_dir": str(managed_dir), "source_dir": str(src),
         "profile_path": str(prof_path), "profile": profile, "onboarding": ob,
     }
+
+
+def _parse_git_origin_url(folder: Path) -> str:
+    """Safely extract origin remote URL from .git/config (stripping any embedded user:pass credentials)."""
+    cfg = folder / ".git" / "config"
+    if not cfg.is_file():
+        return ""
+    try:
+        txt = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    in_origin = False
+    for raw in txt.splitlines():
+        s = raw.strip()
+        if s.startswith("["):
+            in_origin = (s.lower() == '[remote "origin"]')
+            continue
+        if in_origin and s.lower().startswith("url"):
+            parts = s.split("=", 1)
+            if len(parts) == 2:
+                return re.sub(r"^(https?://)[^/@]+@", r"\1", parts[1].strip())
+    return ""
+
+
+def inspect_folder_for_project_details(
+    folder_path: str | Path,
+    project_type: str = "",
+    *,
+    summary: str = "",
+    is_standalone_app: bool = False,
+) -> dict[str, Any]:
+    """Read-only fast pre-scan of a target folder to pre-fill Project Details and detect existing content."""
+    import hub_projects as hproj
+
+    p = Path(folder_path) if str(folder_path or "").strip() else Path()
+    exists = bool(str(folder_path or "").strip()) and p.is_dir()
+    skip = {".git", "node_modules", "__pycache__", ".venv", "venv", ".build_venv", "Software", "LocalLLM", "Data"}
+    sample_entries: list[str] = []
+    file_count = 0
+    if exists:
+        try:
+            for ent in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+                if ent.name in skip:
+                    continue
+                if len(sample_entries) < 24:
+                    sample_entries.append(ent.name + ("/" if ent.is_dir() else ""))
+                file_count += 1
+                if file_count >= 200:
+                    break
+        except OSError:
+            pass
+
+    val = hproj.validate_project_folder(p) if exists else {"valid": False, "missing": ["Project.md", ".clinerules", ".clineignore"]}
+    git_url = _parse_git_origin_url(p) if exists else ""
+    names_low = {e.rstrip("/").lower() for e in sample_entries}
+    if ".vscode" in names_low:
+        pref_ide = "VS Code"
+    elif ".idea" in names_low:
+        pref_ide = "JetBrains IDE"
+    elif any(n.endswith((".sln", ".csproj", ".vbproj")) for n in names_low):
+        pref_ide = "Visual Studio"
+    else:
+        pref_ide = "Embedded Cline / CLI"
+
+    raw_pt = (project_type or "").strip()
+    builtin_types = set(hproj.HIGH_LEVEL_PROJECT_TYPES) | set(hproj.PLATFORM_TEMPLATE_DIRS.keys())
+    is_builtin = (not raw_pt) or (raw_pt in builtin_types)
+
+    ob = analyze_project_onboarding_needs(
+        p if exists else Path(),
+        raw_pt or "Software Application",
+        scope_description=summary,
+        include_remote_access=(raw_pt in ("IT Services", "WordPress & Websites")),
+    )
+    stacks = list(ob.get("detected_stacks") or [])
+    suggested_type = raw_pt
+    if not suggested_type:
+        if "WordPress" in stacks:
+            suggested_type = "WordPress & Websites"
+        elif any(s in stacks for s in ("Proxmox VE", "Docker / Compose")):
+            suggested_type = "IT Services"
+        elif stacks:
+            suggested_type = "Software Application"
+        else:
+            suggested_type = "Software Application" if is_standalone_app else "IT Services"
+
+    hi_type, rec_subs = hproj.normalize_project_type_and_subcategories(suggested_type, [])
+    stack_to_sub = {
+        "Python": "Python", "PowerShell": "PowerShell", "PHP": "PHP", ".NET / C#": "C# / VB.NET",
+        "C / C++": "C / C++", "Excel VBA": "Excel VBA",
+        "Docker / Compose": "Docker & Docker Compose", "Proxmox VE": "Proxmox VE & Virtualization",
+        "WordPress": "WordPress Core / Plugins / Themes",
+    }
+    valid_subs = set(hproj.list_subcategories_for_type(hi_type))
+    for st in stacks:
+        mapped = stack_to_sub.get(st, "")
+        if mapped and mapped in valid_subs and mapped not in rec_subs:
+            rec_subs.append(mapped)
+
+    return {
+        "folder": str(p) if str(folder_path or "").strip() else "",
+        "exists": exists, "has_content": exists and file_count > 0,
+        "file_count": file_count, "sample_entries": sample_entries,
+        "already_initialized": bool(val.get("valid", False)),
+        "detected_stacks": stacks, "suggested_project_type": suggested_type,
+        "recommended_subcategories": rec_subs,
+        "github_repo_url": git_url, "github_local_dir": str(p) if git_url else "",
+        "preferred_ide": pref_ide,
+        "is_builtin_type": is_builtin, "custom_type_needs_provisioning": not is_builtin,
+        "recommended_skills": list(ob.get("recommended_skills") or []),
+        "missing_skills": list(ob.get("missing_skills") or []),
+        "recommended_tools": list(ob.get("recommended_tools") or []),
+        "recommended_mcps": list(ob.get("recommended_mcps") or []),
+    }
+
+
+def build_new_project_onboarding_prompt(
+    project_name: str,
+    project_type: str,
+    project_dir: str | Path,
+    *,
+    summary: str = "",
+    is_standalone_app: bool = False,
+    scan: dict[str, Any] | None = None,
+) -> str:
+    """Build a tailored Plan-mode onboarding brief for Cline when creating/onboarding a new Project or Standalone App."""
+    sc = scan or inspect_folder_for_project_details(project_dir, project_type, summary=summary, is_standalone_app=is_standalone_app)
+    kind_lbl = "Standalone Application (own app folder + Child .exe eligible)" if is_standalone_app else "Managed Project in AI Primer Agent Portfolio"
+    has_existing = bool(sc.get("has_content"))
+    is_custom = bool(sc.get("custom_type_needs_provisioning"))
+    stacks_s = ", ".join(sc.get("detected_stacks") or []) or "(none detected yet)"
+    subs_s = ", ".join(sc.get("recommended_subcategories") or []) or "(to be determined)"
+    skills_s = ", ".join(sc.get("recommended_skills") or []) or "(core baseline)"
+    tools_s = ", ".join(sc.get("recommended_tools") or []) or "(core baseline)"
+
+    lines = [
+        f"New Project Onboarding Request (Plan Mode): '{project_name}'",
+        f"- Kind: {kind_lbl}",
+        f"- Project Type: {project_type} ({'New Custom Type — FOSS Skills/Tools Provisioning Required' if is_custom else 'Built-in Project Type'})",
+        f"- Project Folder: {project_dir}",
+        f"- Folder State: {'Existing content detected (' + str(sc.get('file_count', 0)) + ' top-level entries; stacks: ' + stacks_s + ')' if has_existing else 'New / empty folder'}",
+        f"- Pre-Detected Sub-Categories: {subs_s}",
+        f"- Pre-Detected IDE: {sc.get('preferred_ide') or 'Embedded Cline / CLI'}",
+    ]
+    if sc.get("github_repo_url"):
+        lines.append(f"- Pre-Detected Git Remote: {sc['github_repo_url']}")
+    lines.extend([
+        f"- Baseline Skills Attached: {skills_s}",
+        f"- Baseline Tools Attached: {tools_s}",
+        "",
+        "## User High-Level Summary",
+        (summary or "(No summary entered — ask the user for project goals after scanning the folder.)").strip(),
+        "",
+        "## Required Steps (Follow app-owner-onboarding Skill)",
+    ])
+    if has_existing:
+        lines.append("1. **Scan Existing Functionality (Read-Only First):** Inspect pre-existing files in the Project Folder to understand architecture, languages, frameworks, build/test commands, services, and entry points.")
+    else:
+        lines.append("1. **Design Baseline Structure:** Based on the user's summary, propose the initial folder structure, tech stack, and living documentation.")
+    lines.append(
+        "2. **Auto-Determine `Project Details` & Ask Only for Gaps:** Populate all discoverable fields in `app_profile.json` (`subcategories`, `scope_description`, `preferred_ide`, `is_standalone_app`, `github_repo_url`, `skills`, `tools`, `mcps`) — these auto-sync into AI Primer Agent's `Project Details` form. Ask the user concise follow-up questions ONLY for information you cannot determine from the folder or summary."
+    )
+    if is_custom:
+        lines.append(
+            f"3. **New Project Type Provisioning (Workflow C — FOSS Only):** Because '{project_type}' is a new custom Project Type, use Web Search and `docs-hub` MCP to research and propose required Free & Open Source (FOSS) Skills (`.cline/skills/<skill>/SKILL.md`), Tools/CLIs/MCPs, and User-Input Templates (`Templates/`). Present the deployment plan before installing."
+        )
+    else:
+        lines.append(
+            "3. **Confirm Pre-Configured Skills & Tools:** Verify the built-in baseline Skills, Tools, and Templates cover the user's summary; flag any optional additions."
+        )
+    lines.append(
+        "4. **Establish Living Ownership Docs (After User Confirmation):** Update `Project.md` (with `## Quick State`), `Specifications.md`, `Testing.md`, `.clinerules`, `.clineignore`, and `app_profile.json` non-destructively (zero plaintext secrets)."
+    )
+    return "\n".join(lines)
+
+
+def sync_project_details_from_profile(project_dir: str | Path, *, db_path: Path | None = None) -> dict[str, Any]:
+    """Sync AI-discovered fields from <project_dir>/app_profile.json back into SQLite Project Details."""
+    prof = load_app_profile(project_dir)
+    if not prof:
+        return {"synced": False, "reason": "no_profile"}
+    try:
+        import hub_db as db
+        pdir = str(Path(project_dir))
+        subs = [str(x).strip() for x in (prof.get("subcategories") or []) if str(x).strip()]
+        scope = str(prof.get("scope_description") or "").strip()
+        pref_ide = str(prof.get("preferred_ide") or "").strip()
+        is_sa = prof.get("is_standalone_app")
+        kwargs: dict[str, Any] = {"db_path": db_path}
+        if subs:
+            kwargs["subcategories"] = subs
+        if scope:
+            kwargs["scope_description"] = scope
+        if pref_ide:
+            kwargs["preferred_ide"] = pref_ide
+        if is_sa is not None:
+            kwargs["is_standalone_app"] = bool(is_sa)
+        db.set_project_properties(pdir, **kwargs)
+        gh_url = str(prof.get("github_repo_url") or "").strip()
+        gh_dir = str(prof.get("github_local_dir") or "").strip()
+        if gh_url or gh_dir:
+            norm_p = pdir.lower().rstrip("\\/")
+            pr = next(
+                (p for p in db.query_projects_and_tasks(db_path=db_path) if str(p.get("folder_path") or p.get("project_dir") or "").lower().rstrip("\\/") == norm_p),
+                None,
+            )
+            if pr and pr.get("id"):
+                upd: dict[str, Any] = {}
+                if gh_url and not str(pr.get("github_repo_url") or "").strip():
+                    upd["github_repo_url"] = gh_url
+                if gh_dir and not str(pr.get("github_local_dir") or "").strip():
+                    upd["github_local_dir"] = gh_dir
+                if upd:
+                    db.update_project_fields(int(pr["id"]), upd, db_path=db_path)
+        # Auto-sync AI-deployed project skills (.cline/skills/*), templates (Templates/*), and profile skills/tools into UI dropdowns
+        synced_caps: dict[str, list[str]] = {"skills": [], "tools": [], "templates": []}
+        try:
+            import hub_capabilities as hcap
+            disk_skills: list[str] = []
+            sk_dir = Path(project_dir) / ".cline" / "skills"
+            if sk_dir.is_dir():
+                for ent in sorted(sk_dir.iterdir(), key=lambda x: x.name.lower()):
+                    if ent.is_dir() and (ent / "SKILL.md").is_file():
+                        disk_skills.append(ent.name)
+            for sname in list(prof.get("skills") or []) + disk_skills:
+                sn = str(sname or "").strip()
+                if sn and sn not in synced_caps["skills"]:
+                    hcap.save_attached_capability("project", pdir, "Skill", sn, db_path=db_path)
+                    synced_caps["skills"].append(sn)
+            for tname in list(prof.get("tools") or []) + [f"{m} MCP" for m in (prof.get("mcps") or []) if m]:
+                tn = str(tname or "").strip()
+                if tn and tn not in synced_caps["tools"]:
+                    hcap.save_attached_capability("project", pdir, "Tool", tn, db_path=db_path)
+                    synced_caps["tools"].append(tn)
+            tpl_names = [str(x).strip() for x in (prof.get("templates") or []) if str(x).strip()]
+            tpl_dir = Path(project_dir) / "Templates"
+            if tpl_dir.is_dir():
+                for ent in sorted(tpl_dir.iterdir(), key=lambda x: x.name.lower()):
+                    if ent.is_file() and ent.stem not in tpl_names:
+                        tpl_names.append(ent.stem)
+            for tpl_n in tpl_names:
+                if tpl_n not in synced_caps["templates"]:
+                    hcap.save_attached_capability("project", pdir, "Template", tpl_n, db_path=db_path)
+                    synced_caps["templates"].append(tpl_n)
+        except Exception:
+            pass
+        return {"synced": True, "subcategories": subs, "preferred_ide": pref_ide, "is_standalone_app": bool(is_sa), "capabilities": synced_caps}
+    except Exception as ex:
+        return {"synced": False, "error": str(ex)}
 
 
 def build_child_exe_from_profile(

@@ -72,6 +72,21 @@ Write-Host "[*] Workspace : $root_dir" -ForegroundColor Cyan
 Write-Host "[*] Output    : $out_dir" -ForegroundColor Cyan
 Write-Host "[*] Python    : $host_py" -ForegroundColor Cyan
 
+if (-not $SkipSuite) {
+    $suite_py = Join-Path $root_dir "bin\test_dev_hub.py"
+
+    if (Test-Path -LiteralPath $suite_py) {
+        Write-Host "[*] Running mandatory pre-release test gate (bin\test_dev_hub.py --offline-only)..." -ForegroundColor Cyan
+        & $host_py -u $suite_py --offline-only
+
+        if ($LASTEXITCODE -ne 0) {
+            throw "Pre-release automated test gate failed (exit $LASTEXITCODE). Aborting EXE build."
+        }
+
+        Write-Host "[PASS] Pre-release test gate passed 100%." -ForegroundColor Green
+    }
+}
+
 if (Test-Path -LiteralPath $venv_py) {
     $venv_cfg = Join-Path $venv_dir "pyvenv.cfg"
     $stale_venv = $false

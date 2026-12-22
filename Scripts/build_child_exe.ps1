@@ -62,12 +62,14 @@ $tpl_root     = Join-Path $root_dir "Templates"
 $skills_root  = Join-Path $root_dir "Skills"
 
 $hidden_mods = @(
-    "hub_paths", "hub_auto_router", "hub_backend", "hub_child_builder", "hub_console_setup_ui",
+    "hub_paths", "hub_auto_router", "hub_backend", "hub_capabilities", "hub_chat_ui",
+    "hub_child_builder", "hub_console_setup_ui",
     "hub_db", "hub_db_v3", "hub_db_targets", "hub_mcp_schema_proxy", "hub_debug_tools",
     "hub_embedded_cline", "hub_enhancements_ui", "hub_github", "hub_installer", "hub_llm_discovery",
     "hub_logger", "hub_playbooks", "hub_playbook_ui", "hub_portable_llm", "hub_project_wizard_ui",
     "hub_projects", "hub_router_guards", "hub_skills", "hub_setup_ui", "hub_template_engine",
-    "hub_vault", "hub_web_search", "hub_docs_mcp", "gemini_relay", "sysadmin_backend", "sysadmin_installer"
+    "hub_vault", "hub_web_search", "hub_docs_mcp", "gemini_relay", "sysadmin_backend", "sysadmin_installer",
+    "customtkinter"
 )
 
 if ($profile.include_remote_access) { $hidden_mods += "hub_remote_ops" }
@@ -100,6 +102,28 @@ foreach ($sk in @($profile.skills)) {
     }
 }
 
+# Stage any AI-deployed project-scoped skills (<Project>\.cline\skills\*) and templates (<Project>\Templates\*)
+$proj_roots = @()
+if (-not [string]::IsNullOrWhiteSpace($profile.source_dir)) { $proj_roots += $profile.source_dir }
+if (-not [string]::IsNullOrWhiteSpace($profile.managed_project_dir)) { $proj_roots += $profile.managed_project_dir }
+$proj_roots += (Split-Path -Parent $ProfilePath)
+
+foreach ($pr in ($proj_roots | Select-Object -Unique)) {
+    $proj_sk_dir = Join-Path $pr ".cline\skills"
+    if (Test-Path -LiteralPath $proj_sk_dir) {
+        foreach ($sd in (Get-ChildItem -LiteralPath $proj_sk_dir -Directory -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $sd.FullName -Destination (Join-Path $stage_skills $sd.Name) -Recurse -Force
+        }
+    }
+
+    $proj_tpl_dir = Join-Path $pr "Templates"
+    if (Test-Path -LiteralPath $proj_tpl_dir) {
+        foreach ($td in (Get-ChildItem -LiteralPath $proj_tpl_dir -ErrorAction SilentlyContinue)) {
+            Copy-Item -LiteralPath $td.FullName -Destination (Join-Path $stage_tpl $td.Name) -Recurse -Force
+        }
+    }
+}
+
 $data_pairs = @(
     "$ProfilePath;.", "$(Join-Path $bin_dir 'gemini_relay_node.cjs');bin",
     "$(Join-Path $bin_dir 'hub_web_search.py');bin", "$(Join-Path $bin_dir 'hub_docs_mcp.py');bin",
@@ -120,10 +144,13 @@ if ($profile.include_remote_access) {
 
 if ($profile.include_open_interpreter) {
     $data_pairs += "$(Join-Path $bin_dir 'hub_open_interpreter.py');bin"
-
+    $oi_dir = Join-Path $sysadmin_dir "OpenInterpreter"
+    if (Test-Path -LiteralPath $oi_dir) { $data_pairs += "$oi_dir;SysAdmin\OpenInterpreter" }
+}
 
 $pi_args = @(
     "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
+    "--collect-data", "customtkinter",
     "--name", $exe_name, "--distpath", $out_dir,
     "--workpath", (Join-Path $build_tmp "work"), "--specpath", (Join-Path $build_tmp "spec"),
     "--paths", $bin_dir, "--paths", $sysadmin_dir, "--paths", $sysadmin_bin
@@ -162,8 +189,4 @@ if (-not $SkipSmokeTest) {
     }
 
     Write-Host "[PASS] Child smoke test: $((Get-Content -LiteralPath $smoke_out -Raw).Trim())" -ForegroundColor Green
-}
-
-    $oi_dir = Join-Path $sysadmin_dir "OpenInterpreter"
-    if (Test-Path -LiteralPath $oi_dir) { $data_pairs += "$oi_dir;SysAdmin\OpenInterpreter" }
 }

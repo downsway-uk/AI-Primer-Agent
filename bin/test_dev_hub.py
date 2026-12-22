@@ -318,10 +318,10 @@ def test_06_seven_project_types_it_services_and_templates() -> str:
         ext_proj = Path(td) / "ExternalApps" / "ClientPortal"
         ext_proj.mkdir(parents=True)
         (ext_proj / "secret_marker.txt").write_text("external_only", encoding="utf-8")
-        # 1. External folder -> creates Junction (Windows) or Symlink (POSIX)
+        # 1. External folder -> creates safe non-traversable .project_link.json pointer file (never an NTFS junction)
         j1 = proj.ensure_project_junction(ext_proj, "ClientPortal", projects_root=fake_projects)
-        assert j1["ok"] and j1["status"] == "created" and proj.is_reparse_or_symlink(j1["link_path"]), j1
-        assert (Path(j1["link_path"]) / "secret_marker.txt").is_file()
+        assert j1["ok"] and j1["status"] == "created" and Path(j1["link_path"]).is_file() and not proj.is_reparse_or_symlink(j1["link_path"]), j1
+        assert json.loads(Path(j1["link_path"]).read_text(encoding="utf-8")).get("target_path") == str(ext_proj.resolve())
         # 2. Idempotent re-open -> reuses existing link
         j2 = proj.ensure_project_junction(ext_proj, "ClientPortal", projects_root=fake_projects)
         assert j2["ok"] and j2["status"] == "already_linked" and Path(j2["link_path"]) == Path(j1["link_path"]), j2
@@ -338,19 +338,28 @@ def test_06_seven_project_types_it_services_and_templates() -> str:
         ext_proj2.mkdir(parents=True)
         j_col = proj.ensure_project_junction(ext_proj2, "ClientPortal", projects_root=fake_projects)
         assert j_col["ok"] and j_col["status"] == "created" and Path(j_col["link_path"]) != Path(j1["link_path"]), j_col
-        # 6. GitHub sync & audit MUST skip external junctions cleanly
+        # 6. GitHub sync & audit MUST skip external pointer files/junctions cleanly
         import hub_github as hgh
         gh_dst = Path(td) / "GitHubMirror"
         (fake_suite / "README.md").write_text("# Demo\n", encoding="utf-8")
         sync_r = hgh.sync_workspace_to_github_folder(fake_suite, gh_dst, app_root=IDE_ROOT)
-        assert sync_r["ok"] and not (gh_dst / "Projects" / "ClientPortal").exists(), sync_r
-        # Clean up junctions before TemporaryDirectory teardown
+        assert sync_r["ok"] and not (gh_dst / "Projects" / "ClientPortal").exists() and not (gh_dst / "Projects" / "ClientPortal.project_link.json").exists(), sync_r
+        assert j1.get("kind") == "pointer_file" and Path(j1["link_path"]).is_file(), j1
+        # Verify cross-OS installers & POSIX-safe vault
+        assert (IDE_ROOT / "install.ps1").is_file() and (IDE_ROOT / "install.sh").is_file() and (IDE_ROOT / "requirements.txt").is_file()
+        assert "customtkinter" in (IDE_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        vault_src = (IDE_ROOT / "bin" / "hub_vault.py").read_text(encoding="utf-8")
+        assert "if IS_WINDOWS:" in vault_src and "\nimport ctypes.wintypes" not in vault_src
+        gb_exe = IDE_ROOT / "Software" / "Git" / "bin" / "bash.exe"
+        if gb_exe.is_file():
+            r_sh = subprocess.run([str(gb_exe), "-n", str(IDE_ROOT / "install.sh")], capture_output=True, text=True, timeout=10, creationflags=_NO_WIN)
+            assert r_sh.returncode == 0, f"install.sh bash -n failed: {r_sh.stderr}"
         for lp in (Path(j1["link_path"]), Path(j_col["link_path"])):
             try:
-                lp.rmdir() if os.name == "nt" else lp.unlink()
+                lp.unlink() if lp.is_file() else (lp.rmdir() if os.name == "nt" else lp.unlink())
             except OSError:
                 pass
-    return "All 8 Project Types (incl. 'IT Services' & 'PowerShell'), 8x6 templates, docs-hub rules & external Project Junction/Symlink verified"
+    return "All 8 Project Types (incl. 'IT Services' & 'PowerShell'), 8x6 templates, docs-hub rules, safe external links & cross-OS installers verified"
 
 
 def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
@@ -432,7 +441,10 @@ def _verify_phases_1_2_3(tmp: Path) -> None:
     assert hrem.run_remote_command("127.0.0.1", "rm -rf /tmp/x", protocol="local", readonly=True, app_root=tmp)["ok"] is False
     fake_cd = tmp / "cline_data"
     assert "remote-ops" in json.loads(hrem.register_portable_remote_ops_mcp(IDE_ROOT, data_dir=fake_cd).read_text(encoding="utf-8"))["mcpServers"]
-    assert _mcp_tools("hub_remote_ops.py", "ai-primer-agent-remote-ops") == {"remote_list_workspaces", "remote_test_connection", "remote_exec_command", "remote_open_desktop"}
+    assert _mcp_tools("hub_remote_ops.py", "ai-primer-agent-remote-ops") == {
+        "remote_list_workspaces", "remote_test_connection", "remote_exec_command", "remote_open_desktop",
+        "remote_transfer_file", "remote_tmux_send", "remote_tmux_capture",
+    }
 
     # Phase 2: Open Interpreter Deploy scripts, surgical config.toml, talk guardrail & MCP
     for rel_oi in ("SysAdmin/OpenInterpreter/windows/deploy_open_interpreter.ps1", "SysAdmin/OpenInterpreter/linux/deploy_open_interpreter.sh", "Skills/open-interpreter-ops/SKILL.md"):
@@ -769,7 +781,9 @@ def test_10_auto_router_ollama_schema_and_thinking_filter() -> str:
             bad400_srv.server_close()
         # Option A Automatic Context Management: hardware limits, managed LocalLLM auto-grow & rollback, external guard & compaction
         init_hi, max_hi = pllm.compute_local_ctx_limits({"ram_total_gb": 64.0, "vram_total_gb": 16.0}, model_size_gb=15.7, n_ctx_train=262144)
-        assert init_hi == 65536 and max_hi == 131072, (init_hi, max_hi)
+        assert init_hi == 32768 and max_hi == 131072, (init_hi, max_hi)
+        init_gpu, max_gpu = pllm.compute_local_ctx_limits({"ram_total_gb": 64.0, "vram_total_gb": 24.0}, model_size_gb=8.0, n_ctx_train=262144)
+        assert init_gpu == 65536 and max_gpu == 131072, (init_gpu, max_gpu)
         init_lo, max_lo = pllm.compute_local_ctx_limits({"ram_total_gb": 12.0, "vram_total_gb": 4.0}, model_size_gb=10.0, n_ctx_train=131072)
         assert init_lo == 16384 and max_lo == 32768, (init_lo, max_lo)
         with tempfile.TemporaryDirectory(prefix="t10_ctx_") as ctd:
@@ -1298,15 +1312,22 @@ def test_10_auto_router_ollama_schema_and_thinking_filter() -> str:
     finally:
         cl_srv.shutdown(); cl_srv.server_close()
 
-    return "Auto-Router proxy, cold-load SSE keepalives, AutoSelect switch confirm, LocalLLM router, LAN lock & unload-first verified"
+    # Dedicated HTTP/1.1 Keep-Alive & chunked SSE transport contract suite (Cline + Chat + Win32 ctypes + Child gate)
+    import test_llm_transport as _tlt
+    tp, tt, tres = _tlt.run_all(live_llm=False)
+    assert tp == tt, [r for r in tres if not r[1]]
+
+    return f"Auto-Router proxy, HTTP/1.1 SSE transport suite ({tp}/{tt}), AutoSelect switch confirm, LocalLLM router & LAN lock verified"
 
 
 def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminHubApp) -> str:
     assert app.title() == "AI Primer Agent", app.title()
     assert app.nb is None and not hasattr(app, "enhancements_tab")
-    assert not hasattr(app, "pro_mode_switch") and not hasattr(app, "new_project_btn") and not hasattr(app, "close_project_btn")
+    assert not hasattr(app, "pro_mode_switch") and hasattr(app, "new_project_btn") and not hasattr(app, "close_project_btn")
     c_labels = [b.cget("text") for b in app.console_toolbar_btns]
-    assert c_labels == ["Open Project", "Project Explorer", "New Task", "New Cline Session"], c_labels
+    assert c_labels == ["New Project", "Open Project", "Project Explorer", "New Task"], c_labels
+    assert app.clear_history_btn.master is app.split_ctrl_bar and app.clear_history_btn.cget("text") == "Clear Cline"
+    assert app.chat_ui_panel.clear_btn.cget("text") == "Clear Chat"
     assert getattr(app, "_cline_gate_frame", None) is None and bool(app.cline_embed.winfo_manager())
     assert app.toggle_panels_btn.master is app.ctx_foot_bar and app.toggle_panels_btn.cget("text") == "\u25b2"
     lc_kids = list(app.show_thinking_switch.master.winfo_children())
@@ -1652,8 +1673,12 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             for w in frm_c.winfo_children()
             if isinstance(w, hub.ttk.Label) and str(w.cget("text")).strip()
         }
-        assert "Base URL:" not in lbl_rows and "Chat URL:" in lbl_rows and "API URL:" in lbl_rows, lbl_rows
+        assert "Base URL:" not in lbl_rows and "Chat URL:" in lbl_rows and "API URL:" in lbl_rows and "Context / Load:" in lbl_rows, lbl_rows
         assert lbl_rows["Chat URL:"] < lbl_rows["API URL:"], lbl_rows
+        assert str(dlg_c._ctx_cb.get()) == "Auto (Recommended)" and str(dlg_c._load_mode_cb.get()) == "Auto (Recommended)"
+        assert str(app._console_llm_change_btns[1].cget("text")) == "Setup"
+        assert app._parse_optional_ctx_choice("Auto (Recommended)") == 0 and app._parse_optional_ctx_choice("65536") == 65536
+        assert app._parse_optional_load_mode("Fast Hybrid (no-mmap)") == "none" and app._parse_optional_load_mode("Auto (Recommended)") == "auto"
         app._close_console_inline_panel()
     finally:
         app._llm_slots = orig_chat_slots
@@ -1830,6 +1855,12 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             bk.delete_project_db(int(wpr["id"]), db_path=app._db_path)
             bk.delete_project_db(int(ppr["id"]), db_path=app._db_path)
         assert ws_rec["id"]
+        # Regression: hub_portable_llm._win32_find_pids_by_exe and hub_embedded_cline._find_descendant_pids
+        # must isolate kernel32 ctypes handles so Process32FirstW argtypes never collide across modules.
+        if sys.platform == "win32":
+            import hub_portable_llm as _pllm_iso
+            assert isinstance(_pllm_iso._win32_find_pids_by_exe(Path(sys.executable)), list)
+            assert isinstance(hub.ecl._find_descendant_pids(os.getpid()), list)
         # Live real Windows conhost.exe screen-buffer capture via pythonw.exe (GetConsoleWindow()==0) + Ctrl+C/V hook API
         assert hub.ecl.CONHOST_CMD_COPY == 0xFFF2 and hub.ecl.CONHOST_CMD_PASTE == 0xFFF1
         assert callable(app.cline_embed.copy_selection) and callable(app.cline_embed.paste_clipboard)
@@ -1856,24 +1887,116 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
     assert g_clip["visible"] and g_clip["win_w"] == 420 and g_clip["clipped"] and g_clip["clip_w"] == 240, g_clip
     g_hide = hub.ecl.compute_overlay_geometry(4, 400, 420)
     assert not g_hide["visible"], g_hide
+    # Verify unified right-side split controls (zero clumsy left arrows, Cline Only option, live Folder & CLI panes)
+    assert not hasattr(app, "split_left_arrow_btn"), "Clumsy left-side split arrow should be removed"
     assert app._console_split_mode == "cline_only" and len(app.console_split.panes()) == 1
+    assert app.split_ws_mode_var.get() == "Cline Only"
+    assert not hasattr(app, "split_cline_lbl"), "'Cline' label left of 'Clear Cline' should be removed"
+    assert hasattr(app, "split_task_lbl") and "Task:" in app.split_task_var.get()
+    assert "9" in str(app.clear_history_btn.cget("font")) and "9" in str(app.split_task_lbl.cget("font"))
+    _orig_task_rec = getattr(app, "_active_task_record", None)
+    try:
+        app._active_task_record = {"title": "Deploy Nginx SSL", "item_type": "Task"}
+        app._refresh_split_bar_state()
+        assert "Deploy Nginx SSL" in app.split_task_var.get(), app.split_task_var.get()
+    finally:
+        app._active_task_record = _orig_task_rec
+        app._refresh_split_bar_state()
     assert app.cline_embed._min_autoscale_width >= 420 and app.workspace_embed._min_autoscale_width >= 380
-    app._on_split_right_arrow()
+    avail_py = app._get_available_right_pane_modes()
+    assert avail_py[0] == "Cline Only" and "Project Folder" in avail_py and "PowerShell" in avail_py, avail_py
+    assert "XAMPP Shell" not in avail_py, f"XAMPP Shell must not appear on non-WordPress project: {avail_py}"
+    app.split_ws_mode_var.set("Project Folder")
+    app._on_workspace_mode_changed()
     assert app._console_split_mode == "split" and len(app.console_split.panes()) == 2
-    app._on_split_left_arrow()
+    assert len(app.folder_pane.tree.get_children()) > 0, "Project Folder pane must populate live files/folders"
+    app._on_split_toggle_expand()
     assert app._console_split_mode == "workspace_only" and len(app.console_split.panes()) == 1
-    app._on_split_left_arrow()
+    app._on_split_toggle_expand()
     assert app._console_split_mode == "split" and len(app.console_split.panes()) == 2
-    app._on_split_right_arrow()
+    app.split_ws_mode_var.set("Cline Only")
+    app._on_workspace_mode_changed()
     assert app._console_split_mode == "cline_only" and len(app.console_split.panes()) == 1
     # Thinking status/timer larger 10pt font & high-contrast darker navy/royal-blue palette
     assert "10" in str(app.thinking_progress_lbl.cget("font"))
+    app._update_thinking_progress({"phase": "warming", "pct": 35, "est_rem_s": 9})
+    assert "Warming context... 35%" in app.thinking_progress_var.get()
+    app._update_thinking_progress({"phase": "warm_ready"})
+    assert "Context ready" in app.thinking_progress_var.get()
+    app._update_thinking_progress({"phase": "prefill", "pct": 42, "est_rem_s": 14, "tps": 160.2})
+    assert "Reading context... 42%" in app.thinking_progress_var.get() and "160 tok/s" in app.thinking_progress_var.get()
     app._update_thinking_progress({"phase": "thinking", "pct": 42, "est_rem_s": 5})
     assert "Thinking... 42%" in app.thinking_progress_var.get()
     assert str(app.thinking_progress_lbl.cget("fg")) in ("#0c2d57", "#1e40af")
     assert str(app.thinking_progress_lbl.cget("bg")) == "#dbeafe"
     app._update_thinking_progress({"phase": "done"})
     assert app.thinking_progress_var.get() == "" and str(app.thinking_progress_lbl.cget("bg")) == hub.UI_BG
+    # Verify VS-Code-style dark multi-line Cline Composer Bar (Enter=newline, ➤=send, 📎=attach files)
+    assert hasattr(app, "cline_composer") and app.cline_composer is not None and bool(app.cline_composer.winfo_manager())
+    assert app.cline_composer.send_btn.cget("text") == "\u27a4"
+    with tempfile.TemporaryDirectory(prefix="cline_comp_") as ctd:
+        att_f = Path(ctd) / "notes.txt"
+        att_f.write_text("sample", encoding="utf-8")
+        orig_tdir = app.topic_dir_var.get()
+        try:
+            app.topic_dir_var.set(ctd)
+            app.cline_composer.attach_files([str(att_f)])
+            assert app.cline_composer.attached_files == [str(att_f)]
+            # Verify Option A LLM readiness gating on both Cline UI & Chat UI: Blue/enabled when ready, single muted gray/disabled when loading, warming, or offline
+            _orig_st = dict(app._llm_slot_states)
+            _orig_sl = list(app._llm_slots)
+            _orig_cs = app._simple_chat_slot
+            try:
+                app._llm_slots = [
+                    {"slot": 1, "name": "LocalLLM", "tier": "local", "model": "qwen.gguf", "enabled": 1},
+                    {"slot": 2, "name": "Cloud", "tier": "cloud", "model": "gemini-2.5", "enabled": 1},
+                ]
+                app._simple_chat_slot = 1
+                # Even when Cloud Slot 2 is green, primary LocalLLM Slot 1 loading keeps Cline & Chat Send muted/disabled!
+                app._llm_slot_states = {1: ("gray", "Starting LocalLLM..."), 2: ("green", "Ready")}
+                app._sync_composer_llm_readiness()
+                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+                assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+                app.cline_composer.input_box.insert("1.0", "Draft kept while loading")
+                assert app.cline_composer.submit() is False and "Draft kept while loading" in app.cline_composer.input_box.get("1.0", "end")
+                app.chat_ui_panel.input_box.delete("1.0", "end")
+                app.chat_ui_panel.input_box.insert("1.0", "Chat draft kept")
+                assert app.chat_ui_panel.send_message() is False and "Chat draft kept" in app.chat_ui_panel.input_box.get("1.0", "end")
+                # Context warming also keeps Cline Send muted/disabled until warm_ready/done
+                app._llm_slot_states = {1: ("green", "Ready (local)"), 2: ("green", "Ready")}
+                app._update_thinking_progress({"phase": "warming", "pct": 40, "est_rem_s": 5})
+                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+                app._update_thinking_progress({"phase": "warm_ready"})
+                assert str(app.cline_composer.send_btn.cget("state")) == "normal" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
+                assert str(app.chat_ui_panel.action_btn.cget("state")) == "normal" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
+                # All offline OR amber 'Model unavailable' -> muted disabled color on both Cline & Chat UI
+                app._llm_slot_states = {1: ("red", "Offline (stopped)"), 2: ("amber", "Model unavailable: missing Gemini API key")}
+                app._sync_composer_llm_readiness()
+                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+                assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+                # Application exit initiated (_closing=True) immediately disables both Send buttons even when LLMs are green
+                app._llm_slot_states = {1: ("green", "Ready (local)"), 2: ("green", "Ready")}
+                app._closing = True
+                app._sync_composer_llm_readiness()
+                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+                assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+                app._closing = False
+                app._update_thinking_progress({"phase": "done"})
+                app.chat_ui_panel.input_box.delete("1.0", "end")
+                app.cline_composer.input_box.delete("1.0", "end")
+            finally:
+                app._llm_slots = _orig_sl
+                app._llm_slot_states = _orig_st
+                app._simple_chat_slot = _orig_cs
+                app._update_thinking_progress({"phase": "done"})
+                app._sync_composer_llm_readiness()
+            app.cline_composer.input_box.insert("1.0", "Paragraph 1:\n- Item A\n- Item B")
+            assert app.cline_composer.submit() is True
+            assert app.cline_composer.attached_files == [] and app.cline_composer.input_box.get("1.0", "end").strip() == ""
+            pfile = Path(getattr(app, "_last_composer_prompt_file", ""))
+            assert pfile.is_file() and "- Item A" in pfile.read_text(encoding="utf-8") and str(att_f) in pfile.read_text(encoding="utf-8")
+        finally:
+            app.topic_dir_var.set(orig_tdir)
     return "2-tab Core UI, Cline-first, Show Thinking (10pt dark navy), Plan/Act, Active Workspace (ws+LLM, no folders) & Cline Logs verified"
 
 
@@ -2087,8 +2210,12 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             added_ct = sf._add_custom_project_type("Data & AI")
             assert added_ct == "Data & AI" and "Data & AI" in list(sf.proj_type_cb["values"])
             sf.pt_v.set("IT Services"); sf._on_project_type_change()
-            # SPEC-62: Read-only Deployed Skills / Tools / Templates dropdowns on Project, Workspace & Task + On-Demand Attach / FOSS AI Request
+            # SPEC-62: 'Skills, Tools and Templates:' bar positioned directly under Project Template (row 4, col 1 aligned) + Remote Connectivity as Tools
+            assert sf.proj_cap_caption_lbl.cget("text") == "Skills, Tools and Templates:"
+            assert int(sf.ptpl_cb.grid_info()["row"]) == 3 and int(sf._cap_bars["project"]["frame"].grid_info()["row"]) == 4
+            assert int(sf._cap_bars["project"]["frame"].grid_info()["column"]) == 1 and int(sf.proj_skills_cb.grid_info()["column"]) == 0
             sf._proj_subcat_vars["Proxmox VE & Virtualization"].set(True)
+            sf._proj_subcat_vars["Microsoft Windows & Active Directory / Entra"].set(True)
             caps_all = sf.refresh_deployed_capabilities()
             for sk_name, pfx in (("project", "proj"), ("workspace", "ws"), ("task", "task")):
                 for cb_attr in (f"{pfx}_skills_cb", f"{pfx}_tools_cb", f"{pfx}_templates_cb"):
@@ -2097,6 +2224,8 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
                 assert getattr(sf, f"{pfx}_cap_add_btn").winfo_exists()
                 assert len(caps_all[sk_name]["skills"]) >= 3 and len(caps_all[sk_name]["tools"]) >= 3, caps_all[sk_name]
             assert "devops-engineer" in list(sf.proj_skills_cb["values"])
+            proj_tools_vals = list(sf.proj_tools_cb["values"])
+            assert "SSH (OpenSSH / DPAPI)" in proj_tools_vals and "PowerShell (WinRM)" in proj_tools_vals and "Remote Desktop UI (RDP :3389)" in proj_tools_vals, proj_tools_vals
             # Path A: Requesting an existing app Skill/Tool attaches immediately (0 LLM tokens) and refreshes dropdown
             att_res = sf.request_capability_for("project", "Skill", "security-reviewer")
             assert att_res["ok"] and att_res["action"] == "attached" and att_res["asset_name"] == "security-reviewer", att_res
@@ -2331,7 +2460,107 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
         (dst_g / "leaked.txt").unlink()
         assert bk.scan_github_folder(dst_g)["ok"] is True
 
-    return "Folder-first Open Project, InlineOpenCreateProjectForm, Multi-Type Task, GitHub Sync/Audit & zero-rebuild strip verified"
+    # Streamlined New Project button & InlineNewProjectForm (Portfolio vs. Standalone App, pre-scan existing folder, custom Project Type provisioning, app_profile.json -> Project Details sync)
+    with tempfile.TemporaryDirectory(prefix="new_proj_flow_") as nptd:
+        ex_app = Path(nptd) / "ExistingPyApp"
+        ex_app.mkdir()
+        (ex_app / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+        (ex_app / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        (ex_app / ".vscode").mkdir()
+        (ex_app / ".git").mkdir()
+        (ex_app / ".git" / "config").write_text('[remote "origin"]\n\turl = https://user:secret@github.com/org/demo.git\n', encoding="utf-8")
+
+        np_form = app._new_project_dialog(initial_dir=str(ex_app))
+        assert isinstance(np_form, hub.wiz_ui.InlineNewProjectForm)
+        sc = np_form._run_folder_scan(auto_pick_type=True)
+        assert sc["has_content"] is True and "Python" in sc["detected_stacks"]
+        assert sc["preferred_ide"] == "VS Code"
+        assert sc["github_repo_url"] == "https://github.com/org/demo.git" and "secret" not in sc["github_repo_url"]
+        assert "Existing content detected" in np_form.scan_var.get()
+
+        # Custom Project Type onboarding prompt triggers FOSS Skills/Tools provisioning + existing-folder scan
+        np_form.kind_var.set("standalone")
+        np_form.type_var.set(hub.wiz_ui.InlineNewProjectForm.CUSTOM_TYPE_OPTION)
+        np_form.custom_type_var.set("IoT Robotics")
+        np_form._on_type_change()
+        assert "FOSS Skills" in np_form.type_note_var.get()
+        np_form.summary_txt.insert("1.0", "Autonomous rover controller with MQTT telemetry.")
+        np_form._submit(launch_cline=True)
+        res_np = getattr(app, "_last_new_project_result", {})
+        assert res_np.get("ok") is True and res_np.get("is_standalone_app") is True
+        assert "Scan Existing Functionality" in res_np.get("prompt", "")
+        assert "New Project Type Provisioning (Workflow C — FOSS Only)" in res_np.get("prompt", "")
+        assert "IoT Robotics" in bk.get_custom_project_types_db(db_path=app._db_path)
+
+        # Verify Cline updates to app_profile.json + .cline/skills/* + Templates/* auto-sync into SQLite Project Details & Capabilities
+        prof_file = ex_app / "app_profile.json"
+        assert prof_file.is_file()
+        (ex_app / ".cline" / "skills" / "custom-rover-skill").mkdir(parents=True, exist_ok=True)
+        (ex_app / ".cline" / "skills" / "custom-rover-skill" / "SKILL.md").write_text("---\nname: custom-rover-skill\ndescription: Rover telemetry\n---\n", encoding="utf-8")
+        (ex_app / "Templates").mkdir(exist_ok=True)
+        (ex_app / "Templates" / "rover_brief.md").write_text("# Rover\n", encoding="utf-8")
+        prof_doc = json.loads(prof_file.read_text(encoding="utf-8"))
+        prof_doc["scope_description"] = "AI-discovered rover firmware + MQTT broker"
+        prof_doc["preferred_ide"] = "VS Code"
+        prof_file.write_text(json.dumps(prof_doc, indent=2), encoding="utf-8")
+        sync_r = bk.sync_project_details_from_profile(ex_app, db_path=app._db_path)
+        assert sync_r.get("synced") is True, sync_r
+        assert "custom-rover-skill" in (sync_r.get("capabilities") or {}).get("skills", [])
+        assert "rover_brief" in (sync_r.get("capabilities") or {}).get("templates", [])
+        pr_db = next((p for p in bk.query_projects_db(db_path=app._db_path) if str(p.get("folder_path") or "").lower().rstrip("\\/") == str(ex_app).lower().rstrip("\\/")), None)
+        assert pr_db and pr_db.get("scope_description") == "AI-discovered rover firmware + MQTT broker"
+        assert int(pr_db.get("is_standalone_app") or 0) == 1
+
+        # Verify Sub-Project creation + nested tree node + Build Standalone .exe button + Remote SCP/tmux MCP tools + Workspace modes
+        sub_dir = Path(nptd) / "SubLinuxAdmin"
+        sub_form = app._new_project_dialog(initial_dir=str(sub_dir), initial_parent_id=int(pr_db["id"]))
+        assert sub_form is not None and sub_form._parent_map.get(sub_form.parent_var.get()) == int(pr_db["id"])
+        sub_form.summary_txt.insert("1.0", "Linux server administration sub-project.")
+        sub_form._submit(launch_cline=False)
+        sub_db = next((p for p in bk.query_projects_db(db_path=app._db_path) if str(p.get("folder_path") or "").lower().rstrip("\\/") == str(sub_dir).lower().rstrip("\\/")), None)
+        assert sub_db and int(sub_db.get("parent_project_id") or 0) == int(pr_db["id"])
+
+        app.topic_dir_var.set(str(ex_app))
+        app._active_project_id = int(pr_db["id"])
+        pe_form = app.show_console_setup_form()
+        assert any(m.get("kind") == "subproject" for m in pe_form._node_meta.values())
+        assert hasattr(pe_form, "proj_add_sub_btn") and hasattr(pe_form, "proj_build_exe_btn")
+        assert str(pe_form.proj_build_exe_btn.cget("state")) == "normal"
+        pe_form._trigger_build_standalone_exe()
+        assert getattr(app, "_last_standalone_build_req", {}).get("output_dir") == str(ex_app)
+
+        # Verify remote-ops MCP now exposes guarded SCP transfer + shared tmux session bridge
+        mcp_names = {t["name"] for t in bk.hrem._mcp_tools_spec()}
+        assert {"remote_transfer_file", "remote_tmux_send", "remote_tmux_capture"}.issubset(mcp_names)
+        blk_tmux = bk.hrem.tmux_send_command("10.0.0.5", "rm -rf /tmp/x", readonly=True)
+        assert blk_tmux["ok"] is False and "guardrail" in blk_tmux["stderr"].lower()
+        bad_scp = bk.hrem.transfer_remote_file("127.0.0.1", "a.txt", "/tmp/a.txt")
+        assert bad_scp["ok"] is False
+        # Verify Project-Type-aware Right Pane options (no XAMPP on Python; XAMPP only on WordPress/PHP if installed; Task Folder + Python REPL work)
+        orig_plat = app.platform_var.get()
+        try:
+            app.platform_var.set("Python")
+            app._refresh_split_bar_state()
+            py_modes = app._get_available_right_pane_modes()
+            assert "XAMPP Shell" not in py_modes and "Python REPL" in py_modes and "Project Folder" in py_modes, py_modes
+            app.split_ws_mode_var.set("Python REPL")
+            py_argv = app._build_embedded_workspace_cmd(str(ex_app))
+            assert py_argv and py_argv[-1] == "-i" and "python" in Path(py_argv[0]).name.lower(), py_argv
+            app.platform_var.set("WordPress & Websites")
+            app._refresh_split_bar_state()
+            wp_modes = app._get_available_right_pane_modes()
+            assert "Python REPL" not in wp_modes, wp_modes
+            assert ("XAMPP Shell" in wp_modes) == app._has_xampp_installed(), wp_modes
+            app.split_ws_mode_var.set("XAMPP Shell")
+            x_argv = app._build_embedded_workspace_cmd(str(ex_app))
+            assert x_argv and any("xampp" in a.lower() for a in x_argv)
+            app.split_ws_mode_var.set("Cline Only")
+            app._on_workspace_mode_changed()
+        finally:
+            app.platform_var.set(orig_plat)
+            app._refresh_split_bar_state()
+
+    return "Folder-first Open Project, New Project AI Onboarding, Multi-Type Task, GitHub Sync/Audit & zero-rebuild strip verified"
 
 
 def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubApp) -> str:
@@ -2634,14 +2863,25 @@ def main() -> int:
         test_13_inline_enhancements_under_details_workflow,
         test_14_silent_regression_pack,
     }
+    tk_errors: list[str] = []
     try:
         if any(fn in gui_fns for _, _, fn in selected):
             tmp_db_dir = tempfile.TemporaryDirectory(prefix="hub_test_gui_")
             app = hub.DevSysAdminHubApp(start_hidden=True, db_path=Path(tmp_db_dir.name) / "test_hub.db")
+            _orig_report = app.report_callback_exception
+
+            def _capture_tk_err(exc, val, tb) -> None:
+                tk_errors.append(f"{getattr(exc, '__name__', exc)}: {val}")
+                _orig_report(exc, val, tb)
+
+            app.report_callback_exception = _capture_tk_err  # type: ignore[method-assign]
             app.update_idletasks()
         for tid, tier, fn in selected:
+            before_errs = len(tk_errors)
             try:
                 msg = fn(app) if fn in gui_fns else fn()
+                if fn in gui_fns and len(tk_errors) > before_errs:
+                    raise AssertionError(f"Unhandled Tkinter callback exception(s): {tk_errors[before_errs:]}")
                 print(f"  [PASS] {tid} ({tier}): {msg}")
                 passed += 1
             except Exception as ex:
@@ -2651,11 +2891,14 @@ def main() -> int:
         if app is not None:
             try:
                 app.destroy()
-            except Exception:
-                pass
+            except Exception as ex:
+                tk_errors.append(f"destroy:{type(ex).__name__}:{ex}")
         if tmp_db_dir is not None:
             tmp_db_dir.cleanup()
 
+    if tk_errors and failed == 0:
+        print(f"  [FAIL] TK-CALLBACK-GATE: {len(tk_errors)} unhandled Tkinter callback error(s): {tk_errors[:3]}")
+        failed += 1
     print(f"=== SUMMARY: {passed}/{passed + failed} passed ({failed} failed) ===")
     return 0 if failed == 0 else 1
 

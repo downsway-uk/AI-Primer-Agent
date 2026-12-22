@@ -1,0 +1,8 @@
+{
+  "title": "Core Platform Readiness Upgrades (Standalone .exe, Dynamic Capability Sync, Sub-Projects & Connected Remote Ops)",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "priority": "High",
+  "created_at": "2026-12-21",
+  "summary": "Fixed build_child_exe.ps1 (AST + project-scoped skills/templates bundling + CustomTkinter), added Build Standalone .exe button, auto-synced AI-deployed capabilities into Project Details, exposed Sub-Projects in New Project & Project Explorer, and added guarded SCP file transfer + shared Linux tmux / Open Interpreter / XAMPP Shell / Git Bash side-by-side Workspace support."
+}

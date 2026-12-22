@@ -1,0 +1,8 @@
+{
+  "title": "Streamlined New Project & AI Onboarding Workflow",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "priority": "High",
+  "created_at": "2026-12-21",
+  "summary": "Added New Project button before Open Project with streamlined 1-screen InlineNewProjectForm (Portfolio vs. Standalone App, folder picker + instant pre-scan, built-in vs. custom Project Type FOSS provisioning, automatic Plan-mode Cline onboarding handover, and app_profile.json -> Project Details sync)."
+}

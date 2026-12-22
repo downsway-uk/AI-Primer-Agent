@@ -53,6 +53,7 @@ class StreamLoopGuard:
         self.tripped = False
         self.reason = ""
         self.excerpt = ""
+        self.user_snoozed = False
 
     def start_clock(self, now: float | None = None) -> None:
         """Reset reasoning checkpoint clock when first real model token arrives (excludes cold load & prefill)."""
@@ -61,13 +62,14 @@ class StreamLoopGuard:
         self._next_check_t = t_now + self.max_think_sec
 
     def snooze(self, now: float | None = None) -> None:
-        """Resume streaming after user declines intervention; clear current loop buffer & advance checkpoint."""
+        """Resume streaming after user declines intervention; suppress further loop popups for the rest of this turn."""
         t_now = time.monotonic() if now is None else float(now)
         self.tripped = False
         self.reason = ""
         self.excerpt = ""
         self._think_buf = ""
         self._content_buf = ""
+        self.user_snoozed = True
         self._next_check_t = t_now + self.max_think_sec
 
     def _has_repetition_loop(self, buf: str, *, threshold: int | None = None) -> tuple[str, str]:
@@ -133,6 +135,8 @@ class StreamLoopGuard:
         """Inspect a streamed chunk. Only triggers when repetition or a timeout-verified thinking loop is detected."""
         if self.tripped:
             return True, self.reason
+        if self.user_snoozed:
+            return False, ""
         t_now = time.monotonic() if now is None else float(now)
         if has_tool_call:
             self._saw_answer_or_tool = True
@@ -469,6 +473,7 @@ _WRITE_TOOL_NAMES = frozenset({
     "editor", "write_file", "write_to_file", "replace_in_file", "edit_block", "create_file",
     "desktop-commander__write_file", "desktop-commander__edit_block",
 })
+_READ_TOOL_NAMES = frozenset({"read_files", "read_file", "desktop-commander__read_file", "read_multiple_files"})
 _CMD_TOOL_NAMES = frozenset({"run_commands", "execute_command", "desktop-commander__start_process"})
 
 
@@ -529,12 +534,117 @@ def detect_latest_session_mode(msgs: list[Any]) -> str:
 
 
 
+def deduplicate_superseded_tool_reads(msgs: list[Any], *, protected_tail_tools: int = 4) -> int:
+    """Stub older duplicate file-read tool results when a newer read of the exact same target exists."""
+    call_targets: dict[str, str] = {}
+    for m in msgs:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        for tc in (m.get("tool_calls") or []):
+            if not isinstance(tc, dict):
+                continue
+            tc_id = str(tc.get("id") or "").strip()
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            fname = str(fn.get("name") or "").strip().lower()
+            if not tc_id or fname not in _READ_TOOL_NAMES:
+                continue
+            raw_a = fn.get("arguments")
+            try:
+                args = raw_a if isinstance(raw_a, dict) else json.loads(str(raw_a or "{}"))
+            except Exception:
+                continue
+            if not isinstance(args, dict):
+                continue
+            if isinstance(args.get("files"), list) and args["files"]:
+                parts = sorted(
+                    f"{str(f.get('path') or '').lower()}:{f.get('start_line') or ''}-{f.get('end_line') or ''}"
+                    for f in args["files"] if isinstance(f, dict) and f.get("path")
+                )
+                if parts:
+                    call_targets[tc_id] = "|".join(parts)
+            else:
+                fp = str(args.get("path") or args.get("file_path") or "").strip()
+                if fp:
+                    call_targets[tc_id] = f"{fp.lower()}:{args.get('offset') or args.get('start_line') or ''}-{args.get('length') or args.get('end_line') or ''}"
+
+    tool_idxs = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "tool"]
+    protected = set(tool_idxs[-max(1, int(protected_tail_tools)):])
+    latest_by_sig: dict[str, int] = {}
+    for idx in tool_idxs:
+        sig = call_targets.get(str(msgs[idx].get("tool_call_id") or "").strip())
+        if sig:
+            latest_by_sig[sig] = idx
+
+    deduped = 0
+    for idx in tool_idxs:
+        if idx in protected:
+            continue
+        sig = call_targets.get(str(msgs[idx].get("tool_call_id") or "").strip())
+        if not sig or latest_by_sig.get(sig, -1) <= idx:
+            continue
+        txt = _content_to_text(msgs[idx].get("content"))
+        if len(txt) <= 320:
+            continue
+        short_lbl = Path(sig.split("|", 1)[0].split(":", 2)[0]).name or "file"
+        stub = f"[Archived earlier read of {short_lbl} — superseded by a newer read later in this session]"
+        msgs[idx]["content"] = [{"type": "text", "text": stub}] if isinstance(msgs[idx].get("content"), list) else stub
+        deduped += 1
+    return deduped
+
+
+def archive_compacted_messages(
+    middle: list[Any],
+    archive_dir: Path | str | None,
+    *,
+    trigger_reason: str = "",
+    redact_fn=None,
+) -> str:
+    """Persist secret-redacted folded/stripped messages to <archive_dir>/context_archive_*.md for lossless lookup."""
+    if not middle or not archive_dir:
+        return ""
+    try:
+        adir = Path(archive_dir)
+        adir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        digest_id = f"{abs(hash((len(middle), str(middle[0])[:120]))) % 10000:04d}"
+        out_p = adir / f"context_archive_{stamp}_{digest_id}.md"
+        lines = [
+            f"# Archived Earlier Session Context ({time.strftime('%Y-%m-%d %H:%M:%S')})",
+            "",
+            f"- **Trigger:** `{trigger_reason or 'auto-compact'}`",
+            f"- **Archived Messages:** {len(middle)}",
+            "",
+        ]
+        for idx, m in enumerate(middle, 1):
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "unknown").upper()
+            txt = _content_to_text(m.get("content")).strip()
+            if len(txt) > 12000:
+                txt = txt[:8000] + f"\n... [truncated {len(txt) - 10000:,} chars] ...\n" + txt[-2000:]
+            tcs = m.get("tool_calls") if isinstance(m.get("tool_calls"), list) else []
+            tc_names = [str((tc.get("function") or {}).get("name") or "") for tc in tcs if isinstance(tc, dict)]
+            hdr = f"## {idx}. {role}" + (f" (tools: {', '.join(n for n in tc_names if n)})" if tc_names else "")
+            lines.append(hdr)
+            if txt:
+                lines.append(txt)
+            lines.append("")
+        raw_md = "\n".join(lines)
+        if callable(redact_fn):
+            raw_md = redact_fn(raw_md)
+        out_p.write_text(raw_md, encoding="utf-8", newline="\n")
+        return str(out_p)
+    except Exception:
+        return ""
+
+
 def extract_folded_digest(
     middle: list[Any],
     head_msgs: list[Any],
     *,
     strip_thinking_fn=None,
     redact_fn=None,
+    archive_path: str = "",
 ) -> str:
     """Build a compact, deterministic state digest for folded history (zero volatile counters -> KV-cache stable)."""
     latest_mode = detect_latest_session_mode(middle)
@@ -544,6 +654,7 @@ def extract_folded_digest(
     cmds_run: list[str] = []
     tnames: list[str] = []
     last_note = ""
+    last_plan = ""
 
     for mm in middle:
         if not isinstance(mm, dict) or mm.get("role") != "assistant":
@@ -553,7 +664,9 @@ def extract_folded_digest(
             txt = strip_thinking_fn(txt)
         txt = _WS_RE.sub(" ", txt).strip()
         if txt:
-            last_note = txt[:220]
+            last_note = txt[:260]
+            if any(k in txt.lower() for k in ("implementation plan", "verification plan", "phase 1", "step 1", "proposed plan")):
+                last_plan = txt[:420]
         for tc in (mm.get("tool_calls") or []):
             if not isinstance(tc, dict):
                 continue
@@ -602,10 +715,325 @@ def extract_folded_digest(
         lines.append("- Recent Commands Executed: " + " | ".join(cmds_run[-3:]))
     if tnames:
         lines.append("- Tools Used Earlier: " + ", ".join(tnames[:12]))
+    if last_plan:
+        lines.append(f"- Prior Plan Summary: {last_plan}")
     if last_note:
         lines.append(f"- Last Milestone: {last_note}")
+    if archive_path:
+        lines.append(f"- Archived Earlier Context: {archive_path} (only read_files if you need an exact older detail)")
     lines.append("[Continue directly from the recent turns below without re-reading unchanged files.]")
     return "\n".join(lines)
+
+
+def _anthropic_msg_text(msg: dict[str, Any]) -> str:
+    c = msg.get("content")
+    if isinstance(c, str):
+        return c
+    parts: list[str] = []
+    for blk in (c or []):
+        if not isinstance(blk, dict):
+            continue
+        bt = blk.get("type")
+        if bt == "text":
+            parts.append(str(blk.get("text") or ""))
+        elif bt == "tool_result":
+            rc = blk.get("content")
+            if isinstance(rc, str):
+                parts.append(rc)
+            elif isinstance(rc, list):
+                parts.append("\n".join(str(x.get("text") or "") for x in rc if isinstance(x, dict)))
+    return "\n".join(p for p in parts if p)
+
+
+def _has_block_type(msg: dict[str, Any], btype: str) -> bool:
+    c = msg.get("content")
+    return isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == btype for b in c)
+
+
+def _write_prelaunch_archive(
+    middle: list[dict[str, Any]],
+    raw_text: str,
+    sid: str,
+    eff_ctx: int,
+    archive_dir: str | Path | None,
+    *,
+    redact_fn=None,
+) -> tuple[str, str]:
+    if not archive_dir:
+        return "", ""
+    try:
+        adir = Path(archive_dir)
+        adir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        red = redact_fn if callable(redact_fn) else (lambda s: s)
+        bkp = adir / f"session_backup_{sid}_{stamp}.json"
+        bkp.write_text(red(raw_text), encoding="utf-8", newline="\n")
+        md_lines = [
+            f"# Pre-Launch Archived Cline Session ({time.strftime('%Y-%m-%d %H:%M:%S')})",
+            "", f"- **Session ID:** `{sid}`",
+            f"- **Archived Messages:** {len(middle)} (pre-launch trim for {eff_ctx:,}-tok window)", "",
+        ]
+        for idx_m, m in enumerate(middle, 1):
+            role_u = str(m.get("role") or "unknown").upper()
+            t_names = [str(b.get("name") or "") for b in (m.get("content") or []) if isinstance(b, dict) and b.get("type") == "tool_use"]
+            body_t = _anthropic_msg_text(m).strip()
+            if len(body_t) > 10000:
+                body_t = body_t[:7000] + f"\n... [truncated {len(body_t) - 9000:,} chars] ...\n" + body_t[-2000:]
+            md_lines.append(f"## {idx_m}. {role_u}" + (f" (tools: {', '.join(n for n in t_names if n)})" if t_names else ""))
+            if body_t:
+                md_lines.append(body_t)
+            md_lines.append("")
+        arch_p = adir / f"session_archive_{sid}_{stamp}.md"
+        arch_p.write_text(red("\n".join(md_lines)), encoding="utf-8", newline="\n")
+        return str(arch_p), str(bkp)
+    except Exception:
+        return "", ""
+
+
+def _build_prelaunch_digest(middle: list[dict[str, Any]], arch_md_path: str) -> str:
+    latest_mode, last_plan, last_note = "", "", ""
+    files_edited: list[str] = []
+    seen_f: set[str] = set()
+    for m in middle:
+        txt = _anthropic_msg_text(m)
+        if txt:
+            md_det = detect_latest_session_mode([{"role": m.get("role"), "content": txt}])
+            if md_det:
+                latest_mode = md_det
+        if m.get("role") == "assistant":
+            clean_t = _WS_RE.sub(" ", txt).strip()
+            if clean_t:
+                last_note = clean_t[:260]
+                if any(k in clean_t.lower() for k in ("implementation plan", "verification plan", "phase 1", "step 1", "proposed plan")):
+                    last_plan = clean_t[:420]
+            for b in (m.get("content") or []):
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    nm = str(b.get("name") or "").strip().lower()
+                    inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                    if nm in _WRITE_TOOL_NAMES:
+                        fp = str(inp.get("path") or inp.get("file_path") or "").strip()
+                        if fp:
+                            sf = Path(fp).name if len(fp) > 64 else fp
+                            if sf.lower() not in seen_f:
+                                seen_f.add(sf.lower())
+                                files_edited.append(sf)
+    d_lines = ["[Archived Earlier Session State — Pre-Launch Context Trim]"]
+    if latest_mode == "act":
+        d_lines.append("- Active Mode: ACT MODE (implementation allowed).")
+    elif latest_mode == "plan":
+        d_lines.append("- Active Mode: PLAN MODE (explore/plan only until Act mode).")
+    if files_edited:
+        d_lines.append("- Files already edited/created earlier: " + ", ".join(files_edited[:16]))
+    if last_plan:
+        d_lines.append(f"- Prior Plan Summary: {last_plan}")
+    if last_note:
+        d_lines.append(f"- Last Milestone: {last_note}")
+    if arch_md_path:
+        d_lines.append(f"- Full Archived History: {arch_md_path} (only read_files if you need an exact older detail)")
+    d_lines.append("[Continue seamlessly from the recent turns below.]")
+    return "\n".join(d_lines)
+
+
+def archive_and_trim_cline_session_file(
+    messages_path: str | Path,
+    max_ctx_tokens: int,
+    *,
+    archive_dir: str | Path | None = None,
+    target_ratio: float = 0.60,
+    low_ratio: float = 0.38,
+    min_tail_msgs: int = 6,
+    redact_fn=None,
+) -> dict[str, Any]:
+    """Pre-launch remedial archiving: back up & archive oversized .messages.json and trim atomically."""
+    import os as _os
+
+    p = Path(messages_path) if messages_path else None
+    if not p or not p.is_file():
+        return {"trimmed": False, "reason": "missing"}
+    try:
+        fsize = p.stat().st_size
+    except OSError:
+        return {"trimmed": False, "reason": "stat_error"}
+    eff_ctx = max(8192, int(max_ctx_tokens or 32768))
+    target_tok = max(8000, int(eff_ctx * float(target_ratio)))
+    est_before = int(fsize / 3.3) + 4000
+    if est_before <= target_tok:
+        return {"trimmed": False, "before_tokens": est_before, "after_tokens": est_before, "reason": "fits"}
+
+    try:
+        raw_text = p.read_text(encoding="utf-8")
+        doc = json.loads(raw_text)
+    except Exception:
+        return {"trimmed": False, "reason": "invalid_json"}
+    if not isinstance(doc, dict) or not isinstance(doc.get("messages"), list):
+        return {"trimmed": False, "reason": "unrecognized_schema"}
+    msgs: list[Any] = doc["messages"]
+    if len(msgs) <= max(8, int(min_tail_msgs) + 2):
+        return {"trimmed": False, "before_tokens": est_before, "after_tokens": est_before, "reason": "too_few_msgs"}
+    if not all(isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), list) for m in msgs):
+        return {"trimmed": False, "reason": "unrecognized_schema"}
+
+    head_end = 1 if msgs[0].get("role") == "user" and not _has_block_type(msgs[0], "tool_result") else 0
+    low_budget_chars = max(6000, int((max(4000, int(eff_ctx * float(low_ratio))) - 4000) * 3.3))
+    plain_user_idxs = [
+        i for i in range(head_end + 1, len(msgs))
+        if msgs[i].get("role") == "user" and not _has_block_type(msgs[i], "tool_result")
+    ]
+    if not plain_user_idxs:
+        return {"trimmed": False, "before_tokens": est_before, "after_tokens": est_before, "reason": "no_clean_boundary"}
+
+    tail_start = plain_user_idxs[-1]
+    for cand in reversed(plain_user_idxs):
+        tail_chars = len(json.dumps(msgs[cand:], ensure_ascii=False))
+        if tail_chars <= low_budget_chars:
+            tail_start = cand
+        elif (len(msgs) - tail_start) >= int(min_tail_msgs):
+            break
+    if tail_start <= head_end + 1:
+        return {"trimmed": False, "before_tokens": est_before, "after_tokens": est_before, "reason": "nothing_to_fold"}
+
+    middle = msgs[head_end:tail_start]
+    sid = str(doc.get("sessionId") or p.stem.replace(".messages", "")).strip() or "session"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    arch_md_path, backup_json_path = _write_prelaunch_archive(
+        middle, raw_text, sid, eff_ctx, archive_dir, redact_fn=redact_fn,
+    )
+    digest_msg = {
+        "id": f"hub_prelaunch_archive_{stamp}",
+        "role": "assistant",
+        "content": [{"type": "text", "text": _build_prelaunch_digest(middle, arch_md_path)}],
+        "ts": int(time.time() * 1000),
+    }
+    if head_end:
+        new_msgs = msgs[:head_end] + [digest_msg] + msgs[tail_start:]
+    else:
+        goal_msg = {"id": f"hub_prelaunch_goal_{stamp}", "role": "user", "content": [{"type": "text", "text": "Resume project task from archived session state."}], "ts": int(time.time() * 1000)}
+        new_msgs = [goal_msg, digest_msg] + msgs[tail_start:]
+
+    new_doc = dict(doc, messages=new_msgs, updated_at=int(time.time() * 1000))
+    new_raw = json.dumps(new_doc, ensure_ascii=False)
+    est_after = int(len(new_raw.encode("utf-8")) / 3.3) + 4000
+    if est_after >= est_before:
+        return {"trimmed": False, "before_tokens": est_before, "after_tokens": est_before, "reason": "no_reduction"}
+
+    tmp_p = p.with_suffix(".json.tmp")
+    try:
+        tmp_p.write_text(new_raw, encoding="utf-8", newline="\n")
+        _os.replace(str(tmp_p), str(p))
+    except Exception as ex:
+        try:
+            tmp_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"trimmed": False, "reason": f"write_error: {ex}"}
+
+    return {
+        "trimmed": True, "session_id": sid, "before_tokens": est_before, "after_tokens": est_after,
+        "archived_messages": len(middle), "kept_messages": len(new_msgs),
+        "archive_path": arch_md_path, "backup_path": backup_json_path,
+    }
+
+
+def save_kv_prefix_snapshot(
+    cache_dir: str | Path | None,
+    mode: str,
+    system_msg: dict[str, Any] | None,
+    tools: list[Any] | None,
+    *,
+    redact_fn=None,
+) -> Path | None:
+    """Persist the exact (system_msg, tools) prefix per mode so LocalLLM pre-warming hits 100% KV cache."""
+    if not cache_dir or not isinstance(system_msg, dict):
+        return None
+    m_key = "act" if str(mode or "").strip().lower() == "act" else "plan"
+    try:
+        cdir = Path(cache_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        p = cdir / ".kv_prefix_cache.json"
+        doc: dict[str, Any] = {}
+        if p.is_file():
+            try:
+                old = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(old, dict):
+                    doc = old
+            except Exception:
+                doc = {}
+        sys_txt = _content_to_text(system_msg.get("content"))
+        if callable(redact_fn):
+            sys_txt = redact_fn(sys_txt)
+        doc[m_key] = {
+            "system": {"role": "system", "content": sys_txt},
+            "tools": list(tools or []),
+            "updated_at": int(time.time()),
+        }
+        p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8", newline="\n")
+        return p
+    except Exception:
+        return None
+
+
+def load_kv_prefix_snapshot(cache_dir: str | Path | None, mode: str = "plan") -> dict[str, Any] | None:
+    """Load the cached (system, tools) prefix for mode ('plan' or 'act'), falling back to any saved mode."""
+    if not cache_dir:
+        return None
+    p = Path(cache_dir) / ".kv_prefix_cache.json"
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            return None
+        m_key = "act" if str(mode or "").strip().lower() == "act" else "plan"
+        hit = doc.get(m_key) or doc.get("plan") or doc.get("act")
+        return hit if isinstance(hit, dict) and isinstance(hit.get("system"), dict) else None
+    except Exception:
+        return None
+
+
+def build_prewarm_openai_messages(
+    messages_json_path: str | Path | None,
+    system_msg: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert Cline's Anthropic-block .messages.json + system message into an OpenAI messages[] prefix."""
+    out: list[dict[str, Any]] = []
+    if isinstance(system_msg, dict) and _content_to_text(system_msg.get("content")).strip():
+        out.append({"role": "system", "content": _content_to_text(system_msg.get("content"))})
+    p = Path(messages_json_path) if messages_json_path else None
+    if not p or not p.is_file():
+        return out
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    if not out and isinstance(doc, dict) and isinstance(doc.get("system_prompt"), str) and doc["system_prompt"].strip():
+        out.append({"role": "system", "content": doc["system_prompt"]})
+    for m in (doc.get("messages") or []) if isinstance(doc, dict) else []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        blocks = m.get("content") if isinstance(m.get("content"), list) else []
+        if role == "assistant":
+            texts = [str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+            tcs = []
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    inp = b.get("input")
+                    args_s = json.dumps(inp, ensure_ascii=False) if not isinstance(inp, str) else inp
+                    tcs.append({"id": str(b.get("id") or ""), "type": "function", "function": {"name": str(b.get("name") or ""), "arguments": args_s}})
+            am: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts)}
+            if tcs:
+                am["tool_calls"] = tcs
+            out.append(am)
+        elif role == "user":
+            t_res = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            for tr in t_res:
+                rc = tr.get("content")
+                rt = rc if isinstance(rc, str) else "\n".join(str(x.get("text") or "") for x in (rc or []) if isinstance(x, dict))
+                out.append({"role": "tool", "tool_call_id": str(tr.get("tool_use_id") or ""), "content": rt})
+            texts = [str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+            if texts:
+                out.append({"role": "user", "content": "\n".join(texts)})
+    return out
 
 
 def align_tail_boundary(msgs: list[Any], head_end: int, idx: int) -> int:

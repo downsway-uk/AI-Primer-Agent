@@ -113,6 +113,8 @@ sessions.db
 SysAdmin/inventory.md
 Scripts/Gemini_IDE_Tools.txt
 Enhancements *.txt
+Issues*.*
+issues*.*
 
 # Python / Node / OS artifacts
 __pycache__/
@@ -406,6 +408,10 @@ def _should_copy_to_github(rel_parts: tuple[str, ...], filename: str) -> bool:
     if low_fn in SYNC_EXCLUDE_FILENAMES or low_fn.endswith(SYNC_EXCLUDE_SUFFIXES):
         return False
     if low_fn.startswith("enhancements ") and low_fn.endswith(".txt"):
+        return False
+    if low_fn.startswith("issues") and "." in low_fn:
+        return False
+    if low_fn.endswith(".project_link.json"):
         return False
     if low_fn.startswith("ai_agent_assistant"):
         return False

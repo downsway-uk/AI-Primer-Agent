@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -541,6 +542,8 @@ class DevSysAdminHubApp(tk.Tk):
                 return
         if snum is not None and pllm.llama_server_exe(root).is_file():
             self._local_llm_toggle_busy = "starting"
+            if hasattr(self, "_sync_composer_llm_readiness"):
+                self._sync_composer_llm_readiness()
             self._style_llm_toggle(snum)
 
         def _worker():
@@ -706,6 +709,12 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             pass
         try:
+            if hasattr(self, "_sync_composer_llm_readiness"):
+                self._sync_composer_llm_readiness()
+            self.update_idletasks()
+        except Exception:
+            pass
+        try:
             for job_attr in (
                 "_thinking_pulse_job",
                 "_llm_health_poll_job",
@@ -800,11 +809,49 @@ class DevSysAdminHubApp(tk.Tk):
             except Exception:
                 pass
 
+    def destroy(self) -> None:
+        """Detach CustomTkinter ScalingTracker, tear down chat_ui_panel first, and cancel leftover after-callbacks."""
+        try:
+            import customtkinter as _ctk
+            _ctk.ScalingTracker.remove_window(self)
+            _ctk.ScalingTracker.window_dpi_scaling_dict.clear()
+            _ctk.ScalingTracker.window_widgets_dict.clear()
+            _ctk.ScalingTracker.update_loop_running = False
+        except Exception:
+            pass
+        for attr_ctk in ("chat_ui_panel", "cline_composer"):
+            panel = getattr(self, attr_ctk, None)
+            if panel is not None:
+                setattr(self, attr_ctk, None)
+                if hasattr(panel, "stop_stream"):
+                    try:
+                        panel.stop_stream()
+                    except Exception:
+                        pass
+                try:
+                    if panel.winfo_exists():
+                        panel.destroy()
+                except Exception:
+                    pass
+        try:
+            for aid in list(self.tk.call("after", "info") or ()):
+                try:
+                    info = self.tk.call("after", "info", aid)
+                    if info and any(k in str(info) for k in ("check_dpi_scaling", "check_if_scrollbars_needed")):
+                        self.after_cancel(aid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        super().destroy()
+
     def _bind_hover(self, widget: tk.Widget, text: str) -> tk.Widget:
         """Display a plain-English description in the form help bar when hovering any button."""
+        already_bound = widget in self._hover_tips
         self._hover_tips[widget] = text
-        widget.bind("<Enter>", lambda _e, w=widget: self.help_var.set(self._hover_tips.get(w, self._default_help)), add="+")
-        widget.bind("<Leave>", lambda _e: self.help_var.set(self._default_help), add="+")
+        if not already_bound:
+            widget.bind("<Enter>", lambda _e=None, w=widget: self.help_var.set(self._hover_tips.get(w, self._default_help)), add="+")
+            widget.bind("<Leave>", lambda _e=None: self.help_var.set(self._default_help), add="+")
         return widget
 
     def _apply_monochrome_theme(self) -> None:
@@ -989,8 +1036,8 @@ class DevSysAdminHubApp(tk.Tk):
 
         if not hasattr(self, "_inline_btn_font"):
             self._inline_btn_font = tkfont.Font(root=self, family="Segoe UI", size=8, weight="bold")
-        _row_caps = ("Open Project", "Open in Cline", "Project Explorer", "New Task", "New Cline Session")
-        _uni_w = max(self._px(116), max(self._inline_btn_font.measure(c) for c in _row_caps) + self._px(20))
+        _row_caps = ("New Project", "Open Project", "Open in Cline", "Project Explorer", "New Task")
+        _uni_w = max(self._px(110), max(self._inline_btn_font.measure(c) for c in _row_caps) + self._px(18))
         _uni_h = max(self._px(28), self._inline_btn_font.metrics("linespace") + self._px(10))
         self._console_btn_size = (_uni_w, _uni_h)
 
@@ -1013,6 +1060,13 @@ class DevSysAdminHubApp(tk.Tk):
         self.console_right_btns = ttk.Frame(llm_bar)
         self.console_right_btns.pack(side="right", anchor="center", padx=(8, 0))
         self.console_toolbar_btns: list[tk.Button] = []
+
+        self._new_project_wrap, self.new_project_btn = _make_uniform_console_btn(
+            self.console_right_btns, "New Project", self._new_project_dialog,
+            "Start a streamlined New Project or Standalone Application setup with automatic folder scan & Cline onboarding.",
+        )
+        self._new_project_wrap.pack(side="left", anchor="center", padx=(4, 0))
+        self.console_toolbar_btns.append(self.new_project_btn)
 
         self._open_close_wrap, self.open_close_project_btn = _make_uniform_console_btn(
             self.console_right_btns, "Open Project", self._open_project_dialog,
@@ -1038,13 +1092,7 @@ class DevSysAdminHubApp(tk.Tk):
         self.new_task_btn = self.console_new_task_btn
         self.console_playbook_btn = self.console_new_task_btn
         self.console_toolbar_btns.append(self.console_new_task_btn)
-
-        self._clear_history_wrap, self.clear_history_btn = _make_uniform_console_btn(
-            self.console_right_btns, "New Cline Session", self.clear_console_history,
-            "Archive the current conversation and start a fresh Cline session.",
-        )
-        self.new_cline_session_btn = self.clear_history_btn
-        self.console_toolbar_btns.append(self.clear_history_btn)
+        self._clear_history_wrap = None
 
         left_ctrl = ttk.Frame(llm_bar)
         left_ctrl.pack(side="left", fill="x", expand=True, anchor="center", pady=2)
@@ -1272,42 +1320,66 @@ class DevSysAdminHubApp(tk.Tk):
         self._led_rows: dict[str, tuple[tk.Canvas, int, tk.Label]] = {}
         self.console_paned.add(self.ctx_box, minsize=0, height=self._px(112), stretch="never")
 
-        # Pane 2: Embedded Cline + Optional Side-by-Side Target Workspace Split (with slider & hide/show arrows)
+        # Pane 2: Embedded Cline + Optional Side-by-Side Right Pane (Project/Task Folder or Project-Type-aware CLI)
         self.resp_box = ttk.Frame(self.console_paned)
         self._console_split_mode: str = "cline_only"  # cline_only | split | workspace_only
-        self.split_ctrl_bar = tk.Frame(self.resp_box, bg=UI_HDR_BG, bd=1, relief="groove")
-        self.split_left_arrow_btn = tk.Button(
-            self.split_ctrl_bar, text="\u25c0", command=self._on_split_left_arrow,
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=6, pady=0,
+        self.split_ctrl_bar = tk.Frame(self.resp_box, bg=UI_HDR_BG, bd=1, relief="groove", padx=4, pady=3)
+        self.clear_history_btn = tk.Button(
+            self.split_ctrl_bar, text="Clear Cline", command=self.clear_console_history,
+            font=("Segoe UI", 9, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=1,
         )
-        self.split_left_arrow_btn.pack(side="left", padx=(4, 4), pady=1)
-        self._bind_hover(self.split_left_arrow_btn, "Hide or restore the Cline window.")
-        self.split_cline_lbl = tk.Label(
-            self.split_ctrl_bar, text="Cline", bg=UI_HDR_BG, fg="#000000",
-            font=("Segoe UI", 8, "bold"), anchor="w",
+        self.clear_history_btn.pack(side="left", padx=(2, 10), pady=1)
+        self._bind_hover(self.clear_history_btn, "Archive the current Cline conversation to History\\ and start a fresh Cline session.")
+        self.new_cline_session_btn = self.clear_history_btn
+
+        self.split_task_var = tk.StringVar(value="Task: (General Session)")
+        self.split_task_lbl = tk.Label(
+            self.split_ctrl_bar, textvariable=self.split_task_var, bg=UI_HDR_BG, fg="#475569",
+            font=("Segoe UI", 9, "bold"), anchor="w",
         )
-        self.split_cline_lbl.pack(side="left", padx=(0, 8))
-        self.split_right_arrow_btn = tk.Button(
-            self.split_ctrl_bar, text="\u25c0 Workspace", command=self._on_split_right_arrow,
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=6, pady=0,
+        self.split_task_lbl.pack(side="left", padx=(2, 10), pady=1)
+        self._bind_hover(self.split_task_lbl, "Active Task bound to the current Cline session (select a Task in Project Explorer or Active Project -> Tasks).")
+
+        # Right-side unified layout & right-pane controls (zero overlapping left/right arrows)
+        self.split_close_btn = tk.Button(
+            self.split_ctrl_bar, text="\u2715", command=lambda: self.set_console_split_mode("cline_only"),
+            font=("Segoe UI", 9, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=6, pady=1,
         )
-        self.split_right_arrow_btn.pack(side="right", padx=(4, 4), pady=1)
-        self._bind_hover(self.split_right_arrow_btn, "Show or hide the Target Workspace window side-by-side with Cline.")
+        self._bind_hover(self.split_close_btn, "Close the right pane and display Cline Only.")
+        self.split_expand_btn = tk.Button(
+            self.split_ctrl_bar, text="\u2922 Full", command=self._on_split_toggle_expand,
+            font=("Segoe UI", 9, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=1,
+        )
+        self._bind_hover(self.split_expand_btn, "Toggle right pane between Side-by-Side Split and Full Width.")
         self.split_ws_rdp_btn = tk.Button(
             self.split_ctrl_bar, text="RDP", command=self._launch_active_workspace_rdp,
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=6, pady=0,
+            font=("Segoe UI", 9, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=1,
         )
-        self.split_ws_rdp_btn.pack(side="right", padx=(4, 0), pady=1)
         self._bind_hover(self.split_ws_rdp_btn, "Launch native Remote Desktop (mstsc.exe) for the active remote Workspace.")
+        self.split_ws_mode_var = tk.StringVar(value="Cline Only")
+        self.split_ws_mode_cb = ttk.Combobox(
+            self.split_ctrl_bar, textvariable=self.split_ws_mode_var, state="readonly", width=22,
+            font=("Segoe UI", 9),
+            values=("Cline Only", "Project Folder", "PowerShell"),
+        )
+        self.split_ws_mode_cb.pack(side="right", padx=(4, 4), pady=1)
+        self.split_ws_mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_workspace_mode_changed())
+        self._bind_hover(self.split_ws_mode_cb, "Choose 'Cline Only' or select a Project/Workspace-appropriate Right Pane (Folder, CLI, or Open Interpreter).")
+        self.split_pane_lbl = tk.Label(
+            self.split_ctrl_bar, text="Right Pane:", bg=UI_HDR_BG, fg="#1f2937",
+            font=("Segoe UI", 9, "bold"), anchor="e",
+        )
+        self.split_pane_lbl.pack(side="right", padx=(6, 2), pady=1)
         self.split_ws_var = tk.StringVar(value="Workspace: localhost")
         self.split_ws_lbl = tk.Label(
             self.split_ctrl_bar, textvariable=self.split_ws_var, bg=UI_HDR_BG, fg="#374151",
-            font=("Segoe UI", 8), anchor="e",
+            font=("Segoe UI", 9), anchor="e",
         )
-        self.split_ws_lbl.pack(side="right", padx=(8, 4))
+        self.split_ws_lbl.pack(side="right", padx=(8, 4), pady=1)
 
         self.console_split = tk.PanedWindow(
             self.resp_box, orient="horizontal", sashwidth=6, sashrelief="raised", bg="#cccccc",
@@ -1332,13 +1404,25 @@ class DevSysAdminHubApp(tk.Tk):
             hover_binder=self._bind_hover,
             headless=self._start_hidden,
             min_autoscale_width=self._ws_min_autoscale_w,
-            placeholder_text="Target Workspace terminal (SSH+Bash / PowerShell) will attach here.",
+            placeholder_text="Target Workspace terminal will attach here.",
             enable_capture=False,
+        )
+        self.folder_pane = ecl.EmbeddedFolderPane(
+            self.console_split,
+            on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
+            hover_binder=self._bind_hover,
         )
         self.console_split.add(self.cline_embed, minsize=0, stretch="always")
         self.console_split.bind("<Configure>", lambda _e: self._sync_split_overlays())
         self.console_split.bind("<B1-Motion>", lambda _e: self._sync_split_overlays())
         self.console_split.bind("<ButtonRelease-1>", lambda _e: self._sync_split_overlays())
+        self.cline_composer = chat_ui.ClineComposerBar(
+            self.resp_box,
+            on_send=self._submit_from_cline_composer,
+            on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
+            initial_dir_provider=lambda: (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else str(IDE_ROOT)),
+            on_layout_change=lambda: self.after(20, self._sync_split_overlays),
+        )
 
         # Native pure-Python CustomTkinter Chat UI panel (toggles instantaneously with Embedded Cline UI; zero Edge)
         self._simple_chat_active: bool = False
@@ -1543,31 +1627,71 @@ class DevSysAdminHubApp(tk.Tk):
             self._q.put(("act", msg))
         return ok, new_ctx, msg
 
-    def _confirm_auto_router_switch(self, req: dict) -> bool:
-        """Ask user permission on the Tk main thread before AutoSelect switches LLM Server / Model."""
+    def _confirm_auto_router_switch(self, req: dict) -> str | bool:
+        """Ask user cleanly with actionable alternatives before AutoSelect switches LLM Server / Model (never nags twice)."""
         if getattr(self, "_closing", False):
-            return False
+            return "cancel"
         if self._start_hidden:
-            return True
+            return "switch"
         from_lbl = f"LLM {req.get('from_slot', '')}: {req.get('from_name', '')} ({req.get('from_model', '')})"
         to_lbl = f"LLM {req.get('to_slot', '')}: {req.get('to_name', '')} ({req.get('to_model', '')})"
         why = str(req.get("reason") or "Auto Select recommends switching LLM server/model.").strip()
-        urgency = "necessary" if req.get("is_mandatory") else "recommended"
-        msg = (
-            f"Auto Select wants to switch LLM Server / Model ({urgency}):\n\n"
-            f"Current:  {from_lbl}\n"
-            f"Proposed: {to_lbl}\n\n"
-            f"Why: {why}\n\n"
-            f"Allow switching to {req.get('to_name', 'proposed LLM')} ({req.get('to_model', '')})?"
-        )
+        is_mand = bool(req.get("is_mandatory"))
+        can_compact = bool(req.get("can_compact"))
+        from_short = str(req.get("from_name") or f"LLM {req.get('from_slot', '')}")[:22]
+        to_short = str(req.get("to_name") or f"LLM {req.get('to_slot', '')}")[:22]
         ev = threading.Event()
-        ans = [False]
+        choice = ["cancel" if is_mand else "stay"]
 
         def _ask() -> None:
             try:
-                ans[0] = bool(messagebox.askyesno("Confirm LLM Switch — Auto Select", msg, parent=self))
+                dlg = tk.Toplevel(self)
+                dlg.title("LLM Action Required — Auto Select" if is_mand else "Confirm LLM Switch — Auto Select")
+                dlg.transient(self)
+                dlg.grab_set()
+                dlg.resizable(False, False)
+                frm = ttk.Frame(dlg, padding=14)
+                frm.pack(fill="both", expand=True)
+                hdr = (
+                    f"{from_short} cannot complete this request as-is — choose how to proceed:"
+                    if is_mand
+                    else "Auto Select recommends switching LLM Server / Model:"
+                )
+                ttk.Label(frm, text=hdr, font=("Segoe UI", 9, "bold"), wraplength=460, justify="left").pack(anchor="w", pady=(0, 8))
+                ttk.Label(
+                    frm,
+                    text=f"Current:  {from_lbl}\nProposed: {to_lbl}\n\nWhy: {why}",
+                    font=("Segoe UI", 9), wraplength=460, justify="left",
+                ).pack(anchor="w", pady=(0, 10))
+                if not is_mand:
+                    ttk.Label(
+                        frm,
+                        text="If you stay on the current LLM, this choice is remembered for this session (you won't be asked again).",
+                        font=("Segoe UI", 8), foreground="#475569", wraplength=460, justify="left",
+                    ).pack(anchor="w", pady=(0, 10))
+                btns = ttk.Frame(frm)
+                btns.pack(fill="x")
+
+                def _pick(val: str) -> None:
+                    choice[0] = val
+                    try:
+                        dlg.destroy()
+                    except Exception:
+                        pass
+
+                ttk.Button(btns, text=f"Switch to {to_short}", command=lambda: _pick("switch")).pack(side="left", padx=(0, 6))
+                if not is_mand:
+                    ttk.Button(btns, text=f"Stay on {from_short} (Don't Ask Again)", command=lambda: _pick("stay")).pack(side="left", padx=(0, 6))
+                else:
+                    if can_compact:
+                        ttk.Button(btns, text="Archive & Compact", command=lambda: _pick("compact")).pack(side="left", padx=(0, 6))
+                    ttk.Button(btns, text="Clear Cline", command=lambda: _pick("new_session")).pack(side="left", padx=(0, 6))
+                    ttk.Button(btns, text="Cancel Request", command=lambda: _pick("cancel")).pack(side="right")
+                dlg.protocol("WM_DELETE_WINDOW", lambda: _pick("cancel" if is_mand else "stay"))
+                dlg.update_idletasks()
+                self.wait_window(dlg)
             except Exception:
-                ans[0] = False
+                choice[0] = "cancel" if is_mand else "stay"
             finally:
                 ev.set()
 
@@ -1575,8 +1699,25 @@ class DevSysAdminHubApp(tk.Tk):
             self.after(0, _ask)
             ev.wait(timeout=120.0)
         except Exception:
-            return False
-        return bool(ans[0])
+            return "cancel" if is_mand else "stay"
+        decision = str(choice[0] or ("cancel" if is_mand else "stay"))
+        if decision == "new_session":
+            try:
+                self.after(50, self._new_cline_session)
+            except Exception:
+                pass
+        try:
+            self._audit_event("llm", "llm_switch_prompt", "ok" if decision == "switch" else "warn", {
+                "from_slot": req.get("from_slot"), "from_model": req.get("from_model"),
+                "to_slot": req.get("to_slot"), "to_model": req.get("to_model"),
+                "from_ctx": req.get("from_ctx"), "to_ctx": req.get("to_ctx"),
+                "ctx_len": int(req.get("est_tokens") or 0),
+                "is_mandatory": is_mand, "reason": why[:240], "decision": decision,
+                "approved": (decision == "switch"),
+            })
+        except Exception:
+            pass
+        return decision
 
     def _confirm_thinking_loop_stop(self, info: dict) -> bool:
         """Ask user intervention on the Tk main thread ONLY when the LLM's thinking is actually looping."""
@@ -1614,6 +1755,141 @@ class DevSysAdminHubApp(tk.Tk):
             return False
         return bool(ans[0])
 
+    def _submit_from_cline_composer(self, prompt_text: str, attached_files: list[str] | None = None) -> bool:
+        """Send multi-line text + optional attached files cleanly from the dark Cline Composer Bar into Embedded Cline."""
+        clean_raw = (prompt_text or "").strip()
+        files = [str(p).strip() for p in (attached_files or []) if str(p).strip()]
+        if not clean_raw and not files:
+            return False
+        if not hasattr(self, "cline_embed") or self.cline_embed is None:
+            return False
+        is_multiline = ("\n" in clean_raw) or ("\r" in clean_raw)
+        if is_multiline:
+            # Preserve exact multi-paragraph / bullet-list formatting in a History prompt file (avoids conhost Enter split)
+            try:
+                hist_dir = self._active_context_archive_dir()
+                hist_dir.mkdir(parents=True, exist_ok=True)
+                pfile = hist_dir / f"user_prompt_{time.strftime('%Y%m%d_%H%M%S')}.md"
+                parts = [clean_raw]
+                if files:
+                    parts.append("\n## Attached Files\n" + "\n".join(f"- `{fp}`" for fp in files))
+                pfile.write_text("\n".join(parts) + "\n", encoding="utf-8", newline="\n")
+                first_ln = next((ln.strip() for ln in clean_raw.splitlines() if ln.strip()), "my request")[:110]
+                send_line = f'Please read and follow my full multi-line request in "{pfile}" ({first_ln})'
+                if files:
+                    send_line += " — also inspect the attached file(s) listed inside."
+                self._last_composer_prompt_file = str(pfile)
+            except Exception:
+                send_line = " ".join(clean_raw.split())
+                if files:
+                    send_line += " | Attached files: " + ", ".join(f'"{fp}"' for fp in files)
+        else:
+            send_line = clean_raw
+            if files:
+                f_list = ", ".join(f'"{fp}"' for fp in files)
+                send_line = (f"{send_line} — Please also inspect attached file(s): {f_list}") if send_line else f"Please inspect these attached file(s): {f_list}"
+        ok = self.cline_embed.send_prompt_text(send_line, auto_submit=True, settle_ms=120)
+        if ok and hasattr(self, "activity_var"):
+            self.activity_var.set(f"Sent prompt to Cline" + (f" (+ {len(files)} attached file(s))" if files else "") + ".")
+        return ok
+
+    def _schedule_local_kv_prewarm(self, *, delay_ms: int = 1500, work_dir: str = "", conv_id: str | None = None) -> None:
+        """Debounced speculative KV-cache pre-warm for LocalLLM on startup / Project open / Task switch."""
+        if self._start_hidden or getattr(self, "_closing", False):
+            return
+        old_job = getattr(self, "_kv_prewarm_job", None)
+        if old_job is not None:
+            try:
+                self.after_cancel(old_job)
+            except Exception:
+                pass
+            self._kv_prewarm_job = None
+
+        def _fire() -> None:
+            self._kv_prewarm_job = None
+            if self._start_hidden or getattr(self, "_closing", False):
+                return
+            rtr = getattr(self, "_auto_router", None)
+            if rtr is None or not getattr(rtr, "is_running", False):
+                return
+            loc = next(
+                (
+                    s for s in (self._llm_slots or [])
+                    if s.get("enabled", 1)
+                    and (s.get("tier") or "Local") == "Local"
+                    and bk.is_localhost_url(str(s.get("base_url") or ""))
+                    and self._llm_slot_health_mode(int(s.get("slot") or 0)) == "online"
+                ),
+                None,
+            )
+            if loc is None:
+                return
+            wdir = (work_dir or (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "") or str(IDE_ROOT)).strip()
+            sid = conv_id if conv_id is not None else self._conv_id
+            sess = bk.get_cline_session(session_id=(sid or None), cwd=wdir)
+            mpath = str((sess or {}).get("messages_path") or "").strip() or None
+            mode_now = (getattr(self, "_cline_mode", "Plan") or "Plan").strip().lower()
+            rtr.prewarm_local_context(loc, mpath, self._active_context_archive_dir(), mode=mode_now)
+
+        try:
+            self._kv_prewarm_job = self.after(max(200, int(delay_ms)), _fire)
+        except tk.TclError:
+            pass
+
+    def _preflight_trim_cline_session(
+        self, work_dir: str, conv_id: str | None = None, *, task_dir: str = "",
+    ) -> dict:
+        """Before launching/resuming Embedded Cline, archive & trim any oversized .messages.json on disk."""
+        if self._start_hidden:
+            return {"trimmed": False}
+        try:
+            sess = bk.get_cline_session(session_id=(conv_id or None), cwd=work_dir)
+            mpath = str((sess or {}).get("messages_path") or "").strip()
+            if not mpath:
+                return {"trimmed": False}
+            # Size against the active Local LLM context window (falling back to 32,768)
+            loc_slots = [
+                s for s in (self._llm_slots or [])
+                if s.get("enabled", 1) and (s.get("tier") or "Local") == "Local"
+            ]
+            if loc_slots:
+                eff_ctx = max(16384, int(bk._effective_slot_context(loc_slots[0]) or 32768))
+            else:
+                eff_ctx = 32768
+            tdir = (task_dir or getattr(self, "_task_dir", "") or "").strip()
+            arch_dir = (Path(tdir) / "History") if (tdir and Path(tdir).is_dir()) else (
+                (Path(work_dir) / "History") if (work_dir and Path(work_dir).is_dir()) else (IDE_ROOT / "History")
+            )
+            res = bk.archive_and_trim_cline_session_file(mpath, eff_ctx, archive_dir=arch_dir)
+            if res.get("trimmed"):
+                aname = Path(res["archive_path"]).name if res.get("archive_path") else "History"
+                msg = (
+                    f"Prepared session for fast startup: archived ~{res['before_tokens']:,} → "
+                    f"~{res['after_tokens']:,} tok ({res['archived_messages']} older msgs → {aname})."
+                )
+                if hasattr(self, "activity_var"):
+                    self.activity_var.set(msg)
+                self._audit_event("llm", "prelaunch_session_archive", "ok", {
+                    "session_id": res.get("session_id"),
+                    "before_ctx_len": res.get("before_tokens"),
+                    "after_ctx_len": res.get("after_tokens"),
+                    "archived_messages": res.get("archived_messages"),
+                    "archive_file": aname,
+                })
+            return res
+        except Exception:
+            return {"trimmed": False}
+
+    def _active_context_archive_dir(self) -> Path:
+        """Return <Active Task>\\History (or <Active Project>\\History) for secret-redacted auto-compacted context archives."""
+        tdir = (getattr(self, "_task_dir", "") or "").strip()
+        if tdir and Path(tdir).is_dir():
+            return Path(tdir) / "History"
+        pdir = (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "")
+        if pdir and Path(pdir).is_dir():
+            return Path(pdir) / "History"
+        return IDE_ROOT / "History"
+
     def _ensure_auto_router(self):
         """Start/refresh the in-process loopback OpenAI-compatible Auto-Router proxy for per-turn Cline routing & thinking filter."""
         try:
@@ -1632,6 +1908,7 @@ class DevSysAdminHubApp(tk.Tk):
                 is_auto_select_provider=lambda: bool(self._llm_auto_var.get()),
                 on_confirm_loop_stop=self._confirm_thinking_loop_stop,
                 on_chat_ui_exit=lambda: self._q.put(("chat_ui_exit", None)),
+                archive_dir_provider=self._active_context_archive_dir,
             )
         except Exception:
             self._auto_router = None
@@ -1910,6 +2187,121 @@ class DevSysAdminHubApp(tk.Tk):
                 self.ctx_active_llm_var.set(llm_s)
         if hasattr(self, "_refresh_split_bar_state"):
             self._refresh_split_bar_state()
+        if hasattr(self, "_sync_composer_llm_readiness"):
+            self._sync_composer_llm_readiness()
+
+    def _is_slot_loading_state(self, snum: int, col: str, msg: str) -> bool:
+        low = (msg or "").lower()
+        if col == "gray" and ("disabled" not in low) and ("removed" not in low):
+            return True
+        if any(k in low for k in ("loading", "starting", "checking")):
+            return True
+        busy = str(getattr(self, "_local_llm_toggle_busy", "") or "").lower()
+        if busy == "starting":
+            sc = next((s for s in (self._llm_slots or []) if int(s.get("slot") or 0) == int(snum)), None)
+            if sc and (str(sc.get("tier") or "").lower() == "local" or "127.0.0.1" in str(sc.get("base_url") or "") or "localhost" in str(sc.get("base_url") or "").lower()):
+                return True
+        return False
+
+    def _evaluate_llm_readiness(self, slot_num: int | None = None) -> tuple[bool, str, str]:
+        """Return (can_send, badge_text, hint_text) for Cline UI (slot_num=None) or Chat UI (specific slot_num)."""
+        if getattr(self, "_closing", False) or (hasattr(self, "_closing_event") and self._closing_event.is_set()):
+            return False, "Closing...", "Closing application..."
+        states = dict(getattr(self, "_llm_slot_states", {}) or {})
+        busy_tok = str(getattr(self, "_local_llm_toggle_busy", "") or "").lower()
+        think_st = getattr(self, "_thinking_state", None) or {}
+        think_phase = str(think_st.get("phase") or "done").lower()
+        if self._start_hidden and (not states) and (not busy_tok) and think_phase in ("done", "warm_ready"):
+            return True, "", ""
+
+        def _is_amber_online(msg_txt: str) -> bool:
+            low_m = (msg_txt or "").lower()
+            if any(k in low_m for k in ("unavailable", "offline", "missing", "not loaded", "could not verify", "no model", "failed", "error", "unreachable")):
+                return False
+            return ("online" in low_m) or ("ready" in low_m)
+
+        def _check_one(snum: int) -> tuple[bool, bool, str]:
+            col, msg = states.get(int(snum), ("gray", "Checking..."))
+            if self._is_slot_loading_state(int(snum), col, msg):
+                return False, True, msg or "Loading..."
+            if col == "green":
+                return True, False, msg or "Ready"
+            if col == "amber" and _is_amber_online(msg):
+                return True, False, msg or "Online"
+            return False, False, msg or "Offline"
+
+        all_listed = [s for s in (self._llm_slots or []) if s.get("slot") is not None]
+        enabled = sorted(
+            [s for s in all_listed if s.get("enabled", 1) and (s.get("model") or "").strip()],
+            key=lambda x: int(x.get("slot") or 99),
+        )
+        if not all_listed:
+            return False, "LLM Offline", "No LLM servers / models configured \u2014 configure an LLM in Setup."
+
+        if slot_num is not None:
+            sc_target = next((s for s in all_listed if int(s.get("slot") or 0) == int(slot_num)), None)
+            if sc_target is None or (not (sc_target.get("model") or "").strip()):
+                return False, "LLM Offline", f"LLM {slot_num} has no model configured."
+            ok, loading, msg = _check_one(int(slot_num))
+            if ok:
+                return True, "", ""
+            if loading:
+                return False, "Loading...", f"LLM {slot_num} is loading ({msg}) \u2014 draft freely; Send unlocks once Ready."
+            return False, "LLM Offline", f"LLM {slot_num} is offline ({msg}) \u2014 turn ON LocalLLM or select an online LLM."
+
+        # Cline UI: gate Send whenever server/model/context is actively loading or processing a turn
+        if think_phase in ("loading", "warming", "prefill", "thinking", "responding"):
+            prog = (self.thinking_progress_var.get().strip() if hasattr(self, "thinking_progress_var") else "") or f"{think_phase.title()}..."
+            return False, "Loading...", f"{prog} \u2014 draft & attach files freely; Send unlocks once Ready."
+
+        if not enabled:
+            return False, "LLM Offline", "No LLM server / model is online \u2014 turn ON LocalLLM or enable an online LLM."
+
+        is_auto = bool(self._llm_auto_var.get()) if hasattr(self, "_llm_auto_var") else True
+        if not is_auto:
+            sel_slots = list(self.get_selected_llm_slots()) if hasattr(self, "get_selected_llm_slots") else []
+            if not sel_slots:
+                return False, "LLM Offline", "No LLM selected \u2014 pick an online LLM in the LLM menu or enable Auto Select."
+            any_loading = False
+            last_msg = ""
+            for sn in sel_slots:
+                ok, loading, msg = _check_one(int(sn))
+                if ok:
+                    return True, "", ""
+                any_loading = any_loading or loading
+                last_msg = msg
+            if any_loading:
+                return False, "Loading...", f"Selected LLM is loading ({last_msg}) \u2014 draft & attach freely; Send unlocks once Ready."
+            return False, "LLM Offline", f"Selected LLM is offline ({last_msg}) \u2014 turn ON LocalLLM or pick an online LLM."
+
+        # If LocalLLM (primary) is actively starting/loading, wait for it rather than letting a Cloud fallback prematurely unlock Send
+        if busy_tok == "starting":
+            return False, "Loading...", "Starting LocalLLM server & loading model \u2014 draft & attach files freely; Send unlocks once Ready."
+        # If the primary enabled slot (lowest slot number, typically LocalLLM) is still checking/loading, wait for it
+        prim_ok, prim_loading, prim_msg = _check_one(int(enabled[0]["slot"]))
+        if prim_loading:
+            return False, "Loading...", f"Primary LLM is loading ({prim_msg}) \u2014 draft & attach files freely; Send unlocks once Ready."
+        if prim_ok:
+            return True, "", ""
+        any_loading = False
+        for s in enabled[1:]:
+            ok, loading, _msg = _check_one(int(s["slot"]))
+            if ok:
+                return True, "", ""
+            any_loading = any_loading or loading
+        if any_loading:
+            return False, "Loading...", "LLM server / model is loading \u2014 draft & attach files freely; Send unlocks once Ready."
+        return False, "LLM Offline", "No LLM server / model is online \u2014 turn ON LocalLLM or enable an online LLM."
+
+    def _sync_composer_llm_readiness(self) -> None:
+        """Apply Option A Send-gating to both ClineComposerBar and NativeChatUIFrame while keeping drafting open."""
+        if hasattr(self, "cline_composer") and self.cline_composer is not None:
+            ok_c, badge_c, hint_c = self._evaluate_llm_readiness(slot_num=None)
+            self.cline_composer.set_llm_ready(ok_c, badge=badge_c, hint=hint_c)
+        if hasattr(self, "chat_ui_panel") and self.chat_ui_panel is not None:
+            chat_slot = self._simple_chat_slot or self.chat_ui_panel.active_slot_num
+            ok_u, badge_u, hint_u = self._evaluate_llm_readiness(slot_num=chat_slot)
+            self.chat_ui_panel.set_llm_ready(ok_u, badge=badge_u, hint=hint_u)
 
     def _update_thinking_progress(self, info: dict) -> None:
         phase = str((info or {}).get("phase") or "done")
@@ -1929,12 +2321,13 @@ class DevSysAdminHubApp(tk.Tk):
                     self.thinking_progress_lbl.configure(bg=UI_BG, fg="#0c2d57")
                 except tk.TclError:
                     pass
-            if prev_phase in ("loading", "thinking", "responding") and hasattr(self, "cline_embed"):
+            if prev_phase in ("loading", "prefill", "thinking", "responding") and hasattr(self, "cline_embed"):
                 self.cline_embed.flush_active_screen_log()
                 try:
                     self._snapshot_active_task_cline_session()
                 except Exception:
                     pass
+            self._sync_composer_llm_readiness()
             return
         if prev_phase == "done" and hasattr(self, "cline_embed"):
             self.cline_embed.trigger_capture_session(reason="turn_start")
@@ -1948,6 +2341,52 @@ class DevSysAdminHubApp(tk.Tk):
                 )
             if hasattr(self, "thinking_progress_lbl"):
                 self.thinking_progress_lbl.configure(bg="#fef3c7", fg="#92400e")
+            self._sync_composer_llm_readiness()
+            if getattr(self, "_thinking_pulse_job", None) is None:
+                self._tick_thinking_pulse()
+            return
+        if phase == "warming":
+            pct_w = int(info.get("pct") or 0)
+            rem_w = int(round(float(info.get("est_rem_s") or 0.0)))
+            el_w = max(0, int(round(float(info.get("elapsed_s") or 0.0))))
+            if pct_w > 0:
+                rem_t = f"~{rem_w}s" if rem_w > 0 else "almost ready"
+                w_txt = f"Warming context... {pct_w}% ({rem_t})"
+            else:
+                w_txt = f"Warming context... ({el_w}s)"
+            if hasattr(self, "thinking_progress_var"):
+                self.thinking_progress_var.set(w_txt)
+            if hasattr(self, "thinking_progress_lbl"):
+                self.thinking_progress_lbl.configure(bg="#e0f2fe", fg="#075985")
+            self._sync_composer_llm_readiness()
+            return
+        if phase == "warm_ready":
+            if hasattr(self, "thinking_progress_var"):
+                self.thinking_progress_var.set("Context ready (LocalLLM)")
+            if hasattr(self, "thinking_progress_lbl"):
+                self.thinking_progress_lbl.configure(bg="#dcfce7", fg="#14532d")
+            self._sync_composer_llm_readiness()
+            try:
+                self.after(3500, lambda: self._update_thinking_progress({"phase": "done"}) if str(getattr(self, "_thinking_state", {}).get("phase") or "") == "warm_ready" else None)
+            except tk.TclError:
+                pass
+            return
+        if phase == "prefill":
+            pct_p = int(info.get("pct") or 0)
+            rem_p = int(round(float(info.get("est_rem_s") or 0.0)))
+            el_p = max(0, int(round(float(info.get("elapsed_s") or 0.0))))
+            tps_p = float(info.get("tps") or 0.0)
+            if pct_p > 0:
+                rem_txt = f"~{rem_p // 60}m {rem_p % 60:02d}s left" if rem_p >= 60 else (f"~{rem_p}s left" if rem_p > 0 else "almost ready")
+                spd_txt = f" \u00b7 {int(round(tps_p))} tok/s" if tps_p >= 1.0 else ""
+                lbl_txt = f"Reading context... {pct_p}% ({rem_txt}{spd_txt})"
+            else:
+                lbl_txt = f"Reading context... ({el_p}s)"
+            if hasattr(self, "thinking_progress_var"):
+                self.thinking_progress_var.set(lbl_txt)
+            if hasattr(self, "thinking_progress_lbl"):
+                self.thinking_progress_lbl.configure(bg="#e0e7ff", fg="#1e3a8a")
+            self._sync_composer_llm_readiness()
             if getattr(self, "_thinking_pulse_job", None) is None:
                 self._tick_thinking_pulse()
             return
@@ -1962,20 +2401,22 @@ class DevSysAdminHubApp(tk.Tk):
                 self.thinking_progress_var.set("Responding...")
             if hasattr(self, "thinking_progress_lbl"):
                 self.thinking_progress_lbl.configure(bg="#dcfce7", fg="#14532d")
+            self._sync_composer_llm_readiness()
             return
         pct = int(info.get("pct") or 5)
         rem_s = max(1, int(round(float(info.get("est_rem_s") or 1.0))))
         if hasattr(self, "thinking_progress_var"):
             self.thinking_progress_var.set(f"Thinking... {pct}% (~{rem_s}s left)")
         if hasattr(self, "thinking_progress_lbl"):
-            self.thinking_progress_lbl.configure(bg="#dbeafe")
+            self.thinking_progress_lbl.configure(bg="#dbeafe", fg="#0c2d57")
+        self._sync_composer_llm_readiness()
         if getattr(self, "_thinking_pulse_job", None) is None:
             self._tick_thinking_pulse()
 
     def _tick_thinking_pulse(self) -> None:
         self._thinking_pulse_job = None
         cur_phase = str(self._thinking_state.get("phase") or "done")
-        if cur_phase not in ("loading", "thinking"):
+        if cur_phase not in ("loading", "prefill", "thinking"):
             return
         self._thinking_pulse_on = not self._thinking_pulse_on
         if hasattr(self, "thinking_progress_lbl"):
@@ -1984,6 +2425,11 @@ class DevSysAdminHubApp(tk.Tk):
                     self.thinking_progress_lbl.configure(
                         bg="#fef3c7",
                         fg=("#92400e" if self._thinking_pulse_on else "#b45309"),
+                    )
+                elif cur_phase == "prefill":
+                    self.thinking_progress_lbl.configure(
+                        bg="#e0e7ff",
+                        fg=("#1e3a8a" if self._thinking_pulse_on else "#3730a3"),
                     )
                 else:
                     self.thinking_progress_lbl.configure(
@@ -2056,21 +2502,157 @@ class DevSysAdminHubApp(tk.Tk):
             args.extend(["--id", conv_id])
         return args
 
+    def _get_active_project_type_tokens(self) -> set[str]:
+        """Collect normalized lowercase Project Type + matching subcategory tokens for the active Project."""
+        toks: set[str] = set()
+        ptype = (self.platform_var.get().strip() if hasattr(self, "platform_var") else "").lower()
+        if ptype:
+            toks.add(ptype)
+        try:
+            pid = self._active_project_db_id()
+            if pid is not None:
+                rec = next((p for p in bk.query_projects_db(db_path=self._db_path) if int(p.get("id") or 0) == int(pid)), None)
+                if rec:
+                    rec_pt = str(rec.get("project_type") or "").strip().lower()
+                    if not ptype and rec_pt:
+                        toks.add(rec_pt)
+                    if (not ptype) or (not rec_pt) or (rec_pt == ptype):
+                        for sub in (rec.get("subcategories") or []):
+                            if str(sub).strip():
+                                toks.add(str(sub).strip().lower())
+        except Exception:
+            pass
+        return toks
+
+    @staticmethod
+    def _find_local_python_exe() -> str:
+        for cand in (
+            IDE_ROOT / "Software" / "Thonny" / "python.exe",
+            Path(sys.executable) if (not getattr(sys, "frozen", False)) else Path(),
+        ):
+            if cand and str(cand) and cand.is_file() and cand.name.lower().startswith("python"):
+                return str(cand)
+        return shutil.which("python") or shutil.which("python3") or ""
+
+    @staticmethod
+    def _find_local_git_bash_exe() -> str:
+        if sys.platform != "win32":
+            return ""
+        gb = bk._hp.resolve_software_path(Path("Git") / "bin" / "bash.exe", IDE_ROOT)
+        return str(gb) if gb.is_file() else (shutil.which("bash") or "")
+
+    @staticmethod
+    def _has_xampp_installed() -> bool:
+        return sys.platform == "win32" and any(Path(p).is_dir() for p in (r"C:\xampp\php", r"C:\xampp\mysql\bin", r"C:\xampp\apache\bin"))
+
+    def _get_available_right_pane_modes(self) -> list[str]:
+        """Build strictly Project-Type-, Workspace-, and installed-tooling-aware Right Pane options."""
+        modes: list[str] = ["Cline Only"]
+        info = self._resolve_scoped_workspace_info()
+        ws = info.get("ws") or {}
+        host = str(ws.get("host") or "127.0.0.1").strip()
+        proto = str(ws.get("protocol") or "local").strip().lower()
+        os_t = str(ws.get("os_type") or "").strip().lower()
+        is_local = bk.hrem.is_localhost(host) or proto == "local"
+        joined = " ".join(self._get_active_project_type_tokens())
+        pdir = (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "") or str(IDE_ROOT)
+        act_t = getattr(self, "_active_task_record", None)
+        tdir = str(act_t.get("task_dir") or "").strip() if isinstance(act_t, dict) else ""
+
+        if not is_local:
+            if proto in ("winrm", "winrm-https", "powershell") or (bk.hrem.is_windows_os(os_t) and proto not in ("ssh", "ssh-dpapi", "ssh-key")):
+                modes.append("PowerShell (WinRM)")
+            else:
+                modes.append("macOS CLI (SSH / tmux)" if ("mac" in os_t or "darwin" in os_t) else "Linux CLI (SSH / tmux)")
+                modes.append("Open Interpreter (SSH)")
+            if pdir and Path(pdir).is_dir():
+                modes.append("Project Folder")
+            if tdir and Path(tdir).is_dir():
+                modes.append("Task Folder")
+            return modes
+
+        if pdir and Path(pdir).is_dir():
+            modes.append("Project Folder")
+        if tdir and Path(tdir).is_dir():
+            modes.append("Task Folder")
+        if any(k in joined for k in ("wordpress", "php", "website")) and self._has_xampp_installed():
+            modes.append("XAMPP Shell")
+        modes.append("PowerShell" if sys.platform == "win32" else "Local Shell (Bash)")
+        if any(k in joined for k in ("python", "software application")) and self._find_local_python_exe():
+            modes.append("Python REPL")
+        if self._find_local_git_bash_exe():
+            modes.append("Git Bash")
+        if hasattr(bk, "hoi") and bk.hoi.find_local_open_interpreter():
+            modes.append("Open Interpreter")
+        return modes
+
+    def _is_folder_right_pane_mode(self, mode: str) -> bool:
+        return mode in ("Project Folder", "Task Folder")
+
+    def _sync_folder_pane_target(self, mode: str) -> bool:
+        if not hasattr(self, "folder_pane"):
+            return False
+        if mode == "Task Folder":
+            act_t = getattr(self, "_active_task_record", None)
+            tdir = str(act_t.get("task_dir") or "").strip() if isinstance(act_t, dict) else ""
+            if tdir and Path(tdir).is_dir():
+                return self.folder_pane.set_root(tdir, title_prefix="Task Folder")
+        pdir = (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "") or str(IDE_ROOT)
+        return self.folder_pane.set_root(pdir, title_prefix="Project Folder")
+
+    def _on_workspace_mode_changed(self) -> None:
+        """Apply the user's Right Pane selection immediately (Cline Only, Project/Task Folder, or live CLI)."""
+        mode = (self.split_ws_mode_var.get().strip() if hasattr(self, "split_ws_mode_var") else "Cline Only")
+        if mode == "Cline Only":
+            self.set_console_split_mode("cline_only", launch_workspace=False)
+            return
+        cur_layout = getattr(self, "_console_split_mode", "cline_only")
+        self.set_console_split_mode("workspace_only" if cur_layout == "workspace_only" else "split", launch_workspace=True, force_restart_ws=True)
+
+    def _on_split_toggle_expand(self) -> None:
+        m = getattr(self, "_console_split_mode", "cline_only")
+        self.set_console_split_mode("workspace_only" if m == "split" else "split", launch_workspace=(m == "cline_only"))
+
     def _build_embedded_workspace_cmd(self, cwd: str, _conv_id: str | None = None) -> list[str] | None:
-        """Build embedded target Workspace terminal command (local PowerShell/Bash, WinRM PowerShell, or SSH+Bash)."""
+        """Build embedded target Workspace terminal (Shared Linux tmux/SSH, Open Interpreter, WinRM, XAMPP Shell, Git Bash, or PowerShell)."""
         info = self._resolve_scoped_workspace_info()
         ws = info.get("ws") or {}
         host = str(ws.get("host") or "127.0.0.1").strip()
         proto = str(ws.get("protocol") or "local").strip().lower()
         os_t = str(ws.get("os_type") or "").strip()
+        meta = ws.get("metadata") if isinstance(ws.get("metadata"), dict) else {}
+        ssh_user = str(ws.get("username") or meta.get("ssh_user") or meta.get("username") or "").strip()
         port = bk.hrem.resolve_port(proto, ws.get("port"))
+        mode = (self.split_ws_mode_var.get().strip() if hasattr(self, "split_ws_mode_var") else "Auto (tmux / Shell)")
         work_dir = cwd if (cwd and Path(cwd).is_dir()) else str(IDE_ROOT)
+
         if bk.hrem.is_localhost(host) or proto == "local":
+            if mode == "Open Interpreter":
+                oi_exe = bk.hoi.find_local_open_interpreter() if hasattr(bk, "hoi") else ""
+                if oi_exe:
+                    return [oi_exe]
+            if mode == "Python REPL":
+                py_exe = self._find_local_python_exe()
+                if py_exe:
+                    return [py_exe, "-i"]
+            if mode == "Git Bash" and sys.platform == "win32":
+                gb = self._find_local_git_bash_exe()
+                if gb:
+                    return [gb, "--login", "-i"]
+            if mode == "XAMPP Shell" and sys.platform == "win32":
+                safe_d = work_dir.replace("'", "''")
+                wp_dir = str(IDE_ROOT / "Software" / "WP-CLI").replace("'", "''")
+                x_cmd = (
+                    f"$p = @('C:\\xampp\\php','C:\\xampp\\mysql\\bin','C:\\xampp\\apache\\bin','{wp_dir}') | Where-Object {{ Test-Path $_ }}; "
+                    "if ($p) { $env:PATH = ($p -join ';') + ';' + $env:PATH }; "
+                    f"Set-Location -LiteralPath '{safe_d}'; Write-Host 'XAMPP Shell ready (php, mysql, apache, wp on PATH)' -ForegroundColor Cyan"
+                )
+                return ["powershell.exe", "-NoProfile", "-NoExit", "-Command", x_cmd]
             if sys.platform == "win32":
                 safe_d = work_dir.replace("'", "''")
                 return ["powershell.exe", "-NoProfile", "-NoExit", "-Command", f"Set-Location -LiteralPath '{safe_d}'"]
             return ["bash"]
-        if proto in ("winrm", "winrm-https", "powershell") or (bk.hrem.is_windows_os(os_t) and proto not in ("ssh", "ssh-dpapi", "ssh-key")):
+        if mode == "PowerShell (WinRM)" or proto in ("winrm", "winrm-https", "powershell") or (bk.hrem.is_windows_os(os_t) and proto not in ("ssh", "ssh-dpapi", "ssh-key")):
             safe_h = host.replace("'", "''")
             ps_cmd = f"Enter-PSSession -ComputerName '{safe_h}'"
             if port and port not in (5985, 5986):
@@ -2079,10 +2661,15 @@ class DevSysAdminHubApp(tk.Tk):
                 ps_cmd += " -UseSSL"
             return ["powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_cmd]
         ssh_exe = bk.hrem.find_ssh_exe(IDE_ROOT)
-        args = [ssh_exe, "-o", "ConnectTimeout=10"]
+        target_spec = f"{ssh_user}@{host}" if (ssh_user and "@" not in host) else host
+        args = [ssh_exe, "-t", "-o", "ConnectTimeout=10"]
         if port and port != 22:
             args.extend(["-p", str(port)])
-        args.append(host)
+        if mode in ("Open Interpreter (SSH)", "Open Interpreter"):
+            args.extend([target_spec, "command -v interpreter >/dev/null 2>&1 && exec interpreter || { echo 'Open Interpreter not installed on target'; exec ${SHELL:-/bin/bash} -l; }"])
+        else:
+            # Attach to shared 'ai-primer' tmux session so User + Cline (remote_tmux_send/capture) share one live terminal!
+            args.extend([target_spec, "command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s ai-primer || exec ${SHELL:-/bin/bash} -l"])
         return args
 
     def _sync_split_overlays(self) -> None:
@@ -2105,21 +2692,63 @@ class DevSysAdminHubApp(tk.Tk):
         lbl = f"Workspace: {ws_name} ({host})" if host else f"Workspace: {ws_name}"
         if self.split_ws_var.get() != lbl:
             self.split_ws_var.set(lbl)
-        is_rdp_ok = (not bk.hrem.is_localhost(host)) and ("network" not in os_t.lower())
-        if hasattr(self, "split_ws_rdp_btn") and self.split_ws_rdp_btn.winfo_exists():
+
+        if hasattr(self, "split_task_var"):
+            act_t = getattr(self, "_active_task_record", None) or {}
+            t_title = str(act_t.get("title") or "").strip()
+            t_type = str(act_t.get("item_type") or "").strip()
+            if t_title:
+                short_t = (t_title[:46] + "\u2026") if len(t_title) > 47 else t_title
+                t_disp = f"Task: {short_t}" + (f" [{t_type}]" if t_type and t_type.lower() != "task" else "")
+                t_fg = "#0c2d57"
+                t_tip = f"Active Task: {t_title}" + (f" ({t_type})" if t_type else "")
+            else:
+                t_disp = "Task: (General Session)"
+                t_fg = "#475569"
+                t_tip = "No specific Task selected (general Cline session). Pick a Task in Active Project -> Tasks or Project Explorer."
+            if self.split_task_var.get() != t_disp:
+                self.split_task_var.set(t_disp)
+            if hasattr(self, "split_task_lbl") and self.split_task_lbl.winfo_exists():
+                try:
+                    self.split_task_lbl.configure(fg=t_fg)
+                    self._bind_hover(self.split_task_lbl, t_tip)
+                except tk.TclError:
+                    pass
+
+        avail = self._get_available_right_pane_modes()
+        if hasattr(self, "split_ws_mode_cb") and self.split_ws_mode_cb.winfo_exists():
             try:
-                self._set_btn_state(
-                    self.split_ws_rdp_btn, "normal" if is_rdp_ok else "disabled",
-                    tip=(f"Launch Remote Desktop (mstsc.exe) for {host}." if is_rdp_ok else "RDP is available for remote GUI computers."),
-                )
-            except Exception:
+                self.split_ws_mode_cb.configure(values=tuple(avail))
+            except tk.TclError:
                 pass
+        cur_sel = self.split_ws_mode_var.get().strip() if hasattr(self, "split_ws_mode_var") else "Cline Only"
         m = getattr(self, "_console_split_mode", "cline_only")
+        if m == "cline_only":
+            if cur_sel != "Cline Only":
+                self.split_ws_mode_var.set("Cline Only")
+        elif cur_sel not in avail or cur_sel == "Cline Only":
+            fallback = avail[1] if len(avail) > 1 else "Cline Only"
+            self.split_ws_mode_var.set(fallback)
+            if fallback == "Cline Only":
+                self.set_console_split_mode("cline_only", launch_workspace=False)
+                return
+        elif self._is_folder_right_pane_mode(cur_sel):
+            self._sync_folder_pane_target(cur_sel)
+
+        is_rdp_ok = (not bk.hrem.is_localhost(host)) and ("network" not in os_t.lower())
         try:
-            if hasattr(self, "split_left_arrow_btn") and self.split_left_arrow_btn.winfo_exists():
-                self.split_left_arrow_btn.configure(text=("\u25b6 Cline" if m == "workspace_only" else "\u25c0"))
-            if hasattr(self, "split_right_arrow_btn") and self.split_right_arrow_btn.winfo_exists():
-                self.split_right_arrow_btn.configure(text=("\u25c0 Workspace" if m == "cline_only" else ("\u25b6" if m == "split" else "\u25c0 Split")))
+            for b in (getattr(self, "split_close_btn", None), getattr(self, "split_expand_btn", None), getattr(self, "split_ws_rdp_btn", None)):
+                if b is not None and b.winfo_exists() and b.winfo_manager():
+                    b.pack_forget()
+            if m != "cline_only":
+                if hasattr(self, "split_close_btn") and self.split_close_btn.winfo_exists():
+                    self.split_close_btn.pack(side="right", padx=(2, 4), pady=1, before=self.split_ws_mode_cb)
+                if hasattr(self, "split_expand_btn") and self.split_expand_btn.winfo_exists():
+                    self.split_expand_btn.configure(text=("\u25eb Split" if m == "workspace_only" else "\u2922 Full"))
+                    self.split_expand_btn.pack(side="right", padx=(2, 2), pady=1, before=self.split_ws_mode_cb)
+            if is_rdp_ok and hasattr(self, "split_ws_rdp_btn") and self.split_ws_rdp_btn.winfo_exists():
+                self._set_btn_state(self.split_ws_rdp_btn, "normal", tip=f"Launch Remote Desktop (mstsc.exe) for {host}.")
+                self.split_ws_rdp_btn.pack(side="right", padx=(2, 2), pady=1, before=self.split_ws_mode_cb)
         except tk.TclError:
             pass
 
@@ -2134,12 +2763,23 @@ class DevSysAdminHubApp(tk.Tk):
             self.activity_var.set(msg)
         return ok, msg
 
-    def set_console_split_mode(self, mode: str, *, launch_workspace: bool = True) -> str:
+    def set_console_split_mode(self, mode: str, *, launch_workspace: bool = True, force_restart_ws: bool = False) -> str:
         """Switch Console split between 'cline_only', 'split' (side-by-side with slider), and 'workspace_only'."""
         m = mode if mode in ("cline_only", "split", "workspace_only") else "cline_only"
         self._console_split_mode = m
         if not hasattr(self, "console_split"):
             return m
+        avail = self._get_available_right_pane_modes()
+        cur_sel = self.split_ws_mode_var.get().strip() if hasattr(self, "split_ws_mode_var") else "Cline Only"
+        if m == "cline_only":
+            self.split_ws_mode_var.set("Cline Only")
+        elif cur_sel == "Cline Only" or cur_sel not in avail:
+            cur_sel = avail[1] if len(avail) > 1 else "Cline Only"
+            self.split_ws_mode_var.set(cur_sel)
+            if cur_sel == "Cline Only":
+                m = "cline_only"
+                self._console_split_mode = m
+
         for p in list(self.console_split.panes()):
             try:
                 self.console_split.forget(p)
@@ -2148,9 +2788,13 @@ class DevSysAdminHubApp(tk.Tk):
         if m in ("cline_only", "split"):
             self.console_split.add(self.cline_embed, minsize=0, stretch="always")
         if m in ("split", "workspace_only"):
-            self.console_split.add(self.workspace_embed, minsize=0, stretch="always")
-            if launch_workspace and not self._start_hidden:
-                self.workspace_embed.start(self.topic_dir_var.get().strip() or str(IDE_ROOT), None)
+            if self._is_folder_right_pane_mode(cur_sel):
+                self._sync_folder_pane_target(cur_sel)
+                self.console_split.add(self.folder_pane, minsize=0, stretch="always")
+            else:
+                self.console_split.add(self.workspace_embed, minsize=0, stretch="always")
+                if launch_workspace and not self._start_hidden:
+                    self.workspace_embed.start(self.topic_dir_var.get().strip() or str(IDE_ROOT), None, force_restart=force_restart_ws)
         if m == "split":
             def _place_mid() -> None:
                 try:
@@ -2167,14 +2811,6 @@ class DevSysAdminHubApp(tk.Tk):
         self._refresh_split_bar_state()
         self._sync_split_overlays()
         return m
-
-    def _on_split_left_arrow(self) -> None:
-        m = getattr(self, "_console_split_mode", "cline_only")
-        self.set_console_split_mode("split" if m == "workspace_only" else "workspace_only")
-
-    def _on_split_right_arrow(self) -> None:
-        m = getattr(self, "_console_split_mode", "cline_only")
-        self.set_console_split_mode("cline_only" if m == "split" else "split")
 
     def _pro_fetch_models_adapter(self, provider: str, base_url: str, api_key: str = "", *, timeout: float = 4.0) -> tuple[bool, list[str], str]:
         slot = {"slot": 1, "provider": (provider or "openai").strip().lower(), "base_url": (base_url or "").strip(), "name": "Console Setup"}
@@ -2323,6 +2959,21 @@ class DevSysAdminHubApp(tk.Tk):
                 })
         except Exception:
             pass
+        subprojects: list[dict] = []
+        if active_proj_db_id is not None:
+            try:
+                subprojects = [
+                    {
+                        "id": int(sp["id"]), "title": str(sp.get("title") or "Sub-Project"),
+                        "platform": str(sp.get("platform") or "IT Services"),
+                        "folder_path": str(sp.get("folder_path") or ""),
+                    }
+                    for sp in bk.query_projects_db(db_path=self._db_path)
+                    if not sp.get("is_deleted") and sp.get("parent_project_id") is not None
+                    and int(sp["parent_project_id"]) == int(active_proj_db_id)
+                ]
+            except Exception:
+                subprojects = []
         has_task = bool(ttitle) or bool(db_tasks)
         return {
             "llm": {"provider": prov, "base_url": str(s1.get("base_url") or "http://127.0.0.1:11438/v1"), "model": str(s1.get("model") or ""), "api_key": api_k},
@@ -2342,6 +2993,7 @@ class DevSysAdminHubApp(tk.Tk):
                 "github_local_dir": active_gh_dir,
                 "fields": {},
             },
+            "subprojects": subprojects,
             "task": {"title": ttitle, "fields": {}, "folders": []},
             "tasks": db_tasks,
             "verified": {"llm": bool(slots), "workspace": bool(c0), "project": bool(pdir and Path(pdir).is_dir()), "task": bool(has_task)},
@@ -2578,13 +3230,6 @@ class DevSysAdminHubApp(tk.Tk):
             return True
         return False
 
-    def _open_or_close_project_btn(self) -> None:
-        """Single toolbar button: closes the open project if one is open, else opens a Project.md."""
-        if bool(self.topic_dir_var.get().strip()):
-            self.close_active_project()
-        else:
-            self._open_project_dialog()
-
     def _open_cline_from_console_btn(self) -> None:
         gf = getattr(self, "_cline_gate_frame", None)
         if gf is not None:
@@ -2728,10 +3373,18 @@ class DevSysAdminHubApp(tk.Tk):
                 pass
         if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
             self.split_ctrl_bar.pack_forget()
+        if hasattr(self, "cline_composer") and self.cline_composer.winfo_manager():
+            self.cline_composer.pack_forget()
         if hasattr(self, "console_split") and self.console_split.winfo_manager():
             self.console_split.pack_forget()
         self._sync_split_overlays()
         self.chat_out.pack_forget()
+        cur_pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        if cur_pdir and Path(cur_pdir).is_dir():
+            try:
+                bk.sync_project_details_from_profile(cur_pdir, db_path=self._db_path)
+            except Exception:
+                pass
         form = setup_ui.SharedConsoleSetupForm(
             self.resp_box,
             self,
@@ -2757,6 +3410,9 @@ class DevSysAdminHubApp(tk.Tk):
             on_restore_deleted=self._on_setup_restore_deleted,
             on_permanent_delete=self._on_setup_permanent_delete,
             on_send_to_cline=self._send_work_item_to_cline,
+            on_add_subproject=lambda: self._new_project_dialog(initial_parent_id=getattr(self, "_active_project_id", None)),
+            on_open_subproject=lambda d: (self.open_project_dir(d, prompt_init=False), self.show_console_setup_form()),
+            on_build_standalone_exe=self._build_standalone_exe_for_project,
             hidden_items_init=self._load_setup_hidden_items(),
         )
         form.pack(fill="both", expand=True)
@@ -2797,7 +3453,6 @@ class DevSysAdminHubApp(tk.Tk):
 
         for wrap_attr, btn_attr in (
             ("_new_task_wrap", "console_new_task_btn"),
-            ("_clear_history_wrap", "clear_history_btn"),
         ):
             wrap = getattr(self, wrap_attr, None)
             btn = getattr(self, btn_attr, None)
@@ -2825,6 +3480,8 @@ class DevSysAdminHubApp(tk.Tk):
         use_embed = (self.agent_var.get() == "Cline") and (not self._console_show_transcript) and (not is_chat_ui)
         panes = self._pane_names() if hasattr(self, "console_paned") else []
         if is_chat_ui:
+            if hasattr(self, "cline_composer") and self.cline_composer is not None and self.cline_composer.winfo_manager():
+                self.cline_composer.pack_forget()
             if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
                 self.split_ctrl_bar.pack_forget()
             if hasattr(self, "console_split") and self.console_split.winfo_manager():
@@ -2858,10 +3515,14 @@ class DevSysAdminHubApp(tk.Tk):
                 self.console_paned.forget(self.inp_box)
             if hasattr(self, "split_ctrl_bar") and not self.split_ctrl_bar.winfo_manager():
                 self.split_ctrl_bar.pack(fill="x")
+            if hasattr(self, "cline_composer") and self.cline_composer is not None and not self.cline_composer.winfo_manager():
+                self.cline_composer.pack(side="bottom", fill="x")
             if hasattr(self, "console_split") and not self.console_split.winfo_manager():
                 self.console_split.pack(fill="both", expand=True)
             if launch_cline and not self._start_hidden:
-                self.cline_embed.start(self.topic_dir_var.get().strip() or str(IDE_ROOT), self._conv_id)
+                _cdir = self.topic_dir_var.get().strip() or str(IDE_ROOT)
+                self._preflight_trim_cline_session(_cdir, self._conv_id)
+                self.cline_embed.start(_cdir, self._conv_id)
             if hasattr(self, "cline_embed") and self.cline_embed is not None:
                 try:
                     self.cline_embed.set_visible(True)
@@ -2872,6 +3533,8 @@ class DevSysAdminHubApp(tk.Tk):
         else:
             if hasattr(self, "chat_ui_panel") and self.chat_ui_panel.winfo_manager():
                 self.chat_ui_panel.pack_forget()
+            if hasattr(self, "cline_composer") and self.cline_composer is not None and self.cline_composer.winfo_manager():
+                self.cline_composer.pack_forget()
             if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
                 self.split_ctrl_bar.pack_forget()
             if hasattr(self, "console_split") and self.console_split.winfo_manager():
@@ -2999,17 +3662,6 @@ class DevSysAdminHubApp(tk.Tk):
 
 
 
-    def _on_shared_platform_select(self) -> None:
-        """Handle Platform selection on the shared drill-down bar (filters Projects/Tasks & loads matching Cline Skills)."""
-        val = (self.pm_flt_platform.get() or "").strip()
-        if val in bk.PLATFORMS:
-            self.console_platform_var.set(val)
-            self.platform_var.set(val)
-        else:
-            self.console_platform_var.set(self.platform_var.get())
-        self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
-        self._refresh_projects_tree(sync_disk=False)
-
     def _refresh_console_project_task_selectors(self) -> None:
         """Populate shared Project & Task dropdowns (filtered by Platform, ordered logically) on both Console and Projects tabs."""
         if not hasattr(self, "project_cb") or not hasattr(self, "task_cb"):
@@ -3110,44 +3762,6 @@ class DevSysAdminHubApp(tk.Tk):
             plat = self.platform_var.get().strip() or "IT Services"
         self.console_platform_var.set(plat)
         return plat
-
-    def _on_console_project_select(self, _e=None) -> None:
-        lbl = self.console_project_var.get()
-        pr = self._console_project_map.get(lbl)
-        if not pr or not pr.get("folder_path"):
-            return
-        if self._norm_path(pr["folder_path"]) == self._norm_path(self.topic_dir_var.get()):
-            return
-        if not self._confirm_discard_dirty_task("switching Projects"):
-            self._refresh_console_project_task_selectors()
-            return
-        self.open_project_dir(pr["folder_path"], prompt_init=False)
-        self._record_dev_event("Console", "project_cb", "select_project", {"project": pr.get("title")}, {"folder": pr["folder_path"]})
-
-    def _on_console_task_select(self, _e=None) -> None:
-        lbl = self.console_task_var.get()
-        if lbl == "(No Active Task)":
-            return
-        tr = self._console_task_map.get(lbl)
-        if not tr or not tr.get("task_dir"):
-            return
-        if self._norm_path(tr["task_dir"]) == self._norm_path(self._task_dir):
-            return
-        rec = self.load_task_dir(tr["task_dir"], force=False)
-        if rec:
-            tid = tr.get("id")
-            eff_plat = ""
-            if tid:
-                eff = bk.get_effective_task_config_db(int(tid), db_path=self._db_path)
-                eff_plat = str(eff.get("platform") or "").strip()
-            if not eff_plat:
-                eff_plat = str(rec.get("platform") or tr.get("platform") or "").strip()
-            if eff_plat in bk.PLATFORMS and eff_plat != self.platform_var.get():
-                self.platform_var.set(eff_plat)
-            self._sync_console_platform_display(active_t_rec=tr)
-            self._record_dev_event("Console", "task_cb", "select_task", {"task": rec.get("name")}, {"task_dir": rec.get("task_dir")})
-        else:
-            self._refresh_console_project_task_selectors()
 
 
 
@@ -3383,6 +3997,7 @@ class DevSysAdminHubApp(tk.Tk):
         model_fname, slot_port = pllm.resolve_slot_local_llm_target(slot_rec, root)
 
         self._local_llm_toggle_busy = "starting" if want_start else "stopping"
+        self._sync_composer_llm_readiness()
         self._style_llm_toggle(snum)
         self._sync_llm_chat_link(snum, slot_rec)
         port_lbl = f" on :{slot_port}" if slot_port else ""
@@ -3701,8 +4316,27 @@ class DevSysAdminHubApp(tk.Tk):
         self.activity_var.set(f"Removed LLM {snum} ({saved.get('name', '')}) from Console Active Workspace.")
         return True
 
+    @staticmethod
+    def _parse_optional_ctx_choice(raw: str) -> int:
+        """Parse 'Auto (Recommended)' -> 0 (automatic), or an explicit positive context token count (>= 4096)."""
+        s = str(raw or "").strip().lower()
+        if not s or s.startswith("auto"):
+            return 0
+        digits = "".join(ch for ch in s if ch.isdigit())
+        return max(4096, min(262144, int(digits))) if digits else 0
+
+    @staticmethod
+    def _parse_optional_load_mode(raw: str) -> str:
+        s = str(raw or "").strip().lower()
+        if "no-mmap" in s or "hybrid" in s or s == "none":
+            return "none"
+        if "mmap" in s:
+            return "mmap"
+        return "auto"
+
     def _apply_console_llm_change(
         self, slot_num: int, name: str, tier: str, provider: str, base_url: str, model: str, api_key: str = "",
+        *, ctx_choice: str = "Auto", load_mode_choice: str = "Auto",
     ) -> dict:
         """Persist a quick Console LLM Server/Model change (enforcing localhost/Cloud-only model changes & unload-first)."""
         slot = next((x for x in self._llm_slots if int(x["slot"]) == int(slot_num)), {})
@@ -3713,6 +4347,8 @@ class DevSysAdminHubApp(tk.Tk):
         clean_model = (model or "").strip()
         old_model = str(slot.get("model") or "").strip()
         old_url = str(slot.get("base_url") or "").strip()
+        ctx_override = self._parse_optional_ctx_choice(ctx_choice)
+        eff_load_pref = self._parse_optional_load_mode(load_mode_choice)
 
         cand_cfg = {"slot": int(slot_num), "name": sname, "tier": clean_tier, "provider": prov, "base_url": clean_url, "model": clean_model}
         can_change_model, lock_reason = bk.is_slot_model_changeable(cand_cfg)
@@ -3726,16 +4362,27 @@ class DevSysAdminHubApp(tk.Tk):
 
         if (api_key or "").strip():
             bk.save_llm_slot_api_key(int(slot_num), prov, api_key.strip(), vault_path=self._vault_path, server_name=sname)
+        save_ctx = ctx_override if ctx_override > 0 else int(slot.get("context_window") or 32768)
         saved = bk.save_llm_slot(
             int(slot_num), sname, clean_tier, prov, clean_url, clean_model,
-            int(slot.get("context_window") or 32768), int(slot.get("max_tokens") or 16384), True, db_path=self._db_path,
+            save_ctx, int(slot.get("max_tokens") or 16384), True, db_path=self._db_path,
         )
         self._llm_slots = [saved if int(x["slot"]) == int(slot_num) else x for x in self._llm_slots]
         self._console_hidden_llm_slots.discard(int(slot_num))
+        root = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+        is_pllm = pllm.is_portable_llm_slot(saved, root)
+        needs_pllm_restart = False
+        if is_pllm:
+            try:
+                old_man = pllm.load_manifest(root)
+                if int(old_man.get("ctx_override") or 0) != ctx_override or str(old_man.get("load_mode") or "auto").strip().lower() != eff_load_pref:
+                    needs_pllm_restart = True
+                if not self._start_hidden:
+                    pllm.save_manifest(root, {"ctx_override": ctx_override, "load_mode": eff_load_pref})
+            except Exception:
+                pass
         # Localhost LLM model switch: ALWAYS unload currently running model(s) before loading the new model
         if not self._start_hidden and can_change_model and bk.is_localhost_url(clean_url) and clean_model:
-            root = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
-            is_pllm = pllm.is_portable_llm_slot(saved, root)
             if is_pllm:
                 m_fname, m_port = pllm.resolve_slot_local_llm_target(saved, root)
                 eff_port = int(m_port or pllm.load_manifest(root).get("port") or pllm.DEFAULT_PORT)
@@ -3746,13 +4393,13 @@ class DevSysAdminHubApp(tk.Tk):
                         pass
                 if pllm.llama_server_exe(root).is_file():
                     self.activity_var.set(f"Unloading previous localhost model & loading {clean_model}...")
-                    def _sync_local_srv():
+                    def _sync_local_srv(force_restart=needs_pllm_restart):
                         try:
                             unloaded = bk.unload_localhost_llm_models(saved, exclude_model=clean_model, portable_root=root)
                             if unloaded:
                                 self._q.put(("act", f"Unloaded previous localhost model(s): {', '.join(unloaded)}"))
                             live_list = bk.fetch_openai_models(clean_url or f"http://127.0.0.1:{eff_port}/v1", "", timeout=1.5)
-                            if clean_model not in live_list:
+                            if force_restart or (clean_model not in live_list):
                                 pllm.stop_portable_llm(root, port=eff_port)
                                 msg_s = pllm.start_portable_llm(root, model_filename=m_fname, port=eff_port)
                                 self._started_portable_llm = True
@@ -3806,7 +4453,7 @@ class DevSysAdminHubApp(tk.Tk):
         hdr = tk.Frame(dlg, bg=UI_HDR_BG, bd=1, relief="groove")
         hdr.pack(fill="x", pady=(0, 6))
         tk.Label(
-            hdr, text=f"Change LLM {slot_num} Server / Model (Inline)", bg=UI_HDR_BG, fg="#000000",
+            hdr, text=f"LLM {slot_num} Setup — Server & Model", bg=UI_HDR_BG, fg="#000000",
             font=("Segoe UI", 9, "bold"), anchor="w", padx=8, pady=3,
         ).pack(side="left", fill="x", expand=True)
         ttk.Button(hdr, text="Back / Cancel", command=self._close_console_inline_panel).pack(side="right", padx=4, pady=2)
@@ -3939,6 +4586,49 @@ class DevSysAdminHubApp(tk.Tk):
         ttk.Label(frm, text="API Key (opt.):").grid(row=5, column=0, sticky="w", pady=3)
         ttk.Entry(frm, textvariable=key_v, show="*").grid(row=5, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
 
+        # Row 6: Optional Advanced Tuning (defaults to Auto — non-technical users can ignore completely)
+        _root_llm = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+        _man_llm = pllm.load_manifest(_root_llm) if pllm.is_portable_llm_slot(slot, _root_llm) else {}
+        _init_ctx_ov = int(_man_llm.get("ctx_override") or 0)
+        _init_lm = str(_man_llm.get("load_mode") or "auto").strip().lower()
+        _lm_label_map = {"auto": "Auto (Recommended)", "none": "Fast Hybrid (no-mmap)", "mmap": "Memory-Mapped (mmap)"}
+        ctx_v = tk.StringVar(value=(str(_init_ctx_ov) if _init_ctx_ov > 0 else "Auto (Recommended)"))
+        lm_v = tk.StringVar(value=_lm_label_map.get(_init_lm, "Auto (Recommended)"))
+        ttk.Label(frm, text="Context / Load:").grid(row=6, column=0, sticky="w", pady=3)
+        adv_row = ttk.Frame(frm)
+        adv_row.grid(row=6, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        ctx_cb = ttk.Combobox(
+            adv_row, textvariable=ctx_v,
+            values=("Auto (Recommended)", "16384", "32768", "65536", "98304", "131072"),
+            width=18,
+        )
+        ctx_cb.pack(side="left")
+        self._bind_hover(ctx_cb, "Leave on Auto for hardware-optimized context (expands automatically), or enter/pick a manual token window.")
+        lm_lbl = ttk.Label(adv_row, text="Load:")
+        lm_cb = ttk.Combobox(
+            adv_row, textvariable=lm_v,
+            values=("Auto (Recommended)", "Fast Hybrid (no-mmap)", "Memory-Mapped (mmap)"),
+            state="readonly", width=21,
+        )
+        self._bind_hover(lm_cb, "LocalLLM memory load mode. Auto uses Fast Hybrid (--load-mode none) when spilling to CPU RAM, else mmap.")
+
+        def _sync_adv_visibility(*_a) -> None:
+            cfg_adv = {
+                "slot": int(slot_num), "name": name_v.get().strip(),
+                "tier": tier_v.get().strip(), "provider": prov_v.get().strip().lower() or "openai",
+                "base_url": url_v.get().strip(),
+            }
+            if pllm.is_portable_llm_slot(cfg_adv, _root_llm):
+                if not lm_lbl.winfo_manager():
+                    lm_lbl.pack(side="left", padx=(10, 4))
+                if not lm_cb.winfo_manager():
+                    lm_cb.pack(side="left")
+            else:
+                if lm_lbl.winfo_manager():
+                    lm_lbl.pack_forget()
+                if lm_cb.winfo_manager():
+                    lm_cb.pack_forget()
+
         def _pick(_e=None) -> None:
             srv = next((x for x in self._known_llm_servers if str(x.get("name") or "").strip().lower() == name_v.get().strip().lower()), None)
             if srv:
@@ -3947,26 +4637,33 @@ class DevSysAdminHubApp(tk.Tk):
                 url_v.set(str(srv.get("base_url") or ""))
                 if srv.get("model"):
                     mdl_v.set(str(srv.get("model")))
+                _sync_adv_visibility()
                 if _sync_model_lock():
                     _fetch()
 
         srv_cb.bind("<<ComboboxSelected>>", _pick)
-        name_v.trace_add("write", lambda *_a: _refresh_chat_url_link(probe_bg=False))
+        name_v.trace_add("write", lambda *_a: (_refresh_chat_url_link(probe_bg=False), _sync_adv_visibility()))
         prov_v.trace_add("write", lambda *_a: _refresh_chat_url_link(probe_bg=False))
-        tier_v.trace_add("write", _sync_model_lock)
-        url_v.trace_add("write", _sync_model_lock)
-        ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 4))
+        tier_v.trace_add("write", lambda *_a: (_sync_model_lock(), _sync_adv_visibility()))
+        url_v.trace_add("write", lambda *_a: (_sync_model_lock(), _sync_adv_visibility()))
+        ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 4))
 
         def _apply() -> None:
-            self._apply_console_llm_change(slot_num, name_v.get(), tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get())
+            self._apply_console_llm_change(
+                slot_num, name_v.get(), tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get(),
+                ctx_choice=ctx_v.get(), load_mode_choice=lm_v.get(),
+            )
             self._close_console_inline_panel()
 
         bf = ttk.Frame(frm)
-        bf.grid(row=7, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        bf.grid(row=8, column=0, columnspan=3, sticky="e", pady=(8, 0))
         ttk.Button(bf, text="Apply", command=_apply, width=10).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Cancel", command=self._close_console_inline_panel, width=10).pack(side="left")
         dlg._chat_link_lbl = chat_link_lbl  # type: ignore[attr-defined]
         dlg._chat_url_holder = chat_url_holder  # type: ignore[attr-defined]
+        dlg._ctx_cb = ctx_cb  # type: ignore[attr-defined]
+        dlg._load_mode_cb = lm_cb  # type: ignore[attr-defined]
+        _sync_adv_visibility()
         self._show_console_inline_panel(dlg)
         if _sync_model_lock():
             _fetch()
@@ -4333,11 +5030,11 @@ class DevSysAdminHubApp(tk.Tk):
                 self._sync_active_project_md(cline_session_id="")
             except Exception:
                 pass
-        self._reset_console_transcript(f"New Cline Session started (archived {res.get('turn_count', 0)} turn(s)).")
+        self._reset_console_transcript(f"Cline cleared (archived {res.get('turn_count', 0)} turn(s)).")
         if agent == "Cline" and hasattr(self, "cline_embed") and not self._start_hidden:
             self.cline_embed.start(pdir or str(IDE_ROOT), None, force_restart=True)
         self._refresh_context_strip()
-        self.activity_var.set(f"New Cline Session started (archived -> {Path(res['archive_md_path']).name}).")
+        self.activity_var.set(f"Cline cleared (archived -> {Path(res['archive_md_path']).name}).")
         return res
 
     def create_project_in_dir(
@@ -4499,7 +5196,9 @@ class DevSysAdminHubApp(tk.Tk):
             if getattr(self, "_cline_gate_frame", None) is not None:
                 self.show_console_setup_form()
             else:
+                self._preflight_trim_cline_session(info["project_dir"], self._conv_id)
                 self.cline_embed.start(info["project_dir"], self._conv_id, force_restart=True)
+                self._schedule_local_kv_prewarm(delay_ms=1600, work_dir=info["project_dir"], conv_id=self._conv_id)
         if not self._start_hidden or self._db_path is not None:
             try:
                 bk.mark_project_closed(info["project_dir"], False, db_path=self._db_path)
@@ -4796,44 +5495,139 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             pass
 
-    def _new_project_dialog(self, initial_parent_id: int | None = None) -> None:
+    def _build_standalone_exe_for_project(self, proj_info: dict) -> None:
+        """Build a stripped standalone Child .exe for the active project in a background thread."""
+        pdir = str(proj_info.get("folder") or self.topic_dir_var.get() or "").strip()
+        pname = str(proj_info.get("name") or Path(pdir).name or "Standalone_App").strip()
+        prof_path = Path(pdir) / "app_profile.json"
+        if not pdir or not prof_path.is_file():
+            if hasattr(self, "activity_var"):
+                self.activity_var.set("Save Project Details with 'Standalone Application' checked first to generate app_profile.json.")
+            return
+        if hasattr(self, "activity_var"):
+            self.activity_var.set(f"Building Standalone .exe for '{pname}' in background...")
+        if self._start_hidden:
+            self._last_standalone_build_req = {"profile_path": str(prof_path), "output_dir": pdir, "name": pname}
+            return
+
+        def _bg() -> None:
+            res = bk.build_child_exe_from_profile(prof_path, output_dir=pdir, app_root=IDE_ROOT)
+            msg = f"Standalone .exe built in {pdir}." if res.get("ok") else f"Standalone .exe build failed: {res.get('error') or res.get('stderr', '')[:160]}"
+            self.after(0, lambda m=msg: self.activity_var.set(m) if hasattr(self, "activity_var") else None)
+
+        threading.Thread(target=_bg, daemon=True, name="build-standalone-exe").start()
+
+    def _new_project_dialog(self, initial_dir: str = "", *, initial_parent_id: int | None = None) -> wiz_ui.InlineNewProjectForm | None:
+        """Open the streamlined 1-screen New Project / Standalone Application inline onboarding panel."""
         if self._chat_proc and self._chat_proc.poll() is None:
-            return
-        if not self._confirm_discard_dirty_task("creating a New Project"):
-            return
-        bk.PROJECTS_ROOT.mkdir(parents=True, exist_ok=True)
-        init_dir = str(bk.PROJECTS_ROOT)
-        if initial_parent_id is not None:
-            p_rec = bk.get_project_db(initial_parent_id, db_path=self._db_path)
-            if p_rec and p_rec.get("folder_path") and Path(p_rec["folder_path"]).is_dir():
-                init_dir = p_rec["folder_path"]
-
-        host = self._console_inline_host
+            return None
+        if not self._confirm_discard_dirty_task("creating a new Project"):
+            return None
+        custom_pts = bk.get_custom_project_types_db(db_path=self._db_path) if (not self._start_hidden or self._db_path is not None) else []
+        all_pts = bk.list_project_types(custom_pts)
+        parent_projs = bk.query_projects_db(db_path=self._db_path) if (not self._start_hidden or self._db_path is not None) else []
         close_fn = self._close_console_inline_panel
-
-        def on_created(res: dict) -> None:
-            close_fn()
-            pname = res.get("name") or res.get("project_name") or Path(res["project_dir"]).name
-            self.create_project_in_dir(
-                res["project_dir"], res["platform"],
-                include_targets=res.get("include_targets", True),
-                web_server=res.get("web_server", ""), database=res.get("database", ""),
-                project_name=pname,
-                parent_project_id=res.get("parent_project_id"),
-            )
-            self._attach_project_wizard_targets(res, pname, add_active_folders=True)
-            self._sync_active_skills_and_targets(sync_workspace=not self._start_hidden)
-
-        existing_projs = bk.query_projects_db(db_path=self._db_path) if (not self._start_hidden or self._db_path is not None) else []
-        existing_tgts = bk.list_targets_db(db_path=self._db_path) if (not self._start_hidden or self._db_path is not None) else []
-        panel = wiz_ui.InlineProjectTargetWizard(
-            host, initial_dir=init_dir, initial_platform=self.platform_var.get(),
-            web_server=self.web_srv_var.get(), database=self.db_var.get(),
-            parent_projects=existing_projs, initial_parent_id=initial_parent_id,
-            existing_targets=existing_tgts,
-            on_confirm=on_created, on_cancel=close_fn,
+        panel = wiz_ui.InlineNewProjectForm(
+            self._console_inline_host,
+            initial_dir=initial_dir,
+            project_types=all_pts,
+            parent_projects=parent_projs,
+            initial_parent_id=initial_parent_id,
+            on_confirm=lambda r: self._finalize_new_project_form(r, close_fn),
+            on_open_existing=lambda d: (close_fn(), self.open_project_dir(d, prompt_init=False)),
+            on_cancel=close_fn,
         )
         self._show_console_inline_panel(panel)
+        return panel
+
+    def _finalize_new_project_form(self, res: dict, close_fn) -> dict:
+        """Create/register a new Portfolio Project or Standalone App, pre-fill Project Details, and hand off to Cline in Plan mode."""
+        close_fn()
+        pdir = str(Path(res["project_dir"]))
+        pname = str(res.get("name") or Path(pdir).name).strip()
+        ptype = str(res.get("project_type") or "Software Application").strip()
+        is_sa = bool(res.get("is_standalone_app", False))
+        is_custom = bool(res.get("is_custom_type", False))
+        summary = str(res.get("summary") or "").strip()
+        scan = dict(res.get("scan") or bk.inspect_folder_for_project_details(pdir, ptype, summary=summary, is_standalone_app=is_sa))
+
+        Path(pdir).mkdir(parents=True, exist_ok=True)
+        if is_custom:
+            try:
+                bk.add_custom_project_type_db(ptype, db_path=self._db_path)
+            except Exception:
+                pass
+
+        # Scaffold baseline living files non-destructively (keeps any existing codebase intact)
+        self.create_project_in_dir(
+            pdir, ptype, project_name=pname, description=summary,
+            include_targets=(ptype in ("IT Services", "WordPress & Websites")),
+        )
+        # Pre-populate Project Details in SQLite from our deterministic folder pre-scan
+        rec = bk.upsert_project_db(pdir, pname, ptype, db_path=self._db_path)
+        self._active_project_id = int(rec["id"])
+        parent_pid = res.get("parent_project_id")
+        if parent_pid is not None and not is_sa:
+            try:
+                bk.set_project_parent_db(int(rec["id"]), int(parent_pid), db_path=self._db_path)
+            except Exception:
+                pass
+        rec_subs = list(scan.get("recommended_subcategories") or [])
+        pref_ide = str(scan.get("preferred_ide") or "Embedded Cline / CLI")
+        bk.set_project_properties_db(
+            pdir, subcategories=rec_subs, scope_description=summary,
+            is_standalone_app=is_sa, preferred_ide=pref_ide, db_path=self._db_path,
+        )
+        gh_url = str(scan.get("github_repo_url") or "").strip()
+        gh_dir = str(scan.get("github_local_dir") or "").strip()
+        if gh_url or gh_dir:
+            try:
+                bk.update_project_db(int(rec["id"]), {"github_repo_url": gh_url, "github_local_dir": gh_dir}, db_path=self._db_path)
+            except Exception:
+                pass
+
+        # Write app_profile.json (with Git metadata so Cline updates auto-sync back into Project Details)
+        try:
+            import hub_child_builder as _hcb
+            prof = _hcb.build_app_profile(
+                pname, ptype, pdir,
+                subcategories=rec_subs, scope_description=summary,
+                is_standalone_app=is_sa, preferred_ide=pref_ide,
+                include_remote_access=(ptype in ("IT Services", "WordPress & Websites")),
+            )
+            if gh_url:
+                prof["github_repo_url"] = gh_url
+                prof["github_local_dir"] = gh_dir
+            _hcb.save_app_profile(pdir, prof)
+        except Exception:
+            pass
+
+        # Portfolio projects outside Projects\ get a convenient junction under Projects\
+        if not is_sa and not self._start_hidden:
+            try:
+                bk.ensure_project_junction(pdir, pname)
+            except Exception:
+                pass
+
+        self._sync_active_skills_and_targets(sync_workspace=True)
+        prompt = bk.build_new_project_onboarding_prompt(
+            pname, ptype, pdir, summary=summary, is_standalone_app=is_sa, scan=scan,
+        )
+        out: dict = {"ok": True, "project_dir": pdir, "name": pname, "project_type": ptype, "is_standalone_app": is_sa, "prompt": prompt}
+        if bool(res.get("launch_cline", True)):
+            self._send_work_item_to_cline({
+                "title": f"Onboard Project - {pname}",
+                "item_type": "Task",
+                "status": "Open",
+                "priority": "High",
+                "project_folder": pdir,
+                "description": prompt,
+                "notes": f"Auto-generated by New Project onboarding ({'Standalone Application' if is_sa else 'Portfolio Project'}).",
+            })
+        else:
+            self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
+        self._last_new_project_result = out
+        return out
 
     def _open_project_dialog(self, switch_to_console: bool = False) -> None:
         """Prompt user for a folder: auto-load if valid Cline project files exist, else open combined Project & Workspace form."""
@@ -4933,9 +5727,6 @@ class DevSysAdminHubApp(tk.Tk):
         if d:
             self.open_project_dir(d, prompt_init=True)
 
-    def _browse_topic_dir(self) -> None:
-        self._browse_project_folder()
-
     def add_active_folder(self, folder_path: str) -> bool:
         """Add an additional active folder while keeping the Project folder strictly first."""
         norm = str(Path(folder_path)) if (folder_path or "").strip() else ""
@@ -4953,30 +5744,6 @@ class DevSysAdminHubApp(tk.Tk):
     def remove_active_folder(self, idx: int) -> None:
         if 0 <= idx < len(self._extra_folders):
             self._extra_folders.pop(idx)
-            self._sync_active_project_md()
-            self._refresh_context_strip()
-
-    def _add_active_folder(self) -> None:
-        d = filedialog.askdirectory(
-            parent=self,
-            title="Add Active Folder",
-            initialdir=self.topic_dir_var.get() or str(bk.DEV_ROOT),
-        )
-        if d:
-            self.add_active_folder(d)
-
-    def _browse_extra_folder(self, idx: int) -> None:
-        if not (0 <= idx < len(self._extra_folders)):
-            return
-        d = filedialog.askdirectory(
-            parent=self,
-            title="Change Active Folder",
-            initialdir=self._extra_folders[idx] or self.topic_dir_var.get() or str(bk.DEV_ROOT),
-        )
-        if d:
-            self._extra_folders[idx] = str(Path(d))
-            folders = bk.normalize_folders(self.topic_dir_var.get().strip(), self._extra_folders)
-            self._extra_folders = folders[1:]
             self._sync_active_project_md()
             self._refresh_context_strip()
 
@@ -5292,10 +6059,10 @@ class DevSysAdminHubApp(tk.Tk):
                     self._folder_row_widgets.extend([sw, sw_cap])
                     created_btns.insert(0, sw)
                     continue
-                if lbl_txt in ("Browse", "Remove", "Change"):
+                if lbl_txt in ("Browse", "Remove", "Setup"):
                     if not hasattr(self, "_inline_btn_font"):
                         self._inline_btn_font = tkfont.Font(root=self, family="Segoe UI", size=8, weight="bold")
-                    uni_px = max(self._px(54), max(self._inline_btn_font.measure(t) for t in ("Browse", "Remove", "Change")) + self._px(16))
+                    uni_px = max(self._px(54), max(self._inline_btn_font.measure(t) for t in ("Browse", "Remove", "Setup")) + self._px(16))
                     bw = max(54, int(round(uni_px / max(1.0, self._dpi_scale))))
                 else:
                     bw = 74 if lbl_txt in ("Enabled", "Disabled", "Off-Line") else (54 if len(lbl_txt) <= 6 else 62)
@@ -5678,6 +6445,7 @@ class DevSysAdminHubApp(tk.Tk):
         self.chat_ui_panel.set_slot(slot)
         self._sync_console_view_mode(launch_cline=False)
         self._sync_all_llm_chat_pills()
+        self._sync_composer_llm_readiness()
         if not self._start_hidden:
             self.chat_ui_panel.focus_input()
         mdl = str(slot.get("model") or "").strip() or "local-model"
@@ -5874,7 +6642,9 @@ class DevSysAdminHubApp(tk.Tk):
         if launch_cline and hasattr(self, "cline_embed") and self.cline_embed is not None:
             if not self._start_hidden:
                 self._sync_console_view_mode(launch_cline=False)
+                self._preflight_trim_cline_session(pdir or str(IDE_ROOT), self._conv_id, task_dir=tdir)
                 self.cline_embed.start(pdir or str(IDE_ROOT), self._conv_id, force_restart=True)
+                self._schedule_local_kv_prewarm(delay_ms=1600, work_dir=pdir or str(IDE_ROOT), conv_id=self._conv_id)
             else:
                 self.cline_embed._conv_id = self._conv_id
                 self.cline_embed._cwd = pdir or str(IDE_ROOT)
@@ -6066,7 +6836,7 @@ class DevSysAdminHubApp(tk.Tk):
                 )
             )
             llm_actions: list[tuple[str, Any, str]] = [
-                ("Change", lambda n=snum: self._change_console_llm_slot(n), f"Change LLM {snum} Server or Model directly from Console without switching to System Administration."),
+                ("Setup", lambda n=snum: self._change_console_llm_slot(n), f"Configure LLM {snum} Server, Model, and optional Context / Load settings."),
                 ("__TOGGLE__", lambda n=snum: self._toggle_llm_slot(n, from_console=True), t_tip),
             ]
             if show_llm_remove:
@@ -6096,97 +6866,6 @@ class DevSysAdminHubApp(tk.Tk):
         self._update_send_state()
         self._sync_console_toolbar_visibility()
         self.after_idle(self._update_ctx_more_indicator)
-
-    def _toggle_console_target_enabled(self, slot_num: int, entry: dict) -> None:
-        """Toggle a Target Disabled/Enabled in Active Workspace and sync project_targets.enabled in SQLite."""
-        snum = int(slot_num)
-        now_enabled = snum in self._disabled_target_slots
-        if now_enabled:
-            self._disabled_target_slots.discard(snum)
-        else:
-            self._disabled_target_slots.add(snum)
-        pid = self._active_project_db_id()
-        if pid is not None:
-            try:
-                trec = bk.sync_connected_computer_to_targets_db(entry, project_id=pid, db_path=self._db_path)
-                if trec and trec.get("id"):
-                    bk.set_project_target_enabled_db(pid, int(trec["id"]), now_enabled, db_path=self._db_path)
-            except Exception:
-                pass
-        self._refresh_context_strip()
-        self._refresh_projects_tree(sync_disk=False)
-
-    def _remove_console_target(self, slot_num: int, entry: dict) -> None:
-        """Remove a Target from Active Workspace, disconnect its slot, and detach from the active Project."""
-        snum = int(slot_num)
-        self._disabled_target_slots.discard(snum)
-        try:
-            bk.disconnect_slot(snum)
-        except Exception:
-            pass
-        if 1 <= snum <= len(self._slots):
-            sf = self._slots[snum - 1]
-            sf.host_var.set("")
-            sf.alias_var.set("")
-            sf.pass_var.set("")
-            sf.status_var.set("Not connected")
-        pid = self._active_project_db_id()
-        if pid is not None:
-            try:
-                trec = bk.sync_connected_computer_to_targets_db(entry, project_id=None, db_path=self._db_path)
-                if trec and trec.get("id"):
-                    bk.detach_target_from_project_db(pid, int(trec["id"]), db_path=self._db_path)
-            except Exception:
-                pass
-        self._refresh_slot_headers()
-        self._refresh_projects_tree(sync_disk=False)
-
-    def _probe_console_leds(self, include_llms: bool = False) -> None:
-        hex_map = {"green": "#1e9e46", "amber": "#e69500", "red": "#d32f2f", "gray": "#9aa5b1"}
-        local_dir = self.topic_dir_var.get().strip()
-        local_ok = bool(local_dir) and Path(local_dir).is_dir()
-        self._led_states["local"] = "green" if local_ok else "red"
-        if "local" in self._led_rows:
-            cv, oval, lbl = self._led_rows["local"]
-            p_brag = ""
-            if local_ok and (not self._start_hidden or self._db_path is not None):
-                try:
-                    p_brag = bk.get_project_brag(local_dir, db_path=self._db_path)
-                except Exception:
-                    p_brag = ""
-            cv.itemconfig(oval, fill=BRAG_DOT_HEX.get(self._brag_dot_color(p_brag) if local_ok else "red", "#d32f2f"))
-            lbl.configure(text=f"Project Folder [{bk.local_machine_name()}]  |  {local_dir}  ({'OK' if local_ok else 'Not Found'})")
-        for idx, fld in enumerate(self._extra_folders):
-            fkey = f"f{idx + 1}"
-            f_ok = bool(fld) and Path(fld).is_dir()
-            self._led_states[fkey] = "green" if f_ok else "red"
-            if fkey in self._led_rows:
-                cv, oval, lbl = self._led_rows[fkey]
-                cv.itemconfig(oval, fill=hex_map[self._led_states[fkey]])
-                lbl.configure(text=f"Project Folder {idx + 2}  |  {fld}  ({'OK' if f_ok else 'Not Found'})")
-        self._update_send_state()
-        if include_llms and not self._start_hidden:
-            self._probe_all_llm_slots()
-
-        items = [it for it in self._collect_console_targets() if int(it[1].get("slot") or 0) not in self._disabled_target_slots]
-        if not items:
-            return
-        if getattr(self, "led_chk_btn", None) is not None:
-            self._set_btn_state(self.led_chk_btn, "disabled", tip="Checking target reachability...")
-
-        def worker():
-            updates = []
-            for key, entry, is_conn in items:
-                col, status = bk.probe_target_led(entry, is_connected=is_conn)
-                alias = entry.get("alias", key)
-                hname = entry.get("hostname") or entry.get("host", "")
-                rpwd = entry.get("remote_pwd") or ""
-                extra = f" | {rpwd}" if rpwd else ""
-                text = f"Workspace {entry['slot']} [{alias}]  |  {hname}:{entry['port']} ({entry['os']}/{entry['protocol']}{extra})  -  {status}"
-                updates.append((key, col, text))
-            self._q.put(("leds", updates))
-
-        threading.Thread(target=worker, daemon=True).start()
 
 
 
@@ -6260,13 +6939,6 @@ class DevSysAdminHubApp(tk.Tk):
         tip = f"Open {ag} in a floating window that you can move and resize freely (synced with the active task)."
         self.show_agent_btn.configure(text="Show\nAgent")
         self._hover_tips[self.show_agent_btn] = tip
-
-    def _refresh_installed_agents(self) -> None:
-        avail = bk.get_installed_agents() or ["(None Installed)"]
-        self.agent_cb["values"] = avail
-        if self.agent_var.get() not in avail:
-            self.agent_var.set(avail[0])
-        self._update_snap_btn_label()
 
     def _effective_cli_agent(self, agent: str) -> str:
         return agent
@@ -6416,17 +7088,6 @@ class DevSysAdminHubApp(tk.Tk):
 
     def _llm_signature(self, llm: dict) -> str:
         return f"{llm.get('provider', '')}|{llm.get('model', '')}|{llm.get('base_url', '')}"
-
-    def _on_agent_change(self) -> None:
-        agent = self.agent_var.get()
-        self._update_snap_btn_label()
-        if agent != "Cline":
-            self._conv_id = None
-            self._synced_stamp = ""
-        self._sync_console_view_mode(launch_cline=(agent == "Cline"))
-        if self._task_dir:
-            self.mark_task_dirty()
-        self._update_send_state()
 
     def _toggle_web_search(self, *, data_dir: Path | None = None) -> bool:
         try:
@@ -7318,6 +7979,7 @@ class DevSysAdminHubApp(tk.Tk):
                         self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_s))
                         self._sync_embedded_cline_llm(restart_if_running=False)
+                        self._schedule_local_kv_prewarm(delay_ms=1200)
                         if hasattr(self, "activity_var"):
                             self.activity_var.set(f"LocalLLM ready: {msg}")
                     elif snum_s is not None:
@@ -7342,6 +8004,7 @@ class DevSysAdminHubApp(tk.Tk):
                             int(snum_t), True, preserve_state=ready_state, trigger_probe=False,
                         )
                         final_msg = f"LocalLLM server started: {msg_t}"
+                        self._schedule_local_kv_prewarm(delay_ms=1200)
                     elif ok_t and action_t == "stopped":
                         self._started_portable_llm = False
                         try:
@@ -7380,6 +8043,7 @@ class DevSysAdminHubApp(tk.Tk):
                     snum, (st_col, st_msg), scfg = payload
                     self._llm_slot_states[int(snum)] = (st_col, st_msg)
                     self._style_llm_toggle(int(snum))
+                    self._sync_composer_llm_readiness()
                     rkey = f"llm_{int(snum)}"
                     selected_nums = set(self.get_selected_llm_slots())
                     is_manual = not self._llm_auto_var.get()
@@ -7414,6 +8078,15 @@ class DevSysAdminHubApp(tk.Tk):
                                 self.cline_embed.flush_active_screen_log(delay_sec=0.8)
                         except Exception:
                             pass
+                    if (not rec.get("ok")) and (not self._start_hidden or self._log_dir is not None):
+                        req_m = rec.get("request") if isinstance(rec.get("request"), dict) else {}
+                        self._audit_event("llm", "auto_route_failure", "error", {
+                            "slot": rec.get("slot"), "name": rec.get("name"), "model": rec.get("model"),
+                            "status": rec.get("status"), "reason": str(rec.get("reason") or "")[:240],
+                            "error": str(rec.get("error_body") or "")[:320],
+                            "ctx_len": int(req_m.get("est_tokens") or 0),
+                            "elapsed_ms": int(rec.get("elapsed_ms") or 0),
+                        })
                 elif kind == "auto_route_hit":
                     info = payload if isinstance(payload, dict) else {}
                     snum = int(info.get("slot") or 0)
@@ -7430,7 +8103,7 @@ class DevSysAdminHubApp(tk.Tk):
                     if not self._start_hidden or self._log_dir is not None:
                         self._audit_event("llm", "auto_route", "ok", {
                             "slot": snum, "tier": info.get("tier"), "model": info.get("model"),
-                            "reason": info.get("reason"), "est_tokens": info.get("est_tokens"),
+                            "reason": info.get("reason"), "ctx_len": int(info.get("est_tokens") or 0),
                             "failed_over": bool(info.get("failed_over")),
                         })
         except queue.Empty:

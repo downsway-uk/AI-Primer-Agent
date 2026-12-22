@@ -19,6 +19,18 @@ import customtkinter as ctk
 
 try:
     ctk.deactivate_automatic_dpi_awareness()
+    _orig_ctk_dpi_check = getattr(ctk.ScalingTracker, "check_dpi_scaling", None)
+    if callable(_orig_ctk_dpi_check) and not getattr(_orig_ctk_dpi_check, "_hub_safe", False):
+        def _safe_check_dpi_scaling(cls, *args, **kwargs):
+            try:
+                return _orig_ctk_dpi_check(*args, **kwargs)
+            except tk.TclError:
+                cls.window_dpi_scaling_dict.clear()
+                cls.window_widgets_dict.clear()
+                cls.update_loop_running = False
+                return None
+        _safe_check_dpi_scaling._hub_safe = True  # type: ignore[attr-defined]
+        ctk.ScalingTracker.check_dpi_scaling = classmethod(_safe_check_dpi_scaling)
 except Exception:
     pass
 
@@ -28,6 +40,7 @@ BG_CANVAS, BG_SURFACE, BG_USER_CARD, BG_CODE = "#0d1117", "#161b22", "#132033", 
 BG_BTN_SEC, BG_BTN_SEC_H = "#21262d", "#30363d"
 BG_BTN_PRI, BG_BTN_PRI_H = "#1f6feb", "#388bfd"
 BG_BTN_STOP, BG_BTN_STOP_H = "#b91c1c", "#dc2626"
+BG_BTN_DIS, BORDER_DIS, FG_BTN_DIS = "#30363d", "#484f58", "#8b949e"
 BORDER_SUBTLE, BORDER_USER = "#30363d", "#1f3a5f"
 FG_PRIMARY, FG_WHITE, FG_MUTED = "#e6edf3", "#ffffff", "#8b949e"
 FG_ACCENT, FG_GREEN, FG_AMBER, FG_RED = "#58a6ff", "#3fb950", "#d29922", "#f85149"
@@ -76,6 +89,10 @@ class NativeChatUIFrame(ctk.CTkFrame):
         self._web_url: str = ""
         self.messages: list[dict[str, str]] = []
         self._busy: bool = False
+        self._llm_ready: bool = True
+        self._llm_wait_badge: str = ""
+        self._llm_wait_hint: str = ""
+        self._default_hint: str = "Enter: send  \u00b7  Shift+Enter: new line  \u00b7  /clear  \u00b7  /exit"
         self._cancel_ev: threading.Event | None = None
         self._stream_q: queue.Queue = queue.Queue()
         self._drain_job: str | None = None
@@ -126,7 +143,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
         )
         self.cline_btn.pack(side="right", padx=(6, 10))
         self.clear_btn = ctk.CTkButton(
-            self.header_bar, text="Clear", width=self._sz(70), height=self._sz(30), corner_radius=6,
+            self.header_bar, text="Clear Chat", width=self._sz(88), height=self._sz(30), corner_radius=6,
             fg_color=BG_BTN_SEC, hover_color=BG_BTN_SEC_H, text_color=FG_PRIMARY,
             border_width=1, border_color=BORDER_SUBTLE, font=("Segoe UI", self._fs(13), "bold"), command=self.clear_history,
         )
@@ -141,10 +158,10 @@ class NativeChatUIFrame(ctk.CTkFrame):
         self.composer_outer = ctk.CTkFrame(self, fg_color=BG_SURFACE, corner_radius=0, border_width=1, border_color=BORDER_SUBTLE)
         self.composer_outer.pack(fill="x", side="bottom")
         self.composer_box = ctk.CTkFrame(self.composer_outer, fg_color=BG_CANVAS, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
-        self.composer_box.pack(fill="x", padx=12, pady=10)
+        self.composer_box.pack(fill="x", padx=12, pady=(10, 3))
         ctk.CTkLabel(self.composer_box, text="\u276f", text_color=FG_ACCENT, font=("Consolas", self._fs(18), "bold")).pack(side="left", anchor="n", padx=(10, 6), pady=10)
         self.action_btn = ctk.CTkButton(
-            self.composer_box, text="Send", width=self._sz(84), height=self._sz(36), corner_radius=8,
+            self.composer_box, text="Send \u27a4", width=self._sz(96), height=self._sz(36), corner_radius=8,
             fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
             font=("Segoe UI", self._fs(14), "bold"), command=self._on_action_btn,
         )
@@ -157,6 +174,11 @@ class NativeChatUIFrame(ctk.CTkFrame):
         self.input_box._textbox.configure(insertbackground=FG_ACCENT, selectbackground="#264f78")
         self.input_box._textbox.bind("<Return>", self._on_return_key)
         self.input_box._textbox.bind("<KP_Enter>", self._on_return_key)
+        self.hint_lbl = ctk.CTkLabel(
+            self.composer_outer, text=self._default_hint,
+            text_color=FG_MUTED, font=("Segoe UI", self._fs(11)), anchor="w",
+        )
+        self.hint_lbl.pack(fill="x", padx=16, pady=(0, 6))
 
         self.feed = ctk.CTkScrollableFrame(
             self, fg_color=BG_CANVAS, corner_radius=0,
@@ -397,13 +419,50 @@ class NativeChatUIFrame(ctk.CTkFrame):
             self._cancel_ev.set()
         self._set_status("Stopping...", FG_AMBER)
 
+    def set_llm_ready(self, ready: bool, *, badge: str = "", hint: str = "") -> None:
+        """Enable blue Send when LLM is ready; mute & disable Send while server/model/context are not ready."""
+        self._llm_ready = bool(ready)
+        self._llm_wait_badge = (badge or "").strip()
+        self._llm_wait_hint = (hint or "").strip()
+        if self._busy:
+            return
+        try:
+            if self._llm_ready:
+                self.action_btn.configure(
+                    state="normal", text="Send \u27a4", width=self._sz(96),
+                    fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
+                    border_width=0,
+                )
+                self.hint_lbl.configure(text=self._default_hint, text_color=FG_MUTED)
+                if str(self.status_pill.cget("text") or "") in ("Loading...", "LLM Offline", "Checking...", "Not Ready"):
+                    self._set_status("Ready", FG_GREEN)
+            else:
+                btxt = self._llm_wait_badge or "Loading..."
+                self.action_btn.configure(
+                    state="disabled", text="Send \u27a4", width=self._sz(96),
+                    fg_color=BG_BTN_DIS, hover_color=BG_BTN_DIS,
+                    text_color=FG_BTN_DIS, text_color_disabled=FG_BTN_DIS,
+                    border_width=1, border_color=BORDER_DIS,
+                )
+                self.hint_lbl.configure(
+                    text=(self._llm_wait_hint or "Draft freely — Send unlocks automatically once the LLM server & model are Ready."),
+                    text_color=FG_MUTED,
+                )
+                self._set_status(btxt, FG_MUTED)
+        except tk.TclError:
+            pass
+
     def _set_busy_ui(self, busy: bool) -> None:
         self._busy = busy
         try:
             if busy:
-                self.action_btn.configure(text="Stop", fg_color=BG_BTN_STOP, hover_color=BG_BTN_STOP_H)
+                self.action_btn.configure(
+                    state="normal", text="Stop", width=self._sz(96),
+                    fg_color=BG_BTN_STOP, hover_color=BG_BTN_STOP_H, text_color=FG_WHITE,
+                    border_width=0,
+                )
             else:
-                self.action_btn.configure(text="Send", fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H)
+                self.set_llm_ready(self._llm_ready, badge=self._llm_wait_badge, hint=self._llm_wait_hint)
         except tk.TclError:
             pass
 
@@ -415,17 +474,31 @@ class NativeChatUIFrame(ctk.CTkFrame):
         prompt = (raw or "").strip()
         if not prompt:
             return False
+        low = prompt.lower()
+        if low in ("/exit", "/quit", "/cline"):
+            try:
+                self.input_box.delete("1.0", "end")
+            except tk.TclError:
+                pass
+            self._on_return_to_cline()
+            return True
+        if low == "/clear":
+            try:
+                self.input_box.delete("1.0", "end")
+            except tk.TclError:
+                pass
+            self.clear_history(show_cleared_note=True)
+            return True
+        if not self._llm_ready:
+            # Preserve the user's drafted prompt in input_box while LLM is still loading / offline
+            msg = self._llm_wait_hint or "LLM is still loading — Send will unlock once Ready."
+            self._set_status(self._llm_wait_badge or "Loading...", FG_RED if "offline" in (self._llm_wait_badge or "").lower() else FG_AMBER)
+            self._on_status(msg)
+            return False
         try:
             self.input_box.delete("1.0", "end")
         except tk.TclError:
             pass
-        low = prompt.lower()
-        if low in ("/exit", "/quit", "/cline"):
-            self._on_return_to_cline()
-            return True
-        if low == "/clear":
-            self.clear_history(show_cleared_note=True)
-            return True
         if not self._slot:
             self._set_status("No LLM selected", FG_RED)
             return False
@@ -540,6 +613,182 @@ class NativeChatUIFrame(ctk.CTkFrame):
 
         _walk(self.feed)
         return "\n".join(parts)
+
+    def focus_input(self) -> None:
+        try:
+            self.input_box._textbox.focus_set()
+        except Exception:
+            pass
+
+
+class ClineComposerBar(ctk.CTkFrame):
+    """VS-Code/Cline-style dark multi-line composer (Enter=newline, Ctrl+Enter / ➤=send, 📎=attach files)."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        *,
+        on_send: Callable[[str, list[str]], bool] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        initial_dir_provider: Callable[[], str] | None = None,
+        on_layout_change: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent, fg_color=BG_SURFACE, corner_radius=0, border_width=1, border_color=BORDER_SUBTLE)
+        self._on_send = on_send or (lambda _t, _f: False)
+        self._on_status = on_status or (lambda _m: None)
+        self._initial_dir_provider = initial_dir_provider or (lambda: "")
+        self._on_layout_change = on_layout_change or (lambda: None)
+        self.attached_files: list[str] = []
+        self._llm_ready: bool = True
+        self._llm_wait_badge: str = ""
+        self._llm_wait_hint: str = ""
+        self._default_hint: str = "Enter: new line / list  \u00b7  Ctrl+Enter or \u27a4: send  \u00b7  \U0001f4ce: attach files"
+        try:
+            self._dpi_scale: float = max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
+        except Exception:
+            self._dpi_scale = 1.0
+        self._build_ui()
+
+    def _fs(self, px_at_96: int) -> int:
+        return max(11, int(round(px_at_96 * self._dpi_scale)))
+
+    def _sz(self, px_at_96: int) -> int:
+        return max(1, int(round(px_at_96 * self._dpi_scale)))
+
+    def _build_ui(self) -> None:
+        self.chips_row = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        self.box = ctk.CTkFrame(self, fg_color=BG_CANVAS, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        self.box.pack(fill="x", padx=10, pady=(7, 3))
+        self.attach_btn = ctk.CTkButton(
+            self.box, text="\U0001f4ce", width=self._sz(36), height=self._sz(34), corner_radius=8,
+            fg_color=BG_BTN_SEC, hover_color=BG_BTN_SEC_H, text_color=FG_ACCENT,
+            border_width=1, border_color=BORDER_SUBTLE, font=("Segoe UI Emoji", self._fs(14)), command=self.pick_files,
+        )
+        self.attach_btn.pack(side="left", anchor="s", padx=(8, 4), pady=8)
+        self.send_btn = ctk.CTkButton(
+            self.box, text="\u27a4", width=self._sz(42), height=self._sz(34), corner_radius=8,
+            fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
+            font=("Segoe UI Symbol", self._fs(15), "bold"), command=self.submit,
+        )
+        self.send_btn.pack(side="right", anchor="s", padx=(4, 8), pady=8)
+        self.input_box = ctk.CTkTextbox(
+            self.box, height=self._sz(62), fg_color=BG_CANVAS, text_color=FG_PRIMARY,
+            border_width=0, corner_radius=6, font=("Segoe UI", self._fs(15)), wrap="word",
+        )
+        self.input_box.pack(side="left", fill="both", expand=True, padx=(4, 4), pady=6)
+        self.input_box._textbox.configure(insertbackground=FG_ACCENT, selectbackground="#264f78")
+        # Enter naturally inserts a newline for multi-paragraph / bullet lists; Ctrl+Enter or ➤ submits!
+        self.input_box._textbox.bind("<Control-Return>", lambda _e: (self.submit(), "break")[1])
+        self.input_box._textbox.bind("<Control-KP_Enter>", lambda _e: (self.submit(), "break")[1])
+        self.hint_lbl = ctk.CTkLabel(
+            self, text="Enter: new line / list  \u00b7  Ctrl+Enter or \u27a4: send  \u00b7  \U0001f4ce: attach files",
+            text_color=FG_MUTED, font=("Segoe UI", self._fs(11)), anchor="w",
+        )
+        self.hint_lbl.pack(fill="x", padx=14, pady=(0, 5))
+
+    def attach_files(self, paths: list[str] | tuple[str, ...]) -> list[str]:
+        for raw in (paths or ()):
+            s = str(raw or "").strip()
+            if s and s not in self.attached_files:
+                self.attached_files.append(s)
+        self._render_chips()
+        return list(self.attached_files)
+
+    def remove_attached_file(self, path: str) -> None:
+        self.attached_files = [p for p in self.attached_files if p != path]
+        self._render_chips()
+
+    def clear_attachments(self) -> None:
+        self.attached_files.clear()
+        self._render_chips()
+
+    def _render_chips(self) -> None:
+        for ch in list(self.chips_row.winfo_children()):
+            try:
+                ch.destroy()
+            except Exception:
+                pass
+        if not self.attached_files:
+            if self.chips_row.winfo_manager():
+                self.chips_row.pack_forget()
+            self._on_layout_change()
+            return
+        if not self.chips_row.winfo_manager():
+            self.chips_row.pack(fill="x", padx=10, pady=(6, 0), before=self.box)
+        for fp in self.attached_files:
+            chip = ctk.CTkFrame(self.chips_row, fg_color=BG_USER_CARD, corner_radius=8, border_width=1, border_color=BORDER_USER)
+            chip.pack(side="left", padx=(0, 6), pady=2)
+            ctk.CTkLabel(chip, text=(Path(fp).name or fp)[:32], text_color=FG_ACCENT, font=("Consolas", self._fs(12), "bold")).pack(side="left", padx=(8, 2), pady=2)
+            ctk.CTkButton(
+                chip, text="\u00d7", width=self._sz(20), height=self._sz(20), corner_radius=6,
+                fg_color="transparent", hover_color=BG_BTN_SEC_H, text_color=FG_MUTED,
+                font=("Segoe UI", self._fs(12), "bold"), command=lambda p=fp: self.remove_attached_file(p),
+            ).pack(side="left", padx=(0, 4), pady=2)
+        self._on_layout_change()
+
+    def pick_files(self) -> list[str]:
+        from tkinter import filedialog
+        init_dir = ""
+        try:
+            init_dir = str(self._initial_dir_provider() or "").strip()
+        except Exception:
+            init_dir = ""
+        picked = filedialog.askopenfilenames(
+            parent=self.winfo_toplevel(), title="Attach File(s) to Cline Prompt",
+            initialdir=(init_dir if (init_dir and Path(init_dir).is_dir()) else None),
+        )
+        if picked:
+            self.attach_files(list(picked))
+            self._on_status(f"Attached {len(self.attached_files)} file(s) to Cline prompt.")
+        return list(self.attached_files)
+
+    def set_llm_ready(self, ready: bool, *, badge: str = "", hint: str = "") -> None:
+        """Enable blue Send when LLM is ready; mute & disable Send while server/model/context are not ready."""
+        self._llm_ready = bool(ready)
+        self._llm_wait_badge = (badge or "").strip()
+        self._llm_wait_hint = (hint or "").strip()
+        try:
+            if self._llm_ready:
+                self.send_btn.configure(
+                    state="normal", text="\u27a4", width=self._sz(42),
+                    fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
+                    border_width=0,
+                )
+                self.hint_lbl.configure(text=self._default_hint, text_color=FG_MUTED)
+            else:
+                self.send_btn.configure(
+                    state="disabled", text="\u27a4", width=self._sz(42),
+                    fg_color=BG_BTN_DIS, hover_color=BG_BTN_DIS,
+                    text_color=FG_BTN_DIS, text_color_disabled=FG_BTN_DIS,
+                    border_width=1, border_color=BORDER_DIS,
+                )
+                self.hint_lbl.configure(
+                    text=(self._llm_wait_hint or "Draft & attach files freely — Send unlocks automatically once the LLM is Ready."),
+                    text_color=FG_MUTED,
+                )
+        except tk.TclError:
+            pass
+
+    def submit(self) -> bool:
+        if not self._llm_ready:
+            self._on_status(self._llm_wait_hint or "LLM is still loading — Send will unlock once Ready.")
+            return False
+        try:
+            raw = self.input_box.get("1.0", "end")
+        except tk.TclError:
+            return False
+        prompt = (raw or "").rstrip("\r\n")
+        files = list(self.attached_files)
+        if not prompt.strip() and not files:
+            return False
+        ok = bool(self._on_send(prompt, files))
+        if ok:
+            try:
+                self.input_box.delete("1.0", "end")
+            except tk.TclError:
+                pass
+            self.clear_attachments()
+        return ok
 
     def focus_input(self) -> None:
         try:

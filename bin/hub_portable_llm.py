@@ -375,8 +375,24 @@ def _detect_gpus_from_os() -> list[dict]:
     return gpus
 
 
+def _measure_model_total_bytes(mpath: Path) -> int:
+    """Return total byte size of a GGUF model, summing all sibling shards for split models (e.g. -00001-of-00002)."""
+    try:
+        if not mpath.is_file():
+            return 0
+        m = _SHARD_RE.search(mpath.stem)
+        if m:
+            prefix = mpath.stem[: m.start()]
+            shards = [p for p in mpath.parent.glob(f"{prefix}-*-of-*.gguf") if p.is_file()]
+            if shards:
+                return sum(p.stat().st_size for p in shards)
+        return mpath.stat().st_size
+    except OSError:
+        return 0
+
+
 def pick_best_local_model(portable_root: Path | None = None) -> dict | None:
-    """Scan <root>\\LocalLLM\\models for .gguf files and select the best fit for the user's hardware."""
+    """Scan <root>\\LocalLLM\\models for .gguf files and select the best full-VRAM-first fit for the user's hardware."""
     root = Path(portable_root) if portable_root else _IDE_ROOT
     mdir = models_dir(root)
     if not mdir.is_dir():
@@ -388,26 +404,30 @@ def pick_best_local_model(portable_root: Path | None = None) -> dict | None:
             and "mmproj" not in p.name.lower()
             and not ((m := _SHARD_RE.search(p.stem)) and int(m.group(1)) > 1)
         ],
-        key=lambda p: p.stat().st_size,
+        key=_measure_model_total_bytes,
     )
     if not ggufs:
         return None
     hw = detect_host_hardware(root)
-    vram = float(hw.get("vram_gb") or 0.0)
+    vram = float(hw.get("vram_gb") or hw.get("vram_total_gb") or 0.0)
     tot_ram = float(hw.get("ram_total_gb") or 16.0)
     avail_ram = float(hw.get("ram_avail_gb") or 8.0)
-    budget_gb = (vram * 0.85) if vram >= 3.5 else max(3.0, min(tot_ram * 0.65, max(avail_ram, tot_ram * 0.50)))
-    fitting = [p for p in ggufs if (p.stat().st_size / (1024 ** 3)) * HEADROOM_FACTOR <= budget_gb]
-    best = fitting[-1] if fitting else ggufs[0]
-    sz = round(best.stat().st_size / (1024 ** 3), 2)
+    vram_budget = (vram * 0.85) if vram >= 3.5 else 0.0
+    ram_budget = max(3.0, min(tot_ram * 0.65, max(avail_ram, tot_ram * 0.50)))
+    # Prefer models that fit 100% in GPU VRAM first (fastest initial prefill on low/mid hardware), else hybrid/RAM budget.
+    gpu_fitting = [p for p in ggufs if vram_budget > 0 and (_measure_model_total_bytes(p) / (1024 ** 3)) * HEADROOM_FACTOR <= vram_budget]
+    any_fitting = [p for p in ggufs if (_measure_model_total_bytes(p) / (1024 ** 3)) * HEADROOM_FACTOR <= max(vram_budget, ram_budget)]
+    best = gpu_fitting[-1] if gpu_fitting else (any_fitting[-1] if any_fitting else ggufs[0])
+    sz = round(_measure_model_total_bytes(best) / (1024 ** 3), 2)
     rel_fn = str(best.relative_to(mdir)).replace("\\", "/")
+    fit_note = "full GPU VRAM fit" if best in gpu_fitting else "host memory fit"
     return {
         "model": _strip_shard_suffix(best.stem),
         "filename": rel_fn,
         "path": str(best),
         "size_gb": sz,
         "base_url": f"http://127.0.0.1:{DEFAULT_PORT}/v1",
-        "reason": f"Best local GGUF in LocalLLM\\models for host hardware ({sz} GB)",
+        "reason": f"Best local GGUF in LocalLLM\\models ({fit_note}, {sz} GB)",
     }
 
 
@@ -1065,8 +1085,13 @@ def install_portable_llm_bundle(
     if dest_llama.exists():
         shutil.rmtree(dest_llama, ignore_errors=True)
     dest_llama.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive, "r") as zf:
-        zf.extractall(dest_llama)
+    if str(archive).lower().endswith((".tar.gz", ".tgz")):
+        import tarfile
+        with tarfile.open(archive, "r:gz") as tf:
+            tf.extractall(dest_llama)
+    else:
+        with zipfile.ZipFile(archive, "r") as zf:
+            zf.extractall(dest_llama)
     try:
         archive.unlink()
     except OSError:
@@ -1074,7 +1099,21 @@ def install_portable_llm_bundle(
 
     exe = llama_server_exe(root)
     if not exe.is_file():
+        target_name = "llama-server.exe" if IS_WINDOWS else "llama-server"
+        found_bin = next((p for p in dest_llama.rglob(target_name) if p.is_file()), None)
+        if found_bin is not None:
+            for item in list(found_bin.parent.iterdir()):
+                dst_item = dest_llama / item.name
+                if not dst_item.exists():
+                    shutil.move(str(item), str(dst_item))
+            exe = llama_server_exe(root)
+    if not exe.is_file():
         raise RuntimeError(f"llama-server binary not found after extracting {asset_name}.")
+    if not IS_WINDOWS:
+        try:
+            os.chmod(exe, 0o755)
+        except OSError:
+            pass
     log(f"  [PASS] Extracted portable llama-server ({tag}) -> {exe}")
 
     venv = ddg_venv_dir(root)
@@ -1239,7 +1278,8 @@ def _win32_find_pids_by_exe(exe_path: Path) -> list[int]:
         return []
     if not target_name:
         return []
-    k32 = ctypes.windll.kernel32
+    # Use a dedicated kernel32 handle so argtypes never pollute the process-global ctypes.windll.kernel32 singleton.
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
     class PROCESSENTRY32W(ctypes.Structure):
@@ -1299,7 +1339,7 @@ def _win32_terminate_pid(pid: int, wait_ms: int = 3000) -> bool:
         return False
     if not _hp._is_pid_alive(int(pid)):
         return True
-    k32 = ctypes.windll.kernel32
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     k32.OpenProcess.restype = ctypes.c_void_p
     k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
@@ -1344,6 +1384,17 @@ def find_managed_llama_pids(portable_root: Path, port: int | None = None) -> lis
                     man_port = 0
                 if man_port and man_port == int(port):
                     pids.update(exe_pids)
+    else:
+        try:
+            res = subprocess.run(
+                ["pgrep", "-f", str(llama_server_exe(root))],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            for ln in (res.stdout or "").splitlines():
+                if ln.strip().isdigit():
+                    pids.add(int(ln.strip()))
+        except Exception:
+            pass
     return sorted(pids)
 
 
@@ -1375,7 +1426,7 @@ def _detect_llama_server_flags(exe: Path) -> set[str]:
             )
         txt = (res.stdout or "") + "\n" + (res.stderr or "")
         ok_probe = (res.returncode == 0 and len(txt) > 200)
-        for flag in ("--flash-attn", "--cache-type-k", "--cache-type-v", "--fit", "--no-reasoning-preserve", "--models-preset"):
+        for flag in ("--flash-attn", "--cache-type-k", "--cache-type-v", "--fit", "--no-reasoning-preserve", "--models-preset", "--load-mode", "--no-mmap"):
             if flag in txt:
                 supported.add(flag)
     except Exception:
@@ -1390,24 +1441,54 @@ def compute_local_ctx_limits(
     model_size_gb: float = 0.0,
     n_ctx_train: int = 0,
 ) -> tuple[int, int]:
-    """Compute safe (initial_ctx, max_safe_ctx) for managed LocalLLM based on RAM/VRAM headroom and model limit."""
+    """Compute safe (initial_ctx, max_safe_ctx) for managed LocalLLM, keeping startup lean on low-end & hybrid hardware."""
     h = hw or {}
     ram_tot = float(h.get("ram_total_gb") or 16.0)
-    vram_tot = float(h.get("vram_total_gb") or 0.0)
-    headroom = (ram_tot + vram_tot) - max(float(model_size_gb or 0.0), 4.0)
-    if headroom >= 32.0:
+    vram_tot = float(h.get("vram_total_gb") or h.get("vram_gb") or 0.0)
+    msz = max(float(model_size_gb or 0.0), 2.5)
+    vram_headroom = (vram_tot - msz) if vram_tot >= 3.5 else -1.0
+    total_headroom = (ram_tot + vram_tot) - max(msz, 4.0)
+    if vram_headroom >= 8.0:
+        # Pure GPU fit with generous VRAM headroom -> fast prefill even at 65k
         init_c, max_c = 65536, 131072
-    elif headroom >= 16.0:
-        init_c, max_c = 49152, 98304
-    elif headroom >= 8.0:
+    elif vram_headroom >= 2.5:
+        # Pure GPU fit on mid-range VRAM -> stay 100% in VRAM at 32k, expand up to 65k if needed
         init_c, max_c = 32768, 65536
+    elif total_headroom >= 32.0:
+        # Hybrid CPU+GPU offload with ample RAM -> start lean at 32k for fast prefill, expand up to 131k on demand
+        init_c, max_c = 32768, 131072
+    elif total_headroom >= 16.0:
+        # Hybrid CPU+GPU offload -> start lean at 32k so more layers stay in VRAM and cold prefill is faster
+        init_c, max_c = 32768, 98304
+    elif total_headroom >= 8.0:
+        init_c, max_c = 24576, 49152
     else:
+        # Low-end 4-8 GB laptops -> keep initial KV cache compact (16k)
         init_c, max_c = 16384, 32768
     if int(n_ctx_train or 0) > 0:
         cap = max(8192, int(n_ctx_train))
         init_c = min(init_c, cap)
         max_c = min(max_c, cap)
     return int(init_c), int(max(init_c, max_c))
+
+
+def resolve_effective_load_mode(
+    hw: dict | None,
+    model_size_gb: float = 0.0,
+    user_load_mode: str = "auto",
+) -> str:
+    """Return 'none' (no-mmap) for hybrid CPU+GPU offload or explicit user override, else 'mmap'."""
+    mode = (user_load_mode or "auto").strip().lower()
+    if mode in ("none", "no-mmap"):
+        return "none"
+    if mode == "mmap":
+        return "mmap"
+    h = hw or {}
+    vram_free = float(h.get("vram_free_gb") or h.get("vram_total_gb") or h.get("vram_gb") or 0.0)
+    # Only use --load-mode none / --no-mmap when a GPU is present AND the model spills over VRAM onto CPU RAM
+    if vram_free >= 2.0 and float(model_size_gb or 0.0) > (vram_free * 0.85):
+        return "none"
+    return "mmap"
 
 
 def _parse_ctx_from_args(args: list) -> int:
@@ -1469,6 +1550,7 @@ def write_models_preset_ini(
     sup_flags: set[str] | None = None,
     gpu_device: str = "",
     gpus: list[dict] | None = None,
+    load_mode: str = "mmap",
 ) -> tuple[Path, list[dict]]:
     """Generate LocalLLM\\models_preset.ini exposing ALL local GGUFs (including nested subfolders & shards) on /v1/models."""
     root = Path(portable_root)
@@ -1493,6 +1575,11 @@ def write_models_preset_ini(
         lines.append("fit = on")
     if "--no-reasoning-preserve" in sup:
         lines.append("no-reasoning-preserve = true")
+    if (load_mode or "").strip().lower() == "none":
+        if "--load-mode" in sup:
+            lines.append("load-mode = none")
+        elif "--no-mmap" in sup:
+            lines.append("no-mmap = true")
 
     i = 0
     while i < len(dev_args):
@@ -1711,15 +1798,16 @@ def start_portable_llm(
         return f"Portable llama-server already running on 127.0.0.1:{eff_port} ({alias})."
 
     hw = detect_host_hardware(root)
-    model_gb = round(mpath.stat().st_size / (1024 ** 3), 2) if mpath.is_file() else 0.0
+    model_gb = round(_measure_model_total_bytes(mpath) / (1024 ** 3), 2) if mpath.is_file() else 0.0
     hw_init_ctx, _hw_max_ctx = compute_local_ctx_limits(hw, model_size_gb=model_gb)
-    man_ctx = int(man.get("ctx_size") or 0)
+    ctx_override = int(man.get("ctx_override") or 0)
     if ctx_size is not None and int(ctx_size) > 0:
         eff_ctx = int(ctx_size)
-    elif man_ctx > 0 and man_ctx != DEFAULT_CTX_SIZE:
-        eff_ctx = man_ctx
+    elif ctx_override > 0:
+        eff_ctx = ctx_override
     else:
-        eff_ctx = max(DEFAULT_CTX_SIZE, hw_init_ctx)
+        # Always boot at the hardware-optimal initial_ctx (respecting low-end 16k; auto-router expands on demand)
+        eff_ctx = int(hw_init_ctx)
 
     gpus = hw.get("gpus") or detect_all_gpus(root)
     eff_gpu = (gpu_device if gpu_device is not None else str(man.get("gpu_device") or "")).strip()
@@ -1727,6 +1815,8 @@ def start_portable_llm(
         best = max(gpus, key=lambda g: float(g.get("vram_total_gb") or 0.0))
         eff_gpu = str(best.get("device_id") or "")
     dev_args = build_llama_device_args(eff_gpu, gpus)
+    user_lm = str(man.get("load_mode") or "auto").strip().lower()
+    eff_load_mode = resolve_effective_load_mode(hw, model_size_gb=model_gb, user_load_mode=user_lm)
 
     save_manifest(root, {
         "active_model": fname, "active_alias": alias, "port": eff_port,
@@ -1742,6 +1832,7 @@ def start_portable_llm(
             sup_flags=sup_flags,
             gpu_device=eff_gpu,
             gpus=gpus,
+            load_mode=eff_load_mode,
         )
         cmd = [
             str(exe),
@@ -1761,6 +1852,11 @@ def start_portable_llm(
             opt_args.extend(["--fit", "on"])
         if "--no-reasoning-preserve" in sup_flags:
             opt_args.append("--no-reasoning-preserve")
+        if eff_load_mode == "none":
+            if "--load-mode" in sup_flags:
+                opt_args.extend(["--load-mode", "none"])
+            elif "--no-mmap" in sup_flags:
+                opt_args.append("--no-mmap")
 
         cmd = [
             str(exe),

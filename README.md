@@ -23,13 +23,41 @@
 
 ---
 
-## Get Up & Running in 3 Steps (Windows — No Python, Git, or Admin Rights Needed)
+## Install on Windows 11, macOS, or Linux
 
-1. **Download One File:** Click **[`AI_Primer_Agent.exe`](AI_Primer_Agent.exe?raw=1)** (~15.8 MB) and save it into any folder where you want AI Primer Agent to live (for example, `D:\AI-Primer-Agent` or a folder in your user profile).
-2. **Run First-Time Setup Automatically:** Double-click **`AI_Primer_Agent.exe`**. On first run, it automatically opens its built-in setup screen targeting that folder:
-   - Downloads the free open-source core tools it needs (Python, Node.js, Git, GitHub CLI, and Cline) into a self-contained `Software\` subfolder — no Windows system changes or Administrator rights required.
-   - Automatically scans your PC and local network for any running AI (LLM) servers, or lets you deploy a local AI server and download a model from Hugging Face (or connect a Cloud API key) as **`LLM 1`**.
-3. **Start Working:** Click **Save LLM 1 & Launch AI Primer Agent**. Your chosen folder opens automatically as your default project, and you can add `LLM 2` / `LLM 3` or open any other project folder anytime from the main Console.
+### Windows 11 (No Python, Git, or Admin Rights Required)
+**Option 1 — One-Command PowerShell Installer:**
+```powershell
+irm https://raw.githubusercontent.com/downsway-uk/AI-Primer-Agent/main/install.ps1 | iex
+```
+Downloads `AI_Primer_Agent.exe` into `%USERPROFILE%\AI-Primer-Agent`, adds a Start Menu shortcut, and launches built-in First-Run Setup.
+
+**Option 2 — Direct Portable Download:**
+1. Click **[`AI_Primer_Agent.exe`](AI_Primer_Agent.exe?raw=1)** (~16.6 MB) and save it into any writable folder (for example, `D:\AI-Primer-Agent`).
+2. Double-click **`AI_Primer_Agent.exe`** — on first run it automatically downloads the free open-source tools it needs (Python, Node.js, Git, GitHub CLI, and Cline) into a self-contained `Software\` subfolder, detects or deploys your local AI server (`LocalLLM`) or Cloud API key as **`LLM 1`**, and opens directly into the Console.
+
+---
+
+### macOS (Apple Silicon & Intel) & Linux (Ubuntu / Debian / Fedora / Arch)
+**One-Command Installer:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/downsway-uk/AI-Primer-Agent/main/install.sh | bash
+```
+- Checks prerequisites (`git`, `python3` with `tkinter` & `venv`, `node`/`npm`) and prints the exact `brew` / `apt` / `dnf` / `pacman` command if anything is missing.
+- Clones `https://github.com/downsway-uk/AI-Primer-Agent` into `~/AI-Primer-Agent` (customizable via `--dir <path>`).
+- Sets up an isolated Python environment (`Software/venv`) and isolated Cline CLI (`Software/Cline`) without polluting your system packages.
+- Creates native launchers:
+  - **macOS:** `~/Applications/AI Primer Agent.app`, `AI Primer Agent.command`, and `~/.local/bin/ai-primer-agent`
+  - **Linux:** App Menu entry (`~/.local/share/applications/ai-primer-agent.desktop`), `ai-primer-agent.sh`, and `~/.local/bin/ai-primer-agent`
+
+**Manual Source Launch (macOS / Linux):**
+```bash
+git clone https://github.com/downsway-uk/AI-Primer-Agent.git
+cd AI-Primer-Agent
+python3 -m venv Software/venv && Software/venv/bin/pip install -r requirements.txt
+npm --prefix Software/Cline install cline
+Software/venv/bin/python bin/dev_hub.py
+```
 
 ---
 

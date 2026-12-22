@@ -1,0 +1,8 @@
+{
+  "title": "Send-Button Exit/Offline Fix, Plain-English Error Recovery & Cross-OS GitHub Installers",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "priority": "High",
+  "created_at": "2026-12-22",
+  "summary": "Disabled Cline UI & Chat UI Send buttons when no listed LLM is online (incl. amber Model unavailable) or on app exit, added automatic plain-English error recovery, replaced NTFS junctions with safe .project_link.json pointers, and added Windows 11 / macOS / Linux GitHub installers."
+}

@@ -741,3 +741,219 @@ class InlineOpenCreateProjectForm(ttk.Frame):
             },
         })
 
+
+
+class InlineNewProjectForm(ttk.Frame):
+    """Streamlined 1-screen New Project / New Application onboarding form (pre-scan + Cline Plan mode)."""
+
+    CUSTOM_TYPE_OPTION = "+ New Custom Project Type..."
+
+    def __init__(
+        self, parent: tk.Misc, *, initial_dir: str = "",
+        project_types: list[str] | tuple[str, ...] | None = None,
+        parent_projects: list[dict[str, Any]] | None = None,
+        initial_parent_id: int | None = None,
+        on_confirm: Callable[[dict[str, Any]], None],
+        on_open_existing: Callable[[str], None] | None = None,
+        on_cancel: Callable[[], None],
+    ) -> None:
+        super().__init__(parent, padding=8)
+        self._init_dir_val = str(initial_dir or "")
+        self._on_confirm, self._on_open_existing, self._on_cancel = on_confirm, on_open_existing, on_cancel
+        self._last_scan: dict[str, Any] = {}
+        self._parent_map: dict[str, int | None] = {"(None — Top-Level Project)": None}
+        self._init_parent_lbl = "(None — Top-Level Project)"
+        for pp in (parent_projects or []):
+            if pp.get("is_deleted") or not pp.get("id"):
+                continue
+            lbl = f"{pp.get('title') or 'Project'} [{pp.get('platform') or 'Project'}] (#{pp['id']})"
+            self._parent_map[lbl] = int(pp["id"])
+            if initial_parent_id is not None and int(pp["id"]) == int(initial_parent_id):
+                self._init_parent_lbl = lbl
+        self._types_list = list(project_types or bk.list_project_types())
+        for pt in bk.PLATFORMS:
+            if pt not in self._types_list:
+                self._types_list.append(pt)
+        self._combo_values = list(self._types_list) + [self.CUSTOM_TYPE_OPTION]
+
+        hdr = tk.Frame(self, bg=UI_HDR_BG, bd=1, relief="groove")
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(hdr, text="New Project / Application — Streamlined AI Onboarding", bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 9, "bold"), anchor="w", padx=8, pady=5).pack(side="left", fill="x", expand=True)
+        ttk.Button(hdr, text="Cancel", command=on_cancel).pack(side="right", padx=6, pady=2)
+
+        body = ttk.Frame(self, padding=4)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        self._build_form_fields(body)
+        self._on_type_change()
+        self._run_folder_scan()
+
+    def _build_form_fields(self, body: ttk.Frame) -> None:
+        self.kind_var = tk.StringVar(value="portfolio")
+        self.parent_var = tk.StringVar(value=self._init_parent_lbl)
+        self.name_var = tk.StringVar(value=(Path(self._init_dir_val).name if self._init_dir_val else ""))
+        self.dir_var = tk.StringVar(value=self._init_dir_val)
+        self.type_var = tk.StringVar(value=self._types_list[0] if self._types_list else "Software Application")
+        self.custom_type_var = tk.StringVar(value="")
+        self.scan_var = tk.StringVar(value="Select a new or existing folder. Pre-existing files will be scanned automatically.")
+        self.type_note_var = tk.StringVar(value="")
+        self.err_var = tk.StringVar(value="")
+
+        ttk.Label(body, text="Setup Kind *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=4)
+        krow = ttk.Frame(body)
+        krow.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Radiobutton(krow, text="Project in AI Primer Agent Portfolio", variable=self.kind_var, value="portfolio", command=self._sync_kind_and_scan).pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(krow, text="New Standalone Application", variable=self.kind_var, value="standalone", command=self._sync_kind_and_scan).pack(side="left")
+        self._parent_wrap = ttk.Frame(krow)
+        ttk.Label(self._parent_wrap, text="Parent:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(14, 4))
+        self.parent_cb = ttk.Combobox(self._parent_wrap, textvariable=self.parent_var, values=list(self._parent_map), state="readonly", width=30)
+        self.parent_cb.pack(side="left")
+        if len(self._parent_map) > 1:
+            self._parent_wrap.pack(side="left")
+
+        ttk.Label(body, text="Project Folder *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=4)
+        drow = ttk.Frame(body)
+        drow.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+        self.dir_entry = ttk.Entry(drow, textvariable=self.dir_var)
+        self.dir_entry.pack(side="left", fill="x", expand=True)
+        self.browse_btn = ttk.Button(drow, text="Browse...", command=self._browse_folder, width=10)
+        self.browse_btn.pack(side="left", padx=(6, 0))
+        self.dir_entry.bind("<FocusOut>", lambda _e: self._run_folder_scan())
+
+        self.scan_bar = tk.Frame(body, bg="#eef6ff", bd=1, relief="groove")
+        self.scan_bar.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(0, 4))
+        self.scan_lbl = tk.Label(self.scan_bar, textvariable=self.scan_var, bg="#eef6ff", fg="#1e3a8a", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=640, padx=6, pady=4)
+        self.scan_lbl.pack(side="left", fill="x", expand=True)
+        self.open_existing_btn = ttk.Button(self.scan_bar, text="Open Existing Project", command=self._open_existing)
+
+        ttk.Label(body, text="Project Name *:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", pady=4)
+        self.name_entry = ttk.Entry(body, textvariable=self.name_var)
+        self.name_entry.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
+
+        ttk.Label(body, text="Project Type *:", font=("Segoe UI", 9, "bold")).grid(row=4, column=0, sticky="w", pady=4)
+        trow = ttk.Frame(body)
+        trow.grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=4)
+        self.type_cb = ttk.Combobox(trow, textvariable=self.type_var, values=self._combo_values, state="readonly", width=30)
+        self.type_cb.pack(side="left")
+        self.type_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_type_change())
+        self.custom_type_entry = ttk.Entry(trow, textvariable=self.custom_type_var, width=28)
+        self.custom_type_entry.bind("<FocusOut>", lambda _e: self._on_type_change())
+
+        self.type_note_lbl = tk.Label(body, textvariable=self.type_note_var, bg=UI_BG, fg="#374151", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=660)
+        self.type_note_lbl.grid(row=5, column=1, sticky="ew", padx=(8, 0), pady=(0, 4))
+
+        ttk.Label(body, text="High-Level Summary *:", font=("Segoe UI", 9, "bold")).grid(row=6, column=0, sticky="nw", pady=4)
+        self.summary_txt = tk.Text(body, height=5, wrap="word", font=("Segoe UI", 9), bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken")
+        self.summary_txt.grid(row=6, column=1, sticky="nsew", padx=(8, 0), pady=4)
+        body.rowconfigure(6, weight=1)
+
+        tk.Label(body, textvariable=self.err_var, fg="#c62828", bg=UI_BG, font=("Segoe UI", 9, "bold"), anchor="w").grid(row=7, column=0, columnspan=2, sticky="ew", pady=(4, 2))
+        fbar = ttk.Frame(self)
+        fbar.pack(fill="x", pady=(6, 0))
+        ttk.Button(fbar, text="Cancel", command=self._on_cancel).pack(side="right")
+        self.create_only_btn = ttk.Button(fbar, text="Create Without Cline", command=lambda: self._submit(launch_cline=False))
+        self.create_only_btn.pack(side="right", padx=(0, 6))
+        self.create_btn = tk.Button(fbar, text="Create & Onboard with Cline", command=lambda: self._submit(launch_cline=True), font=("Segoe UI", 9, "bold"), bg="#1f6feb", fg="#ffffff", activebackground="#1a5bc4", activeforeground="#ffffff", relief="raised", bd=1, padx=12, pady=3, cursor="hand2")
+        self.create_btn.pack(side="right", padx=(0, 6))
+
+    def _effective_project_type(self) -> str:
+        sel = (self.type_var.get() or "").strip()
+        return (self.custom_type_var.get() or "").strip() if sel == self.CUSTOM_TYPE_OPTION else sel
+
+    def _browse_folder(self) -> None:
+        init_d = self.dir_var.get().strip() or str(bk.PROJECTS_ROOT if self.kind_var.get() == "portfolio" else bk.DEV_ROOT)
+        d = filedialog.askdirectory(parent=self.winfo_toplevel(), title="Select Project / Application Folder", initialdir=init_d)
+        if d:
+            self.dir_var.set(d)
+            if not self.name_var.get().strip():
+                self.name_var.set(Path(d).name)
+            self._run_folder_scan(auto_pick_type=True)
+
+    def _open_existing(self) -> None:
+        if callable(self._on_open_existing) and self.dir_var.get().strip():
+            self._on_open_existing(self.dir_var.get().strip())
+
+    def _sync_kind_and_scan(self) -> None:
+        if hasattr(self, "_parent_wrap"):
+            if self.kind_var.get() == "portfolio" and len(self._parent_map) > 1:
+                if not self._parent_wrap.winfo_manager():
+                    self._parent_wrap.pack(side="left")
+            else:
+                if self._parent_wrap.winfo_manager():
+                    self._parent_wrap.pack_forget()
+        self._run_folder_scan()
+
+    def _on_type_change(self) -> None:
+        sel = (self.type_var.get() or "").strip()
+        if sel == self.CUSTOM_TYPE_OPTION:
+            if not self.custom_type_entry.winfo_manager():
+                self.custom_type_entry.pack(side="left", padx=(8, 0), fill="x", expand=True)
+            self.type_note_var.set("New custom Project Type: Cline will research & propose FOSS Skills, Tools/MCPs, and Templates via Web Search before deploying.")
+            self.type_note_lbl.configure(fg="#92400e")
+        else:
+            if self.custom_type_entry.winfo_manager():
+                self.custom_type_entry.pack_forget()
+            self.type_note_var.set(f"Built-in Project Type '{sel}': baseline Skills, Tools & Templates attach automatically; Cline refines details and asks only for gaps.")
+            self.type_note_lbl.configure(fg="#166534")
+        self._run_folder_scan()
+
+    def _run_folder_scan(self, *, auto_pick_type: bool = False) -> dict[str, Any]:
+        pdir = self.dir_var.get().strip()
+        is_sa = (self.kind_var.get() == "standalone")
+        pt = self._effective_project_type()
+        sc = bk.inspect_folder_for_project_details(pdir, ("" if auto_pick_type else pt), summary=self.summary_txt.get("1.0", "end-1c").strip(), is_standalone_app=is_sa)
+        self._last_scan = sc
+        if auto_pick_type and sc.get("suggested_project_type") and sc["suggested_project_type"] in self._types_list:
+            self.type_var.set(sc["suggested_project_type"])
+            sc = bk.inspect_folder_for_project_details(pdir, sc["suggested_project_type"], is_standalone_app=is_sa)
+            self._last_scan = sc
+        if self.open_existing_btn.winfo_manager():
+            self.open_existing_btn.pack_forget()
+        if not pdir:
+            self.scan_bar.configure(bg="#eef6ff"); self.scan_lbl.configure(bg="#eef6ff", fg="#1e3a8a")
+            self.scan_var.set("Choose a new or existing folder. Existing files will be scanned automatically by Cline.")
+        elif sc.get("already_initialized"):
+            self.scan_bar.configure(bg="#fef3c7"); self.scan_lbl.configure(bg="#fef3c7", fg="#92400e")
+            self.scan_var.set("This folder already has Project.md, .clinerules & .clineignore. Open it directly or re-onboard.")
+            if callable(self._on_open_existing):
+                self.open_existing_btn.pack(side="right", padx=6, pady=3)
+        elif sc.get("has_content"):
+            stks = ", ".join(sc.get("detected_stacks") or []) or "general files"
+            gh = f" | Git: {sc['github_repo_url']}" if sc.get("github_repo_url") else ""
+            self.scan_bar.configure(bg="#eef6ff"); self.scan_lbl.configure(bg="#eef6ff", fg="#1e3a8a")
+            self.scan_var.set(f"Existing content detected ({sc['file_count']} items; stacks: {stks}; IDE: {sc['preferred_ide']}{gh}). Cline will scan existing functionality and auto-fill Project Details.")
+        else:
+            self.scan_bar.configure(bg="#ecfdf5"); self.scan_lbl.configure(bg="#ecfdf5", fg="#166534")
+            self.scan_var.set("New / empty folder — ready to initialize baseline living docs and launch Cline onboarding.")
+        return sc
+
+    def _submit(self, *, launch_cline: bool = True) -> None:
+        self.err_var.set("")
+        pdir, pname, pt = self.dir_var.get().strip(), self.name_var.get().strip(), self._effective_project_type()
+        is_custom = (self.type_var.get().strip() == self.CUSTOM_TYPE_OPTION)
+        summary = self.summary_txt.get("1.0", "end-1c").strip()
+        if not pdir:
+            if pname and self.kind_var.get() == "portfolio":
+                pdir = str(bk.PROJECTS_ROOT / bk.sanitize_task_name(pname))
+                self.dir_var.set(pdir)
+            else:
+                self.err_var.set("Please choose a Project Folder (click Browse...).")
+                return
+        if not pname:
+            pname = Path(pdir).name or "New Project"
+            self.name_var.set(pname)
+        if not pt:
+            self.err_var.set("Please enter a name for the new custom Project Type.")
+            return
+        if not summary:
+            self.err_var.set("Please enter a brief High-Level Summary so Cline understands your goals.")
+            return
+        is_sa = (self.kind_var.get() == "standalone")
+        sc = bk.inspect_folder_for_project_details(pdir, pt, summary=summary, is_standalone_app=is_sa)
+        self._on_confirm({
+            "project_dir": pdir, "name": pname, "project_type": pt,
+            "parent_project_id": (None if is_sa else self._parent_map.get(self.parent_var.get())),
+            "is_custom_type": is_custom or bool(sc.get("custom_type_needs_provisioning")),
+            "is_standalone_app": is_sa, "summary": summary, "scan": sc, "launch_cline": bool(launch_cline),
+        })
+

@@ -39,6 +39,8 @@ sessions.db
 SysAdmin/inventory.md
 Scripts/Gemini_IDE_Tools.txt
 Enhancements *.txt
+Issues*.*
+issues*.*
 
 # Python / Node / OS artifacts
 __pycache__/

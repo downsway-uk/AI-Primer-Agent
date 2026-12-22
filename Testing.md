@@ -23,11 +23,18 @@ Every update to **AI Primer Agent** MUST pass this repeatable automated test sui
 & 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_dev_hub.py' --tier system --offline-only
 ```
 
-### Full Pre-Release Gate (All 15 Core Tests + 66-Test Silent Regression Pack)
+### Full Pre-Release Gate (All 15 Core Tests + HTTP/1.1 LLM Transport Suite + 66-Test Silent Regression Pack)
 ```powershell
 & 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_dev_hub.py' --offline-only
 ```
-- **Pass Requirement:** Exit code `0` and **`15/15 passed (0 failed)`** across `TEST-01`–`TEST-15`, including **0 failed** across the 66-test silent Regression Pack (`TEST-14` / `bin/hub_regression_runner.py`).
+- **Standalone HTTP/1.1 LLM Transport Contract Suite (`bin/test_llm_transport.py`, also invoked inside `TEST-10`):**
+```powershell
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_llm_transport.py'
+# Optional live-server end-to-end check (Cline Auto-Router + Chat UI against any online configured LLM):
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_llm_transport.py' --live-llm
+```
+- **Enforced in Build (`Scripts\build_exe.ps1`):** `Scripts\build_exe.ps1` executes `bin\test_dev_hub.py --offline-only` automatically before compiling `AI_Primer_Agent.exe` and aborts on any failure or unhandled Tkinter callback exception (`TK-CALLBACK-GATE`), then runs both frozen `--smoke-test` and `--setup --smoke-test`.
+- **Pass Requirement:** Exit code `0`, **`15/15 passed (0 failed)`** across `TEST-01`–`TEST-15` (including `5/5` HTTP/1.1 transport contract checks and **0** unhandled Tkinter callback exceptions), and **0 failed** across the 66-test silent Regression Pack (`TEST-14` / `bin/hub_regression_runner.py`).
 
 ---
 
@@ -79,6 +86,10 @@ Before offering any updated Hub build to the user:
 ---
 
 ## 5. Latest Verification Run
+- **2026-12-21 Verification (HTTP/1.1 Streaming Stability, Hardware-Adaptive LocalLLM, Context Archiving/Pre-Warming, Dark Multi-Line Cline Composer, `New Project` AI Onboarding & Core Platform Readiness Upgrades):**
+  - **Pre-Release Test Gate (`Scripts\build_exe.ps1` -> `bin\test_dev_hub.py --offline-only` + `bin\test_llm_transport.py`):** **15/15 Core Suite PASSED**, **10/10 LLM Transport Contract Suite PASSED** (`TRANSPORT-01`–`TRANSPORT-10`), **`TK-CALLBACK-GATE`: 0 unhandled Tcl/Tk callback exceptions**, and **66-test silent Regression Pack (`0F`)** — verifying `Scripts\build_child_exe.ps1` (`AST_ERR_COUNT=0`, CustomTkinter + project-scoped `.cline\skills\*` & `Templates\*` staging), one-click `Build Standalone .exe` in `Project Details`, automatic `app_profile.json` + `.cline\skills\*` + `Templates\*` → `Project Details` & `hub_capabilities` sync, Sub-Project creation/nested tree display (`Parent Project` + `+ Sub-Project`), 7-tool `remote-ops` MCP (guarded `remote_transfer_file` SCP + shared Linux `tmux` bridge `remote_tmux_send`/`remote_tmux_capture`), and connected side-by-side `Workspace Mode` (`Auto (tmux / Shell)`, `Open Interpreter`, `XAMPP Shell`, `Git Bash`).
+  - **Release Build:** `AI_Primer_Agent.exe` (`16.59 MB`) built cleanly and passed both frozen smoke tests (`SMOKE_OK frozen=True tab_bar=False templates_ok=True sw_items=14` and `SETUP_SMOKE_OK frozen=True preset=core items=5`).
+
 - **Date:** 2026-12-04
 - **Environment:** Windows 11 Pro, Python 3.14.10 (Thonny portable), `cline` CLI `3.0.76`, Kaspersky (`avpui`) active untouched.
 - **3-Tier Results (`bin\test_dev_hub.py --offline-only`):** **40/40 PASS (0 failed)** (`4/4` unit, `31/31` integration, `5/5` system; `TEST-06` skipped offline; `TEST-28` live chat passed on Slot 1):

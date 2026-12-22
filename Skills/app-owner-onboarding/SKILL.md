@@ -77,7 +77,7 @@ AI Primer Agent provides the **framework**; the connected AI + Web Search + MCPs
    - Author or install missing **Skills** under `<Project>\.cline\skills\<skill-name>\SKILL.md`.
    - Propose & verify required **Tools / CLIs / MCPs** (never storing plaintext secrets).
    - Generate tailored **User-Input Templates** under `<Project>\Templates\` for recurring project/task inputs.
-   - Update `app_profile.json` and `Project.md` so Standalone Child `.exe` builds automatically bundle the newly provisioned assets.
+   - Update `app_profile.json` (`subcategories`, `scope_description`, `preferred_ide`, `is_standalone_app`, `github_repo_url`, `skills`, `tools`, `mcps`) and `Project.md` — `AI Primer Agent` automatically syncs these `app_profile.json` fields back into `Project Explorer -> Project Details` (SQLite) and bundles newly provisioned assets into Standalone Child `.exe` builds.
 6. **On-Demand User Requests (Project / Workspace / Task):**
    - When a user requests an additional Skill, Tool, or Template via the UI **`+ Add / Request`** button:
      - If it already exists in the application catalog, attach it immediately (zero LLM cost).

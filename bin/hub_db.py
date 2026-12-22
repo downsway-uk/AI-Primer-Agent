@@ -1687,7 +1687,7 @@ ENHANCEMENT_AREA_ELEMENTS: dict[str, tuple[str, ...]] = {
         "Open Project Button",
         "Project Setup Button",
         "New Task Button",
-        "New Cline Session Button",
+        "Clear Cline Button",
         "Thinking Progress Indicator",
         "General / Other",
     ),

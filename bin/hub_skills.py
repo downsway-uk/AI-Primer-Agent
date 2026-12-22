@@ -351,6 +351,18 @@ def supplement_project_connectors(
         primary, services, activity=activity, extra_platforms=extras, skills_dir=skills_dir,
     )
     skill_names = [s["name"] for s in skills if s.get("name")]
+    # Preserve any project-provisioned skills declared in <project_dir>/app_profile.json (e.g. Workflow C)
+    if project_dir and Path(project_dir).is_dir():
+        prof_p = Path(project_dir) / "app_profile.json"
+        if prof_p.is_file():
+            try:
+                pdoc = json.loads(prof_p.read_text(encoding="utf-8-sig"))
+                for psk in (pdoc.get("skills") or []):
+                    s_nm = str(psk or "").strip()
+                    if s_nm and s_nm not in skill_names:
+                        skill_names.append(s_nm)
+            except Exception:
+                pass
     ws_sync = {"ok": False, "synced": [], "removed": [], "target_dir": ""}
     if project_dir and Path(project_dir).is_dir():
         ws_sync = sync_workspace_skills(project_dir, skill_names, master_dir=skills_dir)

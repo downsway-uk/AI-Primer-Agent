@@ -1,0 +1,23 @@
+{
+  "title": "Fix Cline and Chat LLM SSE Timeout Regression",
+  "entity_type": "task",
+  "project_type": "Software Application",
+  "sub_category": "General",
+  "template_id": "",
+  "template_title": "",
+  "workspace_os": "Windows",
+  "services": [],
+  "folders": [],
+  "values": {},
+  "brief_markdown": "# Task: Fix Cline and Chat LLM SSE Timeout Regression\n\n- **Project Type:** Software Application\n- **Sub-Category / Template:** General — General\n- **Workspace:** chris-tyler-pc (`chris-tyler-pc`, OS: Windows)\n- **Safety Mode:** `guarded_write`\n\n## Structured Requirements\n\n## Execution Instructions for Cline\nRespect the Workspace OS, Services, Folders, Safety Mode, and Active Skills above. Verify with concrete evidence before declaring completion.\n",
+  "item_type": "Task",
+  "priority": "Medium",
+  "status": "Closed",
+  "app_area": "",
+  "ui_element": "",
+  "description": "Regression Error: The 'Cline' and 'Chat' interfaces with the LLMs are not longer working - see logs in Logs",
+  "comments": "",
+  "parent_kind": "project",
+  "parent_iid": "project",
+  "fields": {}
+}

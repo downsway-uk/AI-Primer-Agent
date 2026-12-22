@@ -8,7 +8,6 @@ outside project workspaces (%LOCALAPPDATA%\\DevHub\\vault.dpapi). Zero external 
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wintypes
 import json
 import os
 import re
@@ -20,9 +19,14 @@ IS_WINDOWS = sys.platform == "win32"
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
+if IS_WINDOWS:
+    import ctypes.wintypes as wintypes
 
-class _DATA_BLOB(ctypes.Structure):
-    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+else:
+    wintypes = None  # type: ignore[assignment]
+    _DATA_BLOB = None  # type: ignore[assignment,misc]
 
 
 def default_vault_path() -> Path:

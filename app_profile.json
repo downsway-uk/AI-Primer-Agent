@@ -1,0 +1,75 @@
+{
+  "schema_version": 2,
+  "app_name": "AI Primer Agent",
+  "exe_name": "AI Primer Agent",
+  "project_name": "AI Primer Agent",
+  "project_type": "Software Application",
+  "subcategories": [
+    "Python",
+    "PowerShell"
+  ],
+  "scope_description": "Portable single-edition AI Primer Agent desktop app: tabless Tkinter console, embedded Cline CLI, native Chat UI, 6-table SQLite core, LocalLLM preset router, Auto-Router proxy, GitHub repo ops, docs-hub/remote-ops/open-interpreter MCPs, and cross-OS IT Services.",
+  "is_standalone_app": false,
+  "preferred_ide": "Embedded Cline / CLI",
+  "project_types": [
+    "Software Application",
+    "Python",
+    "IT Services"
+  ],
+  "source_dir": "C:\\Development\\AI\\AI Agents\\AI Primer Agent",
+  "managed_project_dir": "",
+  "include_python_core": true,
+  "include_remote_access": true,
+  "remote_transports": [
+    "ssh-dpapi",
+    "winrm",
+    "rdp"
+  ],
+  "include_local_llm": true,
+  "include_open_interpreter": true,
+  "detected_stacks": [
+    "Python",
+    "PowerShell",
+    "Bash",
+    "NodeJS",
+    "SQLite"
+  ],
+  "skills": [
+    "app-owner-onboarding",
+    "bash-scripting",
+    "cross-os-target-admin",
+    "debugging-wizard",
+    "github-repo-ops",
+    "mcp-live-debugging",
+    "powershell-scripting",
+    "python-pro",
+    "security-reviewer",
+    "sql-pro",
+    "sysadmin-incident-diagnosis",
+    "sysadmin-it-discovery",
+    "verification-before-completion"
+  ],
+  "missing_skills": [],
+  "tools": [
+    "Python",
+    "NodeJS",
+    "Cline",
+    "Git",
+    "GitHubCLI",
+    "Thonny",
+    "PowerShell (WinRM)",
+    "SSH (OpenSSH / DPAPI)",
+    "Bash (Linux / macOS)",
+    "Remote Desktop UI (RDP :3389)",
+    "Open Interpreter"
+  ],
+  "mcps": [
+    "docs-hub",
+    "web-search",
+    "mcp-debugger",
+    "remote-ops",
+    "open-interpreter"
+  ],
+  "ai_dynamic_provisioning": true
+}
+

@@ -67,6 +67,10 @@ build_app_profile = hcb.build_app_profile
 load_app_profile = hcb.load_app_profile
 get_active_app_profile = hcb.get_active_app_profile
 provision_managed_project_workspace = hcb.provision_managed_project_workspace
+inspect_folder_for_project_details = hcb.inspect_folder_for_project_details
+build_new_project_onboarding_prompt = hcb.build_new_project_onboarding_prompt
+sync_project_details_from_profile = hcb.sync_project_details_from_profile
+list_project_types = proj.list_project_types
 build_child_exe_from_profile = hcb.build_child_exe_from_profile
 
 detect_host_os_label = hdt.detect_host_os_label
@@ -2830,7 +2834,7 @@ def format_cli_error(raw: str, llm: dict | None = None) -> str:
             )
         return (
             f"Context limit exceeded on {prov}/{model}. "
-            "Start a New Session, increase the server's context window to >=32,768, or switch Agent to 'Direct Chat'."
+            "Click 'Clear Cline', increase the server's context window to >=32,768, or switch to 'Chat UI'."
         )
 
     if "requires a prompt argument or piped stdin" in low:
@@ -3150,63 +3154,122 @@ def send_direct_chat_message(
         return False, str(ex), {"web_search": ws_meta}
 
 
-def _read_openai_sse_stream(resp, conn, *, eff_to: float, show_thinking: bool, on_chunk=None, cancel_event=None) -> tuple[bool, str]:
-    """Consume an OpenAI SSE HTTPResponse line-by-line, emitting (delta, is_thinking) chunks cleanly."""
-    import socket
+def _abort_http_conn(conn, resp=None) -> None:
+    """Shutdown and close the raw socket so a blocked resp.readline() thread unblocks immediately on Windows."""
+    import socket as _sock
 
-    if conn is not None and conn.sock is not None:
+    socks = []
+    if conn is not None and getattr(conn, "sock", None) is not None:
+        socks.append(conn.sock)
+    raw = getattr(getattr(resp, "fp", None), "raw", None)
+    rsock = getattr(raw, "_sock", None)
+    if rsock is not None and rsock not in socks:
+        socks.append(rsock)
+    for s in socks:
         try:
-            conn.sock.settimeout(1.5)
+            s.shutdown(_sock.SHUT_RDWR)
         except Exception:
             pass
+        try:
+            if hasattr(s, "_real_close"):
+                s._real_close()
+            else:
+                s.close()
+        except Exception:
+            pass
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _read_openai_sse_stream(resp, conn, *, eff_to: float, show_thinking: bool, on_chunk=None, cancel_event=None) -> tuple[bool, str]:
+    """Consume an OpenAI SSE HTTPResponse line-by-line without short socket timeouts (avoids SocketIO poisoning)."""
+    import queue as _queue
+
+    # Keep socket timeout at the full idle budget; poll a daemon reader thread's queue for instant cancel & timeout.
+    if conn is not None and conn.sock is not None:
+        try:
+            conn.sock.settimeout(max(float(eff_to), 10.0) + 10.0)
+        except Exception:
+            pass
+    line_q: _queue.Queue[tuple[str, Any]] = _queue.Queue()
+    stop_reader = threading.Event()
+
+    def _reader() -> None:
+        try:
+            while not stop_reader.is_set():
+                ln = resp.readline()
+                line_q.put(("line", ln))
+                if not ln:
+                    break
+        except Exception as ex:
+            if not stop_reader.is_set():
+                line_q.put(("err", ex))
+
+    threading.Thread(target=_reader, daemon=True, name="chat-sse-reader").start()
     full_parts: list[str] = []
     think_parts: list[str] = []
     in_think = False
     last_data = time.monotonic()
-    while True:
-        if cancel_event is not None and cancel_event.is_set():
-            return False, "Cancelled by user."
-        try:
-            line = resp.readline()
-        except (socket.timeout, TimeoutError):
-            if time.monotonic() - last_data >= eff_to:
-                return False, f"Timed out after {int(eff_to)}s waiting for model stream."
-            continue
-        if not line:
-            break
-        last_data = time.monotonic()
-        s = line.decode("utf-8", errors="replace").strip()
-        if not s or s.startswith(":") or not s.startswith("data:"):
-            continue
-        data_s = s[5:].strip()
-        if data_s == "[DONE]":
-            break
-        try:
-            obj = json.loads(data_s)
-        except Exception:
-            continue
-        delta = ((obj.get("choices") or [{}])[0].get("delta") or {}) if isinstance(obj.get("choices"), list) and obj["choices"] else {}
-        r_tok = str(delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thought") or "")
-        if r_tok:
-            think_parts.append(r_tok)
-            if show_thinking and on_chunk:
-                on_chunk(r_tok, True)
-        c_tok = str(delta.get("content") or "")
-        if c_tok:
-            if not show_thinking:
-                if "<think>" in c_tok:
-                    in_think = True
-                    c_tok = c_tok.split("<think>", 1)[0]
-                if in_think:
-                    if "</think>" in c_tok:
-                        in_think = False
-                        c_tok = c_tok.split("</think>", 1)[1]
-                    else:
-                        c_tok = ""
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                stop_reader.set()
+                _abort_http_conn(conn, resp)
+                return False, "Cancelled by user."
+            try:
+                kind, item = line_q.get(timeout=0.25)
+            except _queue.Empty:
+                if time.monotonic() - last_data >= eff_to:
+                    stop_reader.set()
+                    _abort_http_conn(conn, resp)
+                    return False, f"Timed out after {int(eff_to)}s waiting for model stream."
+                continue
+            if kind == "err":
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "Cancelled by user."
+                return False, str(item)
+            line = item
+            if not line:
+                break
+            last_data = time.monotonic()
+            s = line.decode("utf-8", errors="replace").strip()
+            if not s or s.startswith(":") or not s.startswith("data:"):
+                continue
+            data_s = s[5:].strip()
+            if data_s == "[DONE]":
+                break
+            try:
+                obj = json.loads(data_s)
+            except Exception:
+                continue
+            delta = ((obj.get("choices") or [{}])[0].get("delta") or {}) if isinstance(obj.get("choices"), list) and obj["choices"] else {}
+            r_tok = str(delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thought") or "")
+            if r_tok:
+                think_parts.append(r_tok)
+                if show_thinking and on_chunk:
+                    on_chunk(r_tok, True)
+            c_tok = str(delta.get("content") or "")
             if c_tok:
-                full_parts.append(c_tok)
-                if on_chunk:
-                    on_chunk(c_tok, False)
+                if not show_thinking:
+                    if "<think>" in c_tok:
+                        in_think = True
+                        c_tok = c_tok.split("<think>", 1)[0]
+                    if in_think:
+                        if "</think>" in c_tok:
+                            in_think = False
+                            c_tok = c_tok.split("</think>", 1)[1]
+                        else:
+                            c_tok = ""
+                if c_tok:
+                    full_parts.append(c_tok)
+                    if on_chunk:
+                        on_chunk(c_tok, False)
+    finally:
+        stop_reader.set()
+        _abort_http_conn(conn, resp)
     txt = "".join(full_parts).strip() or "".join(think_parts).strip()
     return (bool(txt), txt or "Model returned an empty response.")
 
@@ -3898,6 +3961,24 @@ def read_session_turns(messages_path: str) -> list[tuple[str, str]]:
         if parts:
             turns.append((role, "\n".join(parts)))
     return turns
+
+
+def archive_and_trim_cline_session_file(
+    messages_path: str | Path,
+    max_ctx_tokens: int,
+    *,
+    archive_dir: str | Path | None = None,
+    target_ratio: float = 0.60,
+    low_ratio: float = 0.38,
+    min_tail_msgs: int = 6,
+) -> dict[str, Any]:
+    """Pre-launch remedial archiving for oversized Cline .messages.json files (secret-redacted)."""
+    import hub_router_guards as _rg
+    return _rg.archive_and_trim_cline_session_file(
+        messages_path, max_ctx_tokens, archive_dir=archive_dir,
+        target_ratio=target_ratio, low_ratio=low_ratio, min_tail_msgs=min_tail_msgs,
+        redact_fn=vault.redact_secrets,
+    )
 
 
 def get_work_area() -> tuple[int, int, int, int]:
