@@ -60,7 +60,12 @@ find_local_open_interpreter = hoi.find_local_open_interpreter
 read_oi_config = hoi.read_oi_config
 set_oi_instance_llm = hoi.set_oi_instance_llm
 probe_oi_workspace = hoi.probe_oi_workspace
+deploy_oi_to_workspace = hoi.deploy_oi_to_workspace
 talk_to_open_interpreter = hoi.talk_to_open_interpreter
+save_target_credential = vault.save_target_credential
+get_target_credential = vault.get_target_credential
+has_target_credential = vault.has_target_credential
+delete_target_credential = vault.delete_target_credential
 register_portable_open_interpreter_mcp = hoi.register_portable_open_interpreter_mcp
 analyze_project_onboarding_needs = hcb.analyze_project_onboarding_needs
 build_app_profile = hcb.build_app_profile
@@ -71,6 +76,9 @@ inspect_folder_for_project_details = hcb.inspect_folder_for_project_details
 build_new_project_onboarding_prompt = hcb.build_new_project_onboarding_prompt
 sync_project_details_from_profile = hcb.sync_project_details_from_profile
 list_project_types = proj.list_project_types
+HIGH_LEVEL_PROJECT_TYPES = proj.HIGH_LEVEL_PROJECT_TYPES
+list_capability_choices_for_type = proj.list_capability_choices_for_type
+detect_installed_ides = proj.detect_installed_ides
 build_child_exe_from_profile = hcb.build_child_exe_from_profile
 
 detect_host_os_label = hdt.detect_host_os_label
@@ -167,6 +175,8 @@ upsert_project_db = db.upsert_project
 update_project_db = db.update_project_fields
 upsert_task_db = db.upsert_task
 update_task_db = db.update_task_fields
+split_task_date_prefix = db.split_task_date_prefix
+clean_task_titles_db = db.clean_task_titles_db
 sync_project_db = db.sync_project_from_disk
 query_projects_db = db.query_projects_and_tasks
 get_project_db = db.get_project_by_id
@@ -1335,6 +1345,14 @@ def _probe_openai_inference(
     try:
         code, raw = _http_json_request(url, payload=req_body, headers=headers, timeout=timeout)
         if 200 <= code < 300:
+            try:
+                j2 = json.loads(raw) if raw.strip() else {}
+            except Exception:
+                j2 = {}
+            if isinstance(j2, dict) and j2.get("error"):
+                e2 = j2["error"]
+                em = (e2.get("message") if isinstance(e2, dict) else str(e2 or "")) or "Server returned error payload"
+                return False, re.sub(r"\s+", " ", em).strip()[:180]
             return True, f"HTTP {code}"
         msg = raw.strip()
         if msg:
@@ -1348,6 +1366,29 @@ def _probe_openai_inference(
         return False, (f"HTTP {code}: {msg[:180]}" if msg else f"HTTP {code}")
     except Exception as ex:
         return False, str(ex)[:180]
+
+
+_LIVE_INFERENCE_CACHE: dict[tuple[int, str, str], tuple[bool, str, float]] = {}
+_MODEL_LOAD_MEM_RE = re.compile(
+    r"(?i)(?:failed to load model|model will not load|unable to load model|out of memory|not enough memory|"
+    r"insufficient memory|cuda.*oom|vulkan.*out of|vk::outofdevicememory|ggml_backend.*alloc|cannot allocate|"
+    r"too large|model failed to load|error loading model|bad_alloc|http 500.*load)"
+)
+
+
+def invalidate_slot_inference_cache(slot_num: int | None = None) -> None:
+    """Clear cached 1-token inference verification for a slot (or all slots) after restart/model change/error."""
+    if slot_num is None:
+        _LIVE_INFERENCE_CACHE.clear()
+        return
+    sn = int(slot_num)
+    for k in [k for k in _LIVE_INFERENCE_CACHE if k[0] == sn]:
+        _LIVE_INFERENCE_CACHE.pop(k, None)
+
+
+def is_model_load_memory_error(msg: str) -> bool:
+    """Return True when an error indicates the model failed to load or exceeded available hardware memory."""
+    return bool(_MODEL_LOAD_MEM_RE.search(str(msg or "")))
 
 
 def _probe_gemini_live(model: str, api_key: str, timeout: float = 10.0) -> tuple[bool, str]:
@@ -1745,6 +1786,7 @@ def probe_llm_slot(
     data_dir: Path | None = None,
     vault_path: Path | None = None,
     deep_check: bool = False,
+    verify_inference: bool = True,
 ) -> tuple[str, str]:
     """Probe an LLM slot: (1) Server+Model online (Red if not), (2) Web Search matches toggle (Amber if wrong), (3) Green if all OK."""
     prov = (slot.get("provider") or "").strip().lower()
@@ -1819,10 +1861,22 @@ def probe_llm_slot(
                 _LIVE_CTX_CACHE[slot_num] = live_ctx
             else:
                 _LIVE_CTX_CACHE.pop(slot_num, None)
-        if deep_check:
-            ok_inf, inf_msg = _probe_openai_inference(base_url, model, key, timeout=12.0)
+        cache_k = (int(slot_num or 0), base_url.rstrip("/").lower(), model.lower())
+        cached = _LIVE_INFERENCE_CACHE.get(cache_k)
+        now_t = time.monotonic()
+        need_inf = bool(deep_check) or (
+            bool(verify_inference) and (
+                cached is None
+                or (not cached[0] and (now_t - cached[2]) > 20.0)
+            )
+        )
+        if need_inf:
+            ok_inf, inf_msg = _probe_openai_inference(base_url, model, key, timeout=(35.0 if is_local else 12.0))
+            _LIVE_INFERENCE_CACHE[cache_k] = (ok_inf, inf_msg, now_t)
             if not ok_inf:
-                return "red", f"Model inference failed: {inf_msg}"
+                return "red", f"Model failed to load: {inf_msg}"
+        elif cached is not None and not cached[0]:
+            return "red", f"Model failed to load: {cached[1]}"
     else:
         prof = get_saved_llm_profiles(data_dir)
         key = get_llm_slot_api_key(slot_num, prov, vault_path=vault_path, server_name=str(slot.get("name") or "")) or _cline_saved_api_key(prov, data_dir=data_dir)
@@ -1834,10 +1888,17 @@ def probe_llm_slot(
                 return "amber", "Model unavailable: set Gemini Model ID on LLMs tab"
             if not (key or prof.get("has_gemini_key")):
                 return "amber", "Model unavailable: missing Gemini API key — enter on LLMs tab"
-            if deep_check and key:
+            cache_k = (int(slot_num or 0), "gemini", model.lower())
+            cached = _LIVE_INFERENCE_CACHE.get(cache_k)
+            now_t = time.monotonic()
+            need_g = bool(deep_check) or (bool(verify_inference) and bool(key) and (cached is None or (not cached[0] and (now_t - cached[2]) > 20.0)))
+            if need_g and key:
                 ok_g, g_msg = _probe_gemini_live(model, key, timeout=10.0)
+                _LIVE_INFERENCE_CACHE[cache_k] = (ok_g, g_msg, now_t)
                 if not ok_g:
                     return "red", f"Gemini check failed: {g_msg}"
+            elif cached is not None and not cached[0]:
+                return "red", f"Gemini check failed: {cached[1]}"
         else:
             if not base_url:
                 return "red", "Offline: Cloud Base URL blank — configure on LLMs tab"
@@ -1848,10 +1909,17 @@ def probe_llm_slot(
                 return "amber", "Model unavailable: set Cloud Model ID on LLMs tab"
             if not (key or prof.get("has_openai_key")):
                 return "amber", "Model unavailable: missing Cloud API key — enter on LLMs tab"
-            if deep_check:
+            cache_k = (int(slot_num or 0), base_url.rstrip("/").lower(), model.lower())
+            cached = _LIVE_INFERENCE_CACHE.get(cache_k)
+            now_t = time.monotonic()
+            need_c = bool(deep_check) or (bool(verify_inference) and (cached is None or (not cached[0] and (now_t - cached[2]) > 20.0)))
+            if need_c:
                 ok_inf, inf_msg = _probe_openai_inference(base_url, model, key, timeout=12.0)
+                _LIVE_INFERENCE_CACHE[cache_k] = (ok_inf, inf_msg, now_t)
                 if not ok_inf:
                     return "red", f"Cloud inference failed: {inf_msg}"
+            elif cached is not None and not cached[0]:
+                return "red", f"Cloud inference failed: {cached[1]}"
         if slot_num and int(slot.get("context_window") or 0) > 0:
             _LIVE_CTX_CACHE[slot_num] = int(slot["context_window"])
 
@@ -3530,6 +3598,14 @@ def check_test_workspace(ws: dict[str, Any] | None, *, timeout: float = 3.0) -> 
             if not fr["ok"]:
                 fld_ok = False
     svc_ok = True
+    for conn in (w.get("connections") or []):
+        if isinstance(conn, dict) and int(conn.get("port") or 0) > 0:
+            cp = int(conn["port"])
+            ch = "127.0.0.1" if (proto == "local" or host.lower() in ("localhost", "127.0.0.1")) else host
+            ok_c, ms_c, err_c = _tcp_probe(ch, cp, timeout=min(timeout, 2.0))
+            details.append(f"{'OK' if ok_c else 'ERR'} Connection {conn.get('name') or cp} ({ch}:{cp}, {ms_c}ms)" + (f" — {err_c}" if err_c else ""))
+            if not ok_c:
+                svc_ok = False
     for svc in (w.get("services") or []):
         if isinstance(svc, dict) and int(svc.get("port") or 0) > 0:
             sp = int(svc["port"])
@@ -3621,6 +3697,21 @@ add_custom_project_type_db = db.add_custom_project_type
 def get_deployed_capabilities(*args, **kwargs):
     import hub_capabilities as _hcap
     return _hcap.get_deployed_capabilities(*args, **kwargs)
+
+
+def filter_capabilities_for_selection(*args, **kwargs):
+    import hub_capabilities as _hcap
+    return _hcap.filter_capabilities_for_selection(*args, **kwargs)
+
+
+def capability_friendly_label(kind: str, canonical: str) -> str:
+    import hub_capabilities as _hcap
+    return _hcap.friendly_label(kind, canonical)
+
+
+def capability_canonical_name(kind: str, label_or_canonical: str, catalog=None) -> str:
+    import hub_capabilities as _hcap
+    return _hcap.canonical_name(kind, label_or_canonical, catalog=catalog)
 
 
 def list_catalog_assets(*args, **kwargs):

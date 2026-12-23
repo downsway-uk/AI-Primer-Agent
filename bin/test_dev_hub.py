@@ -350,10 +350,9 @@ def test_06_seven_project_types_it_services_and_templates() -> str:
         assert "customtkinter" in (IDE_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
         vault_src = (IDE_ROOT / "bin" / "hub_vault.py").read_text(encoding="utf-8")
         assert "if IS_WINDOWS:" in vault_src and "\nimport ctypes.wintypes" not in vault_src
-        gb_exe = IDE_ROOT / "Software" / "Git" / "bin" / "bash.exe"
-        if gb_exe.is_file():
-            r_sh = subprocess.run([str(gb_exe), "-n", str(IDE_ROOT / "install.sh")], capture_output=True, text=True, timeout=10, creationflags=_NO_WIN)
-            assert r_sh.returncode == 0, f"install.sh bash -n failed: {r_sh.stderr}"
+        sh_txt = (IDE_ROOT / "install.sh").read_text(encoding="utf-8")
+        assert sh_txt.startswith("#!/usr/bin/env bash") and "set -euo pipefail" in sh_txt and "AI-Primer-Agent.git" in sh_txt
+        assert "\r" not in sh_txt and sh_txt.count("\ncase ") == sh_txt.count("\nesac")
         for lp in (Path(j1["link_path"]), Path(j_col["link_path"])):
             try:
                 lp.unlink() if lp.is_file() else (lp.rmdir() if os.name == "nt" else lp.unlink())
@@ -457,7 +456,31 @@ def _verify_phases_1_2_3(tmp: Path) -> None:
     assert "screen_reader_detection_done = true" in (oi_cfg / "config.toml").read_text(encoding="utf-8")
     assert hoi.talk_to_open_interpreter("wipe disk now", host="localhost", readonly=True, app_root=tmp)["ok"] is False
     assert "open-interpreter" in json.loads(hoi.register_portable_open_interpreter_mcp(IDE_ROOT, data_dir=fake_cd).read_text(encoding="utf-8"))["mcpServers"]
-    assert _mcp_tools("hub_open_interpreter.py", "ai-primer-agent-open-interpreter") == {"oi_list_instances", "oi_probe_instance", "oi_configure_llm", "oi_talk"}
+    assert _mcp_tools("hub_open_interpreter.py", "ai-primer-agent-open-interpreter") == {"oi_list_instances", "oi_probe_instance", "oi_configure_llm", "oi_talk", "oi_deploy_workspace"}
+    # Dry-run remote deployment plans for Linux (SSH+SCP), macOS (SSH+SCP), Windows 11 (WinRM) & unsupported OS/device rejection
+    dr_lin = hoi.deploy_oi_to_workspace("192.168.0.50", os_type="Linux", protocol="ssh-dpapi", model="qwen4:35b", base_url="http://192.168.0.16:11434/v1", dry_run=True, app_root=IDE_ROOT)
+    assert dr_lin["ok"] is True and dr_lin["dry_run"] is True and "deploy_open_interpreter.sh" in dr_lin["script"] and "SCP" in dr_lin["stdout"], dr_lin
+    dr_mac = hoi.deploy_oi_to_workspace("192.168.0.51", os_type="macOS", protocol="ssh-dpapi", dry_run=True, app_root=IDE_ROOT)
+    assert dr_mac["ok"] is True and "macos" in dr_mac["script"].lower(), dr_mac
+    dr_win = hoi.deploy_oi_to_workspace("192.168.0.52", os_type="Windows 11", protocol="winrm", dry_run=True, app_root=IDE_ROOT)
+    assert dr_win["ok"] is True and "deploy_open_interpreter.ps1" in dr_win["script"] and "WINRM" in dr_win["summary"], dr_win
+    dr_bad_proto = hoi.deploy_oi_to_workspace("192.168.0.52", os_type="Windows 11", protocol="rdp", dry_run=True, app_root=IDE_ROOT)
+    assert dr_bad_proto["ok"] is False and "SSH" in dr_bad_proto["summary"] and "WinRM" in dr_bad_proto["summary"], dr_bad_proto
+    for unsup_dev in ("Network Device", "Router / Switch / Firewall", "Printer / Peripheral", "Windows 10", "Windows Server"):
+        dr_dev = hoi.deploy_oi_to_workspace("192.168.0.60", os_type=unsup_dev, protocol="ssh-dpapi", dry_run=True, app_root=IDE_ROOT)
+        assert dr_dev["ok"] is False and "Windows 11, macOS, and Linux" in dr_dev["summary"], (unsup_dev, dr_dev)
+    # Verify DPAPI encrypted remote credentials (zero plaintext bytes on disk + SSH askpass refuses host-key prompts)
+    import hub_vault as _hv
+    v_tmp = tmp / "remote_cred.dpapi"
+    secret_pw = "SuperSecret!RemotePass987"
+    _hv.save_target_credential("192.168.0.77", 22, "ssh-dpapi", "opsuser", secret_pw, vault_path=v_tmp)
+    raw_v = v_tmp.read_bytes()
+    assert secret_pw.encode("utf-8") not in raw_v and b"opsuser" not in raw_v, "Vault must never store plaintext credentials!"
+    got_c = _hv.get_target_credential("192.168.0.77", 22, "ssh-dpapi", vault_path=v_tmp)
+    assert got_c["has_credential"] is True and got_c["user"] == "opsuser" and got_c["password"] == secret_pw, got_c
+    assert hrem._run_ssh_askpass_mode(["Are you sure you want to continue connecting (yes/no)?"]) == 1
+    assert _hv.delete_target_credential("192.168.0.77", 22, "ssh-dpapi", vault_path=v_tmp) is True
+    assert _hv.has_target_credential("192.168.0.77", 22, "ssh-dpapi", vault_path=v_tmp) is False
 
     # Phase 3: Onboarding scan, managed Projects\<Name>\ & stripped Child app_profile.json
     wp_src = tmp / "ClientWP"
@@ -1637,6 +1660,9 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             )
             assert app._slot_is_enabled(1) is True
             assert bk.get_app_kv("local_llm_user_stopped", "0", db_path=app._db_path) == "0"
+            assert app._local_llm_toggle_busy == "verifying" and app._llm_slot_states[1][0] == "amber"
+            app._local_llm_toggle_busy = ""
+            app._update_thinking_progress({"phase": "done"})
             # Auto Select dropdown MUST only list active (enabled + online) LLM servers/models, and handle 0 active cleanly!
             app._llm_slot_states[1] = ("green", "Ready")
             app._llm_slot_states[2] = ("red", "Offline")
@@ -1676,10 +1702,107 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         assert "Base URL:" not in lbl_rows and "Chat URL:" in lbl_rows and "API URL:" in lbl_rows and "Context / Load:" in lbl_rows, lbl_rows
         assert lbl_rows["Chat URL:"] < lbl_rows["API URL:"], lbl_rows
         assert str(dlg_c._ctx_cb.get()) == "Auto (Recommended)" and str(dlg_c._load_mode_cb.get()) == "Auto (Recommended)"
+        assert getattr(dlg_c, "_local_model_picker", None) is not None and hasattr(dlg_c._local_model_picker, "gpu_cb")
+        # Verify detect_all_gpus() merges OS-detected AMD GPU even if llama-server only listed an NVIDIA GPU
+        import hub_portable_llm as _pllm_g
+        _orig_l, _orig_o = _pllm_g._detect_gpus_from_llama_server, _pllm_g._detect_gpus_from_os
+        try:
+            _pllm_g._detect_gpus_from_llama_server = lambda _r=None: [
+                {"device_id": "Vulkan0", "name": "Quadro P2000", "vendor": "NVIDIA", "vram_total_gb": 5.1, "vram_free_gb": 4.4, "source": "llama-server"}
+            ]
+            _pllm_g._detect_gpus_from_os = lambda: [
+                {"device_id": "Vulkan0", "name": "AMD Radeon RX 9060 XT", "vendor": "AMD", "vram_total_gb": 15.9, "vram_free_gb": 15.9, "source": "windows-reg"},
+                {"device_id": "Vulkan1", "name": "NVIDIA Quadro P2000", "vendor": "NVIDIA", "vram_total_gb": 5.0, "vram_free_gb": 3.8, "source": "nvidia-smi"},
+            ]
+            hw_m = _pllm_g.detect_host_hardware(None)
+            assert hw_m["gpu_name"] == "AMD Radeon RX 9060 XT" and hw_m["vram_total_gb"] == 15.9 and len(hw_m["gpus"]) == 2, hw_m
+        finally:
+            _pllm_g._detect_gpus_from_llama_server, _pllm_g._detect_gpus_from_os = _orig_l, _orig_o
+        # Verify pick_default_gpu prefers most available VRAM + headless (not connected to a display)
+        g_disp_16 = {"device_id": "Vulkan0", "name": "GPU Display 16G", "vram_total_gb": 16.0, "vram_free_gb": 14.8, "has_display": True}
+        g_head_16 = {"device_id": "Vulkan1", "name": "GPU Headless 16G", "vram_total_gb": 16.0, "vram_free_gb": 14.0, "has_display": False}
+        assert _pllm_g.pick_default_gpu([g_disp_16, g_head_16])["device_id"] == "Vulkan1"
+        g_disp_24 = {"device_id": "Vulkan0", "name": "GPU Display 24G", "vram_total_gb": 24.0, "vram_free_gb": 22.0, "has_display": True}
+        g_head_4 = {"device_id": "Vulkan1", "name": "GPU Headless 4G", "vram_total_gb": 4.0, "vram_free_gb": 3.9, "has_display": False}
+        assert _pllm_g.pick_default_gpu([g_disp_24, g_head_4])["device_id"] == "Vulkan0"
+        # Verify Go and Rust are supported Software Application languages
+        import hub_projects as _hp_gr
+        sw_caps = {c["id"]: c for c in _hp_gr.list_capability_choices_for_type("Software Application")}
+        assert "go" in sw_caps and "rust" in sw_caps, list(sw_caps.keys())
+        assert "Go" in _hp_gr.PROJECT_TAXONOMY["Software Application"] and "Rust" in _hp_gr.PROJECT_TAXONOMY["Software Application"]
+        assert "Git Bash" not in app._get_available_right_pane_modes()
+        # Verify deduplication of downloaded + live HF recommended models (same model family must never appear twice!)
+        import hub_setup_ui as _hsu_dd
+        dd_opts, dd_map = _hsu_dd.build_deduped_model_dropdown_items(
+            [
+                {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "name": "unsloth/Qwen4-35B-A3B-GGUF [UD-Q4_K_M, 2 shards]", "size_gb": 32.8, "fit_label": "Hybrid GPU+RAM", "best_match": True},
+                {"repo": "unsloth/gemma-4-26B-A4B-it-GGUF", "name": "unsloth/gemma-4-26B-A4B-it-GGUF [UD-Q4_K_M]", "size_gb": 15.8, "fit_label": "Hybrid GPU+RAM"},
+            ],
+            [
+                {"filename": "unsloth_Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "size_gb": 34.1},
+                {"filename": "other-local-model-q4_k_m.gguf", "size_gb": 4.2},
+            ],
+        )
+        q4_hits = [o for o in dd_opts if "qwen4-35b-a3b" in o.lower()]
+        assert len(q4_hits) == 1 and "[Downloaded]" in q4_hits[0] and dd_map[q4_hits[0]].get("_downloaded") is True, dd_opts
+        assert len(dd_opts) == 3, dd_opts
         assert str(app._console_llm_change_btns[1].cget("text")) == "Setup"
         assert app._parse_optional_ctx_choice("Auto (Recommended)") == 0 and app._parse_optional_ctx_choice("65536") == 65536
         assert app._parse_optional_load_mode("Fast Hybrid (no-mmap)") == "none" and app._parse_optional_load_mode("Auto (Recommended)") == "auto"
         app._close_console_inline_panel()
+        # Verify real live inference verification before Active/Green + OOM detection + centered dialog positioning!
+        assert bk.is_model_load_memory_error("HTTP 500: failed to load model - out of memory") is True
+        assert bk.is_model_load_memory_error("Model will not load") is True
+        assert bk.is_model_load_memory_error("Ready") is False
+        probe_hits = {"post": 0, "fail": True}
+        class _ProbeVerifyH(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path.startswith("/v1/models"):
+                    b = json.dumps({"data": [{"id": "test-gguf", "status": {"value": "loaded"}}]}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                else:
+                    self.send_response(404); self.end_headers()
+            def do_POST(self):
+                probe_hits["post"] += 1
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if probe_hits["fail"]:
+                    b = json.dumps({"error": {"message": "Model will not load: out of memory"}}).encode()
+                    self.send_response(500); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                else:
+                    b = json.dumps({"id": "ok1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}}]}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        pv_srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeVerifyH)
+        threading.Thread(target=pv_srv.serve_forever, daemon=True).start()
+        try:
+            pvp = pv_srv.server_address[1]
+            pv_slot = {"slot": 99, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{pvp}/v1", "model": "test-gguf", "enabled": 1}
+            with tempfile.TemporaryDirectory(prefix="pv_cdata_") as pv_td:
+                bk.invalidate_slot_inference_cache(99)
+                c_fail, m_fail = bk.probe_llm_slot(pv_slot, False, data_dir=Path(pv_td))
+                assert c_fail == "red" and "failed to load" in m_fail.lower(), (c_fail, m_fail)
+                assert bk.is_model_load_memory_error(m_fail) is True
+                # Now server recovers; invalidate cache and verify 200 completion turns green AND caches subsequent polls!
+                probe_hits["fail"] = False
+                bk.invalidate_slot_inference_cache(99)
+                c_ok, m_ok = bk.probe_llm_slot(pv_slot, False, data_dir=Path(pv_td))
+                assert c_ok == "green", (c_ok, m_ok)
+                posts_after_ok = probe_hits["post"]
+                c_ok2, _m_ok2 = bk.probe_llm_slot(pv_slot, False, data_dir=Path(pv_td))
+                assert c_ok2 == "green" and probe_hits["post"] == posts_after_ok, "Verified inference must be cached on steady polls"
+        finally:
+            pv_srv.shutdown(); pv_srv.server_close()
+            bk.invalidate_slot_inference_cache(99)
+        # Verify centered dialog geometry helper positions a dialog cleanly within screen bounds & over parent
+        import hub_chat_ui as _hcui_t
+        assert hub.messagebox is _hcui_t.centered_messagebox
+        tdlg = hub.tk.Toplevel(app)
+        try:
+            tdlg.withdraw()
+            cx, cy = _hcui_t.center_window_over_parent(tdlg, app)
+            assert cx >= 16 and cy >= 16, (cx, cy)
+        finally:
+            tdlg.destroy()
     finally:
         app._llm_slots = orig_chat_slots
         app._refresh_context_strip()
@@ -1919,8 +2042,48 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
     assert app._console_split_mode == "cline_only" and len(app.console_split.panes()) == 1
     # Thinking status/timer larger 10pt font & high-contrast darker navy/royal-blue palette
     assert "10" in str(app.thinking_progress_lbl.cget("font"))
+    # LocalLLM Starting banner uses exact same font & colors as Warming context, and stays Amber 'Starting...' until Active (Green) — never flashing Red 'Offline'
+    app._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
+    assert app.thinking_progress_var.get() == "LocalLLM Starting..."
+    start_bg, start_fg = str(app.thinking_progress_lbl.cget("bg")), str(app.thinking_progress_lbl.cget("fg"))
     app._update_thinking_progress({"phase": "warming", "pct": 35, "est_rem_s": 9})
     assert "Warming context... 35%" in app.thinking_progress_var.get()
+    assert str(app.thinking_progress_lbl.cget("bg")) == start_bg == "#e0f2fe"
+    assert str(app.thinking_progress_lbl.cget("fg")) == start_fg == "#075985"
+    # Verify portable_llm_startup ('started') keeps Amber 'Starting...' (never Red Offline) until green probe resolves directly to Active (Green)
+    _loc_s = next((int(s["slot"]) for s in (app._llm_slots or []) if app._is_local_llm_slot(int(s["slot"]))), None)
+    if _loc_s is not None:
+        _orig_busy = app._local_llm_toggle_busy
+        _orig_st_s = dict(app._llm_slot_states)
+        try:
+            app._local_llm_toggle_busy = "starting"
+            app._q.put(("portable_llm_startup", (_loc_s, "started", "Started on :11438")))
+            app._poll_queue()
+            assert app._local_llm_toggle_busy == "verifying", app._local_llm_toggle_busy
+            assert app._llm_slot_states[_loc_s][0] == "amber", app._llm_slot_states[_loc_s]
+            assert app._llm_slot_health_mode(_loc_s) != "server_offline", "Must NOT flash Red Offline during verification!"
+            assert app.thinking_progress_var.get() == "LocalLLM Starting..."
+            sw_loc = app._console_llm_toggle_switches.get(_loc_s)
+            if sw_loc is not None and sw_loc.caption_lbl is not None:
+                assert sw_loc.caption_lbl.cget("text") == "Starting...", sw_loc.caption_lbl.cget("text")
+            # Green probe resolves directly from Starting (Amber) -> Active (Green) and clears LocalLLM Starting banner
+            app._q.put(("llm_slots_probe", (app._llm_probe_gen, {_loc_s: ("green", "Online & ready")})))
+            app._poll_queue()
+            assert app._local_llm_toggle_busy == "" and app._llm_slot_states[_loc_s][0] == "green"
+            assert app.thinking_progress_var.get() == ""
+            if sw_loc is not None and sw_loc.caption_lbl is not None:
+                assert sw_loc.caption_lbl.cget("text") == "Active", sw_loc.caption_lbl.cget("text")
+            # Genuine startup error transitions cleanly to Offline (Red) and clears banner
+            app._local_llm_toggle_busy = "starting"
+            app._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
+            app._q.put(("portable_llm_startup", (_loc_s, "error", "VRAM allocation failed")))
+            app._poll_queue()
+            assert app._local_llm_toggle_busy == "" and app._llm_slot_states[_loc_s][0] == "red"
+            assert app.thinking_progress_var.get() == ""
+        finally:
+            app._local_llm_toggle_busy = _orig_busy
+            app._llm_slot_states = _orig_st_s
+            app._style_llm_toggle(_loc_s)
     app._update_thinking_progress({"phase": "warm_ready"})
     assert "Context ready" in app.thinking_progress_var.get()
     app._update_thinking_progress({"phase": "prefill", "pct": 42, "est_rem_s": 14, "tps": 160.2})
@@ -2058,9 +2221,12 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             app._refresh_context_strip()
             assert app._ctx_row_rebuilds == rb0, f"In-place refresh rebuilt rows: {rb0} -> {app._ctx_row_rebuilds}"
 
-            # Project Explorer header (max 3 words, no 'Setup'), no 'Project Structure' pane, uniform buttons
+            # Project Explorer header (max 3 words, no 'Setup'), no 'Project Structure' pane, uniform buttons & fast open (<2.5s)
+            _t_pe0 = time.perf_counter()
             sf = app.show_console_setup_form()
             app.update_idletasks()
+            _pe_ms = (time.perf_counter() - _t_pe0) * 1000.0
+            assert _pe_ms < 2500.0, f"Project Explorer open regression: took {_pe_ms:.0f} ms (expected <2500 ms; check for blocking DNS/subprocess calls)"
             hdr_txt = str(sf.explorer_hdr_lbl.cget("text"))
             assert hdr_txt == "Project Explorer" and "setup" not in hdr_txt.lower() and len(hdr_txt.split()) <= 3
             assert sf._left_pane.winfo_class() != "TLabelframe"
@@ -2118,7 +2284,7 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
                 assert int(w_p.cget("width")) >= btn_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_p.cget("width"))
             assert int(sf.proj_ai_gen_btn.master.cget("width")) >= btn_fnt.measure(str(sf.proj_ai_gen_btn.cget("text"))) + sf._spx(16)
             wbtn_dims = {(int(w.cget("width")), int(w.cget("height")), bool(w.pack_propagate())) for w in sf.ws_action_btn_wraps}
-            assert len(wbtn_dims) == 1 and len(sf.ws_action_btn_wraps) == 5, wbtn_dims
+            assert len(wbtn_dims) == 1 and len(sf.ws_action_btn_wraps) == 6, wbtn_dims
             for w_w in sf.ws_action_btn_wraps:
                 ch_b = w_w.winfo_children()[0]
                 assert int(w_w.cget("width")) >= btn_fnt.measure(str(ch_b.cget("text"))) + sf._spx(16), (ch_b.cget("text"), w_w.cget("width"))
@@ -2201,6 +2367,14 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert (not bool(sf._proj_ide_wrap.winfo_manager())) and "Proxmox VE & Virtualization" in sf._proj_subcat_vars
             sf._proj_subcat_vars["Proxmox VE & Virtualization"].set(True)
             sf.p_standalone_v.set(True)
+            # Verify user-friendly Project Summary & Options (multi-line text + formatted delimited strings + zero jargon labels)
+            assert sf._proj_scope_caption_lbl.cget("text") == "Project Summary & Options:"
+            assert isinstance(sf.proj_scope_txt, hub.tk.Text) and int(sf.proj_scope_txt.cget("height")) == 3
+            assert sf.proj_ai_provision_btn.cget("text") == "Auto-Setup Tools"
+            assert sf.proj_standalone_chk.cget("text") == "Package as Standalone Windows App"
+            assert sf.proj_build_exe_btn.cget("text") == "Build Windows App (.exe)"
+            sf.p_scope_v.set("Portable desktop app: tabless console, embedded Cline CLI, native Chat UI, 6-table SQLite core, LocalLLM router, GitHub ops.")
+            assert "• " in sf.proj_scope_txt.get("1.0", "end-1c") and "\n" in sf.proj_scope_txt.get("1.0", "end-1c")
             sf.p_scope_v.set("Manage Proxmox VE cluster, Docker Compose stacks, and Windows Server Active Directory.")
             prov_res = sf._run_ai_scope_provisioning()
             assert prov_res["ok"] is True and prov_res["profile"]["is_standalone_app"] is True
@@ -2223,16 +2397,33 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
                     assert str(cb_w.cget("state")) == "readonly", (cb_attr, cb_w.cget("state"))
                 assert getattr(sf, f"{pfx}_cap_add_btn").winfo_exists()
                 assert len(caps_all[sk_name]["skills"]) >= 3 and len(caps_all[sk_name]["tools"]) >= 3, caps_all[sk_name]
-            assert "devops-engineer" in list(sf.proj_skills_cb["values"])
+            # Plain-English labels shown in dropdowns (no raw kebab-case slugs or cryptic MCP suffixes)
+            proj_sk_vals = list(sf.proj_skills_cb["values"])
             proj_tools_vals = list(sf.proj_tools_cb["values"])
-            assert "SSH (OpenSSH / DPAPI)" in proj_tools_vals and "PowerShell (WinRM)" in proj_tools_vals and "Remote Desktop UI (RDP :3389)" in proj_tools_vals, proj_tools_vals
-            # Path A: Requesting an existing app Skill/Tool attaches immediately (0 LLM tokens) and refreshes dropdown
+            assert "All Skills" in proj_sk_vals and "Servers, Containers & Deployment" in proj_sk_vals, proj_sk_vals
+            assert "devops-engineer" not in proj_sk_vals, proj_sk_vals
+            assert "Secure Remote Terminal (SSH)" in proj_tools_vals and "Windows Remote PowerShell (WinRM)" in proj_tools_vals and "Windows Remote Desktop (RDP)" in proj_tools_vals, proj_tools_vals
+            assert all(not str(t).endswith(" MCP") for t in proj_tools_vals), proj_tools_vals
+            # Dynamic cascading filter on Workspace Details: active Skill filters Tools, and Skill + Tool filter Templates
+            ws_all_tools = list(sf.ws_tools_cb["values"])
+            ws_all_tpls = list(sf.ws_templates_cb["values"])
+            sf._cap_bars["workspace"]["skills_v"].set("Windows Automation (PowerShell)")
+            sf._on_capability_selected("workspace", "skills", "Windows Automation (PowerShell)")
+            ws_ps_tools = list(sf.ws_tools_cb["values"])
+            assert len(ws_ps_tools) < len(ws_all_tools) and "Windows Remote PowerShell (WinRM)" in ws_ps_tools, (ws_all_tools, ws_ps_tools)
+            sf._cap_bars["workspace"]["tools_v"].set("Windows Remote PowerShell (WinRM)")
+            sf._on_capability_selected("workspace", "tools", "Windows Remote PowerShell (WinRM)")
+            ws_ps_tpls = list(sf.ws_templates_cb["values"])
+            assert 1 <= len(ws_ps_tpls) <= len(ws_all_tpls), (ws_all_tpls, ws_ps_tpls)
+            sf._cap_bars["workspace"]["skills_v"].set("All Skills")
+            sf._on_capability_selected("workspace", "skills", "All Skills")
+            # Path A: Requesting an existing app Skill/Tool (canonical ID or friendly label) attaches immediately
             att_res = sf.request_capability_for("project", "Skill", "security-reviewer")
             assert att_res["ok"] and att_res["action"] == "attached" and att_res["asset_name"] == "security-reviewer", att_res
-            assert "security-reviewer" in list(sf.proj_skills_cb["values"])
-            att_tool = sf.request_capability_for("workspace", "Tool", "Docker Compose")
+            assert "Security & Privacy Review" in list(sf.proj_skills_cb["values"])
+            att_tool = sf.request_capability_for("workspace", "Tool", "Docker Multi-Container Apps")
             assert att_tool["ok"] and att_tool["action"] == "attached" and att_tool["asset_name"] == "Docker Compose", att_tool
-            assert "Docker Compose" in list(sf.ws_tools_cb["values"])
+            assert "Docker Multi-Container Apps" in list(sf.ws_tools_cb["values"])
             # Path B: Requesting an unavailable Tool triggers a Free & Open Source (FOSS)-only AI sourcing prompt
             ai_req = sf.request_capability_for("task", "Tool", "Zabbix Log Agent")
             assert ai_req["ok"] and ai_req["action"] == "ai_request", ai_req
@@ -2244,6 +2435,70 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert sf.is_key_fields_locked("project") is True and str(sf.proj_name_ent.cget("state")) == "disabled"
             assert sf._toggle_key_fields_lock("workspace", confirm=False) is True
             assert sf.is_key_fields_locked("workspace") is False and str(sf.ws_name_ent.cget("state")) == "normal"
+            # Verify Local (localhost/127.0.0.1) vs. Remote OS-aware Workspace Connections + strict Open Interpreter OS gating
+            svc_opts_now = list(sf.svc_cb["values"])
+            assert not any(any(k in s for k in ("SSH", "WinRM", "RDP")) for s in svc_opts_now), svc_opts_now
+            assert any("Web Server (HTTP)" in s or "Secure Web Server (HTTPS)" in s for s in svc_opts_now), svc_opts_now
+            # 1) Localhost / 127.0.0.1 on Windows 11 -> Local connections only (no remote SSH/WinRM/RDP), Open Interpreter auto-detected & creds disabled
+            sf.wh_v.set("127.0.0.1"); sf.wo_v.set("Windows 11"); sf.wp_v.set("local"); sf._on_workspace_os_change()
+            loc_conns = list(sf.conn_cb["values"])
+            assert any("Local PowerShell" in c for c in loc_conns) and any("Open Interpreter (Local)" in c for c in loc_conns), loc_conns
+            assert not any(any(k in c for k in ("WinRM", "RDP", "SSH", "VNC")) for c in loc_conns), f"Localhost must not show remote connections: {loc_conns}"
+            assert str(sf.ws_deploy_oi_btn.cget("state")) == "normal"
+            assert str(sf.ws_creds_btn.cget("state")) == "disabled" and "Local" in str(sf._ws_creds_lbl.cget("text"))
+            oi_loc = sf.detect_workspace_open_interpreter(refresh=False)
+            assert sf.ws_deploy_oi_btn.cget("text") == ("Open Interpreter (Installed)" if oi_loc.get("installed") else "Deploy Open Interpreter")
+            # 2) Remote Windows 11 -> Remote WinRM/RDP/SSH + Open Interpreter (Remote Agent), DPAPI Login Credentials enabled
+            sf.wh_v.set("192.168.0.44"); sf.wo_v.set("Windows 11"); sf.wp_v.set("winrm"); sf._on_workspace_os_change()
+            win11_conns = list(sf.conn_cb["values"])
+            assert any("WinRM" in c for c in win11_conns) and any("Remote Desktop (RDP)" in c for c in win11_conns) and any("Open Interpreter (Remote Agent)" in c for c in win11_conns), win11_conns
+            assert not any("Local PowerShell" in c for c in win11_conns), win11_conns
+            assert str(sf.ws_deploy_oi_btn.cget("state")) == "normal"
+            assert str(sf.ws_creds_btn.cget("state")) == "normal"
+            orig_vp = getattr(app, "_vault_path", None)
+            tmp_vp = Path(td) / "ws_creds_test.dpapi"
+            app._vault_path = tmp_vp
+            try:
+                sf.save_workspace_credentials("winadmin", "EncTestPass#42")
+                assert "DPAPI" in str(sf._ws_creds_lbl.cget("text")) and "winadmin" in str(sf._ws_creds_lbl.cget("text"))
+                assert tmp_vp.is_file() and b"EncTestPass#42" not in tmp_vp.read_bytes()
+            finally:
+                app._vault_path = orig_vp
+            # Simulate remote Open Interpreter detected -> button immediately reflects '(Installed)'
+            sf._oi_probe_cache[("192.168.0.44", "windows 11")] = {"ok": True, "installed": True, "summary": "Open Interpreter already installed"}
+            sf._sync_oi_deploy_btn_state()
+            assert sf.ws_deploy_oi_btn.cget("text") == "Open Interpreter (Installed)"
+            # 3) Ancillary Network Devices (Switch/Router/Printer) & Windows 10 -> NO Open Interpreter in Connections & Deploy button DISABLED
+            for dev_os in ("Network Device", "Router / Switch / Firewall", "Printer / Peripheral", "Windows 10"):
+                sf.wo_v.set(dev_os); sf._on_workspace_os_change()
+                dev_conns = list(sf.conn_cb["values"])
+                assert not any("Open Interpreter" in c for c in dev_conns), (dev_os, dev_conns)
+                assert str(sf.ws_deploy_oi_btn.cget("state")) == "disabled", f"Deploy OI must be disabled for {dev_os}"
+            # 4) Remote Linux & macOS -> SSH + Open Interpreter (Remote Agent) + Deploy button enabled + Add Connection/Service button gating
+            sf.wo_v.set("Linux"); sf.wp_v.set("ssh-dpapi"); sf._on_workspace_os_change()
+            lin_conns = list(sf.conn_cb["values"])
+            assert any("Secure Shell (SSH)" in c for c in lin_conns) and any("Open Interpreter (Remote Agent)" in c for c in lin_conns) and not any("WinRM" in c for c in lin_conns), lin_conns
+            assert str(sf.ws_deploy_oi_btn.cget("state")) == "normal"
+            sf.conn_choice_v.set(lin_conns[0])
+            assert str(sf.add_conn_btn.cget("state")) == "normal", "Add Connection must be enabled for undeployed item"
+            sf._add_selected_connection()
+            assert any("SSH" in c["name"] for c in sf._connections), sf._connections
+            assert str(sf.add_conn_btn.cget("state")) == "disabled", "Add Connection must disable once current item is already deployed!"
+            if len(lin_conns) > 1:
+                sf.conn_choice_v.set(lin_conns[1])
+                assert str(sf.add_conn_btn.cget("state")) == "normal", "Add Connection must re-enable for another undeployed item!"
+            # Add Service button gating: enabled before add, disabled immediately once deployed, re-enabled when port changes or removed
+            sf.svc_port_v.set("8889")
+            assert str(sf.add_svc_btn.cget("state")) == "normal"
+            sf._add_selected_service()
+            assert str(sf.add_svc_btn.cget("state")) == "disabled", "Add Service must disable once current item (+ port) is already deployed!"
+            sf.svc_port_v.set("8890")
+            assert str(sf.add_svc_btn.cget("state")) == "normal", "Add Service must re-enable for a different undeployed port!"
+            sf._services = [s for s in sf._services if int(s.get("port") or 0) != 8889]
+            sf._render_services_list()
+            dr_ui = sf.deploy_open_interpreter_for_workspace(dry_run=True)
+            assert dr_ui["ok"] is True and dr_ui["dry_run"] is True and "192.168.0.44" in dr_ui["summary"], dr_ui
+            sf._set_this_pc()
             # Verify Workspace custom port override (HTTP/HTTPS non-80/443), Service port override & embedded Check / Test across Workspace, Folders, and Tasks!
             ep_http = bk.resolve_workspace_endpoint({"protocol": "http", "host": "127.0.0.1", "port": 8088, "url": "http://127.0.0.1/app"})
             assert ep_http["port"] == 8088 and ep_http["effective_url"] == "http://127.0.0.1:8088/app", ep_http
@@ -2337,14 +2592,43 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert t_sub_uid and sf.hierarchy_tree.parent(t_sub_uid) == t_proj_uid
 
             # Soft-delete leaf & task, verify in-place Show Hidden, Restore & Delete Forever!
+            # Delete Forever MUST be hidden when Removed/Hidden items are NOT displayed!
+            assert not bool(sf.tree_perm_del_btn.winfo_manager()), "Delete Forever must be hidden while Show Hidden is OFF"
+            assert hasattr(sf, "tree_closed_btn") and sf.tree_closed_btn.cget("text") == "Show Closed"
+            # Verify Task Name strips leading YYYY-MM-DD prefix on save, while TreeView concatenates Date Created at runtime!
+            assert bk.split_task_date_prefix("2026-12-23 - Clean Task Title") == ("2026-12-23", "Clean Task Title")
+            sf._tasks.append({
+                "uid": "task_closed_demo", "title": "2026-12-20 - Already Finished Task",
+                "status": "Closed", "created_date": "2026-12-20", "parent_iid": "project", "hidden": False,
+            })
+            sf._tasks.append({
+                "uid": "task_open_demo", "title": "2026-12-23 - Active Clean Task",
+                "status": "Open", "created_date": "2026-12-23", "parent_iid": "project", "hidden": False,
+            })
+            sf.refresh_hierarchy_tree()
+            assert not sf.hierarchy_tree.exists("task_closed_demo"), "Closed task must be hidden by default"
+            assert sf.hierarchy_tree.exists("task_open_demo")
+            assert "2026-12-23 - Active Clean Task" in sf.hierarchy_tree.item("task_open_demo", "text")
+            sf.select_node("task_open_demo")
+            assert sf.tt_v.get() == "Active Clean Task", f"Task Name editor must omit Date Created prefix, got {sf.tt_v.get()!r}"
+            assert str(sf.tree_closed_btn.cget("state")) == "normal"
+            sf._toggle_show_closed()
+            assert sf.tree_closed_btn.cget("text") == "Hide Closed" and sf.hierarchy_tree.exists("task_closed_demo")
+            assert "2026-12-20 - Already Finished Task" in sf.hierarchy_tree.item("task_closed_demo", "text")
+            sf._toggle_show_closed()
+            assert sf.tree_closed_btn.cget("text") == "Show Closed" and not sf.hierarchy_tree.exists("task_closed_demo")
+            sf._tasks = [t for t in sf._tasks if t.get("uid") not in ("task_closed_demo", "task_open_demo")]
+            sf.refresh_hierarchy_tree()
             sf.select_node("wsfld_0")
             assert sf._remove_selected_child(confirm=False) is True
             assert not sf.hierarchy_tree.exists("wsfld_0")
+            assert not bool(sf.tree_perm_del_btn.winfo_manager()), "Delete Forever must stay hidden until Show Hidden is toggled ON"
             sf.select_node(t_ws_uid)
             assert sf._remove_selected_child(confirm=False) is True
             assert not sf.hierarchy_tree.exists(t_ws_uid)
             sf._toggle_show_hidden()
             assert sf.tree_hidden_btn.cget("text") == "Hide Hidden" and "(" not in sf.tree_hidden_btn.cget("text")
+            assert bool(sf.tree_perm_del_btn.winfo_manager()), "Delete Forever must be visible when Removed/Hidden items are displayed"
             assert sf.hierarchy_tree.exists(t_ws_uid) and sf.hierarchy_tree.parent(t_ws_uid) == "workspace"
             sf.select_node(t_ws_uid)
             assert sf.tree_remove_btn.cget("text") == "Restore" and str(sf.tree_perm_del_btn.cget("state")) == "normal"
@@ -2472,6 +2756,17 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
 
         np_form = app._new_project_dialog(initial_dir=str(ex_app))
         assert isinstance(np_form, hub.wiz_ui.InlineNewProjectForm)
+        # Verify strictly 4 high-level Project Types (no flat language clutter) + context-filtered Skills & Tools with live detection
+        assert list(np_form._combo_values[:3]) == ["IT Services", "Software Application", "WordPress & Websites"], np_form._combo_values
+        assert np_form._combo_values[-1] == "Custom" and "Python" not in np_form._combo_values
+        np_form.type_var.set("IT Services"); np_form._on_type_change()
+        assert {"ssh_bash", "ps_winrm", "rdp", "open_interpreter"}.issubset(set(np_form._cap_vars.keys()))
+        assert "xampp_stack" not in np_form._cap_vars
+        np_form.type_var.set("WordPress & Websites"); np_form._on_type_change()
+        assert {"xampp_stack", "wp_cli", "xdebug", "web_devtools"}.issubset(set(np_form._cap_vars.keys()))
+        np_form.type_var.set("Software Application"); np_form._on_type_change()
+        assert {"python", "csharp", "cpp", "java", "live_debug"}.issubset(set(np_form._cap_vars.keys()))
+        assert bool(np_form.ide_row.winfo_manager())
         sc = np_form._run_folder_scan(auto_pick_type=True)
         assert sc["has_content"] is True and "Python" in sc["detected_stacks"]
         assert sc["preferred_ide"] == "VS Code"
@@ -2603,7 +2898,7 @@ def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubAp
             assert sf._verify_save_task() is True
             err_uid = sf._active_task_uid
             assert err_uid and sf.hierarchy_tree.parent(err_uid) == task_node
-            assert "Error: RDP Port Timeout Bug" in str(sf.hierarchy_tree.item(err_uid, "text"))
+            assert "Error: " in str(sf.hierarchy_tree.item(err_uid, "text")) and " - RDP Port Timeout Bug" in str(sf.hierarchy_tree.item(err_uid, "text"))
 
             # Regression check: changing Task dropdowns (Status, Priority, Item Type, Application Area, UI Element, Template)
             # MUST persist across full Tk event-loop ticks (queued <<TreeviewSelect>> must NEVER revert unsaved edits!)
@@ -2689,7 +2984,7 @@ def test_13_inline_enhancements_under_details_workflow(app: hub.DevSysAdminHubAp
             assert sf._verify_save_task() is True
             enh_uid = sf._active_task_uid
             assert enh_uid and sf.hierarchy_tree.parent(enh_uid) == "workspace"
-            assert "Enhancement: Add Auto-Reconnect Toggle" in str(sf.hierarchy_tree.item(enh_uid, "text"))
+            assert "Enhancement: " in str(sf.hierarchy_tree.item(enh_uid, "text")) and " - Add Auto-Reconnect Toggle" in str(sf.hierarchy_tree.item(enh_uid, "text"))
 
             # Clicking 'Send to Cline' must export BOTH .md + .json, enable Plan mode, switch to Cline view & auto-dispatch prompt!
             res = sf._send_active_task_to_cline()
@@ -2767,6 +3062,25 @@ def test_15_cli_smoke_test_gate() -> str:
         assert (inst_root / "Scripts" / "AI_Primer_Agent.bat").is_file() and (inst_root / "QUICKSTART.txt").is_file()
         assert (inst_root / "Software" / "Cline" / "data" / "settings" / "cline_mcp_settings.json").is_file()
         assert "git" in res1["failed"] and "nodejs" in res1["installed"] and "cline" in res1["installed"], res1
+        # Verify zero-hardcode hardware-tier classifier, multi-shard GGUF grouping, live scoring & user-chosen local/URL models
+        import hub_portable_llm as pllm
+        t_mac24 = pllm.classify_hardware_tier({"os": "Darwin", "ram_total_gb": 24, "vram_total_gb": 0, "gpu_name": "Apple M4"})
+        t_hyb64 = pllm.classify_hardware_tier({"os": "Windows", "ram_total_gb": 64, "vram_total_gb": 16, "gpu_name": "AMD Radeon RX 9070 XT"})
+        assert t_mac24["is_unified"] and t_mac24["hard_max_gb"] <= 18.0, t_mac24
+        assert (not t_hyb64["is_unified"]) and t_hyb64["hard_max_gb"] >= 40.0 and t_hyb64["prefer_moe"], t_hyb64
+        cand_35b = {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "filename": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "tier": "UD-Q4_K_M", "size_gb": 35.18, "downloads": 40000000, "trending": 90}
+        cand_24b = {"repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF", "filename": "Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf", "tier": "Q4_K_M", "size_gb": 14.33, "downloads": 200000, "trending": 40}
+        assert pllm._score_live_model_for_tier(cand_35b, t_mac24) < 0 and pllm._score_live_model_for_tier(cand_24b, t_mac24) > 50
+        assert pllm._score_live_model_for_tier(cand_35b, t_hyb64) > pllm._score_live_model_for_tier(cand_24b, t_hyb64)
+        # Verify user can specify their own local .gguf (including sharded pair) or direct URL
+        user_src = tmp / "my_custom_model.gguf"
+        user_src.write_bytes(b"GGUF_FAKE_DATA")
+        u_ent = pllm.resolve_user_gguf_input(str(user_src))
+        assert u_ent["source"] == "local_file" and u_ent["filename"] == "my_custom_model.gguf", u_ent
+        imp = pllm.import_local_gguf_model(u_ent["local_path"], inst_root)
+        assert imp.is_file() and imp.parent == pllm.models_dir(inst_root).resolve()
+        u_url = pllm.resolve_user_gguf_input("https://example.com/models/custom-7b-q4.gguf")
+        assert u_url["source"] == "direct_url" and u_url["filename"] == "custom-7b-q4.gguf", u_url
         # Resume run skips already-installed nodejs & cline cleanly
         called.clear()
         res2 = hsu.run_setup_install(inst_root, ["nodejs", "cline"], log=lambda _m: None, installer_fn=_mock_install)

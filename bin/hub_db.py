@@ -306,6 +306,63 @@ def list_lookup_categories(db_path: Path | None = None) -> list[str]:
     return sorted({c for c, *_ in DEFAULT_LOOKUP_VALUES})
 
 
+_TASK_DATE_PREFIX_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})(?:\s*[-–—:]\s*|\s+)(.+?)\s*$")
+
+
+def split_task_date_prefix(raw_title: str) -> tuple[str, str]:
+    """Strip a leading 'YYYY-MM-DD - ' date prefix from a Task Name, returning (extracted_date, clean_title)."""
+    s = str(raw_title or "").strip()
+    if not s:
+        return "", ""
+    m = _TASK_DATE_PREFIX_RE.match(s)
+    if m and m.group(2).strip():
+        return m.group(1).strip(), m.group(2).strip()
+    return "", s
+
+
+def _clean_task_titles_in_conn(con: sqlite3.Connection) -> int:
+    """Idempotently remove baked-in leading YYYY-MM-DD date prefixes from tasks.title (preserving date in created_date)."""
+    changed = 0
+    try:
+        rows = con.execute("SELECT id, title, created_date FROM tasks WHERE title LIKE '20__-__-__%'").fetchall()
+        for r in rows:
+            pdate, clean = split_task_date_prefix(str(r["title"] or ""))
+            if not pdate or clean == str(r["title"] or "").strip():
+                continue
+            cur_cd = str(r["created_date"] or "").strip()[:10]
+            new_cd = pdate if (not cur_cd or pdate < cur_cd) else cur_cd
+            con.execute(
+                "UPDATE tasks SET title = ?, created_date = ? WHERE id = ?",
+                (clean, new_cd, int(r["id"])),
+            )
+            changed += 1
+    except Exception:
+        pass
+    try:
+        erows = con.execute("SELECT id, title, created_at FROM enhancements WHERE title LIKE '20__-__-__%'").fetchall()
+        for r in erows:
+            pdate, clean = split_task_date_prefix(str(r["title"] or ""))
+            if not pdate or clean == str(r["title"] or "").strip():
+                continue
+            cur_ca = str(r["created_at"] or "").strip()
+            new_ca = pdate if (not cur_ca) else cur_ca
+            con.execute(
+                "UPDATE enhancements SET title = ?, created_at = ? WHERE id = ?",
+                (clean, new_ca, int(r["id"])),
+            )
+            changed += 1
+    except Exception:
+        pass
+    return changed
+
+
+def clean_task_titles_db(db_path: Path | None = None) -> int:
+    """Clean leading YYYY-MM-DD date prefixes from stored Task / Enhancement titles in SQLite."""
+    p = db_path or default_db_path()
+    with _connect(p) as con:
+        return _clean_task_titles_in_conn(con)
+
+
 def init_db(db_path: Path | None = None) -> Path:
     """Create or migrate hub.db to the clean 6-table Core schema and return the database Path."""
     import hub_db_v3 as _v3
@@ -315,6 +372,7 @@ def init_db(db_path: Path | None = None) -> Path:
     with _connect(p) as con:
         audit = get_audit_context()
         migrated = _v3.init_v3_db(con, audit)
+        _clean_task_titles_in_conn(con)
     if migrated:
         try:
             con_v = sqlite3.connect(str(p), timeout=5.0)
@@ -817,9 +875,9 @@ def upsert_task(
                     str(schedule_time or "").strip(),
                     str(app_area or "").strip(),
                     str(ui_element or "").strip(),
-                    (title or Path(td).name or "Task").strip(),
+                    (split_task_date_prefix(title or Path(td).name or "Task")[1] or "Task").strip(),
                     platform or proj_rec.get("platform", ""),
-                    created_date or today,
+                    created_date or split_task_date_prefix(title or Path(td).name)[0] or today,
                     vault.redact_secrets(description),
                     target_date or "", act_val,
                     st_val,
@@ -874,7 +932,7 @@ def upsert_task(
                     (str(schedule_time).strip() if schedule_time is not None else None),
                     (str(app_area).strip() if app_area is not None else None),
                     (str(ui_element).strip() if ui_element is not None else None),
-                    (title or cur["title"]).strip(), platform, platform,
+                    (split_task_date_prefix(title or cur["title"])[1] or cur["title"]).strip(), platform, platform,
                     description, vault.redact_secrets(description),
                     target_date, eff_act, status, brag,
                     vault.redact_secrets(comments) if comments is not None else None,
@@ -955,6 +1013,8 @@ def update_task_fields(task_id: int, fields: dict, db_path: Path | None = None) 
                 v = json.dumps(fields[k]) if isinstance(fields[k], (dict, list)) else str(fields[k] or "{}")
             else:
                 raw = str(fields[k] or "").strip()
+                if k == "title":
+                    raw = split_task_date_prefix(raw)[1] or raw
                 v = vault.redact_secrets(raw) if k in (
                     "description", "comments", "action_description",
                     "command_issued", "response_text", "verification_notes",

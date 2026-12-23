@@ -1,0 +1,9 @@
+{
+  "title": "Live LLM Readiness, Centered Dialogs, Shared LocalLLM Picker & OOM Recovery",
+  "item_type": "Enhancement Request",
+  "status": "Completed",
+  "priority": "High",
+  "created_at": "2026-12-23",
+  "closed_at": "2026-12-23",
+  "summary": "Enforced cached live 1-token inference verification before marking any LLM Active/Green, centered all error/info/warning/confirmation dialogs over the main app window, embedded the reusable hardware-matched LocalLLMModelPickerFrame into Console LLM Setup, and added centered OOM/model-load recovery."
+}

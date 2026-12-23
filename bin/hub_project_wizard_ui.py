@@ -744,9 +744,9 @@ class InlineOpenCreateProjectForm(ttk.Frame):
 
 
 class InlineNewProjectForm(ttk.Frame):
-    """Streamlined 1-screen New Project / New Application onboarding form (pre-scan + Cline Plan mode)."""
+    """Streamlined 1-screen New Project / New Application onboarding form (4 high-level Project Types + Skills/Tools)."""
 
-    CUSTOM_TYPE_OPTION = "+ New Custom Project Type..."
+    CUSTOM_TYPE_OPTION = "Custom"
 
     def __init__(
         self, parent: tk.Misc, *, initial_dir: str = "",
@@ -761,6 +761,9 @@ class InlineNewProjectForm(ttk.Frame):
         self._init_dir_val = str(initial_dir or "")
         self._on_confirm, self._on_open_existing, self._on_cancel = on_confirm, on_open_existing, on_cancel
         self._last_scan: dict[str, Any] = {}
+        self._cap_vars: dict[str, tk.BooleanVar] = {}
+        self._cap_items: dict[str, dict[str, Any]] = {}
+        self._ide_map: dict[str, tuple[str, dict[str, Any] | None]] = {}
         self._parent_map: dict[str, int | None] = {"(None — Top-Level Project)": None}
         self._init_parent_lbl = "(None — Top-Level Project)"
         for pp in (parent_projects or []):
@@ -770,10 +773,13 @@ class InlineNewProjectForm(ttk.Frame):
             self._parent_map[lbl] = int(pp["id"])
             if initial_parent_id is not None and int(pp["id"]) == int(initial_parent_id):
                 self._init_parent_lbl = lbl
-        self._types_list = list(project_types or bk.list_project_types())
-        for pt in bk.PLATFORMS:
-            if pt not in self._types_list:
-                self._types_list.append(pt)
+        # Strictly 4 high-level Project Types (+ any previously saved user custom types; zero flat language clutter)
+        base_high = list(bk.HIGH_LEVEL_PROJECT_TYPES)
+        for pt in (project_types or ()):
+            s = str(pt or "").strip()
+            if s and s not in base_high and s != self.CUSTOM_TYPE_OPTION and s.lower() not in ("python", "powershell", "php", "c / c++", "excel vba", "c# / vb.net"):
+                base_high.append(s)
+        self._types_list = base_high
         self._combo_values = list(self._types_list) + [self.CUSTOM_TYPE_OPTION]
 
         hdr = tk.Frame(self, bg=UI_HDR_BG, bd=1, relief="groove")
@@ -842,12 +848,38 @@ class InlineNewProjectForm(ttk.Frame):
         self.type_note_lbl = tk.Label(body, textvariable=self.type_note_var, bg=UI_BG, fg="#374151", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=660)
         self.type_note_lbl.grid(row=5, column=1, sticky="ew", padx=(8, 0), pady=(0, 4))
 
-        ttk.Label(body, text="High-Level Summary *:", font=("Segoe UI", 9, "bold")).grid(row=6, column=0, sticky="nw", pady=4)
-        self.summary_txt = tk.Text(body, height=5, wrap="word", font=("Segoe UI", 9), bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken")
-        self.summary_txt.grid(row=6, column=1, sticky="nsew", padx=(8, 0), pady=4)
-        body.rowconfigure(6, weight=1)
+        ttk.Label(body, text="Skills & Tools *:", font=("Segoe UI", 9, "bold")).grid(row=6, column=0, sticky="nw", pady=4)
+        self.caps_box = ttk.Frame(body)
+        self.caps_box.grid(row=6, column=1, sticky="ew", padx=(8, 0), pady=(2, 4))
+        self.caps_box.columnconfigure(0, weight=1)
+        self.caps_grid = ttk.Frame(self.caps_box)
+        self.caps_grid.pack(fill="x")
+        self.caps_grid.columnconfigure(0, weight=1)
+        self.caps_grid.columnconfigure(1, weight=1)
 
-        tk.Label(body, textvariable=self.err_var, fg="#c62828", bg=UI_BG, font=("Segoe UI", 9, "bold"), anchor="w").grid(row=7, column=0, columnspan=2, sticky="ew", pady=(4, 2))
+        self.ide_row = ttk.Frame(self.caps_box)
+        ttk.Label(self.ide_row, text="IDE / Editor:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
+        self.ide_var = tk.StringVar(value="Embedded Cline / CLI (Built-in)")
+        self.ide_cb = ttk.Combobox(self.ide_row, textvariable=self.ide_var, state="readonly", width=40)
+        self.ide_cb.pack(side="left", fill="x", expand=True)
+        self.ide_cb.bind("<<ComboboxSelected>>", lambda _e: self._update_download_summary())
+
+        self.auto_install_var = tk.BooleanVar(value=True)
+        self.dl_status_var = tk.StringVar(value="")
+        self.dl_row = ttk.Frame(self.caps_box)
+        self.auto_install_chk = ttk.Checkbutton(
+            self.dl_row, text="Install missing selected tools", variable=self.auto_install_var,
+        )
+        self.auto_install_chk.pack(side="left")
+        self.dl_status_lbl = tk.Label(self.dl_row, textvariable=self.dl_status_var, bg=UI_BG, fg="#1e3a8a", font=("Segoe UI", 8), anchor="w", justify="left", wraplength=480)
+        self.dl_status_lbl.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        ttk.Label(body, text="High-Level Summary *:", font=("Segoe UI", 9, "bold")).grid(row=7, column=0, sticky="nw", pady=4)
+        self.summary_txt = tk.Text(body, height=4, wrap="word", font=("Segoe UI", 9), bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken")
+        self.summary_txt.grid(row=7, column=1, sticky="nsew", padx=(8, 0), pady=4)
+        body.rowconfigure(7, weight=1)
+
+        tk.Label(body, textvariable=self.err_var, fg="#c62828", bg=UI_BG, font=("Segoe UI", 9, "bold"), anchor="w").grid(row=8, column=0, columnspan=2, sticky="ew", pady=(4, 2))
         fbar = ttk.Frame(self)
         fbar.pack(fill="x", pady=(6, 0))
         ttk.Button(fbar, text="Cancel", command=self._on_cancel).pack(side="right")
@@ -883,19 +915,142 @@ class InlineNewProjectForm(ttk.Frame):
                     self._parent_wrap.pack_forget()
         self._run_folder_scan()
 
+    def _rebuild_capability_choices(self, ptype: str, *, detected_stacks: list[str] | None = None) -> None:
+        """Render context-filtered Skills & Tools checkboxes with live Installed vs. 1 Curated FOSS Download badges."""
+        for ch in list(self.caps_grid.winfo_children()):
+            try:
+                ch.destroy()
+            except Exception:
+                pass
+        self._cap_vars.clear()
+        self._cap_items.clear()
+        choices = bk.list_capability_choices_for_type(ptype)
+        det_low = {str(s).strip().lower() for s in (detected_stacks or ())}
+        for idx, item in enumerate(choices):
+            cid = str(item["id"])
+            auto_chk = bool(item.get("default", False))
+            if det_low:
+                if cid == "python" and "python" in det_low:
+                    auto_chk = True
+                elif cid == "nodejs" and any(k in det_low for k in ("nodejs", "javascript", "typescript")):
+                    auto_chk = True
+                elif cid in ("php", "xampp_stack", "wp_cli") and any(k in det_low for k in ("php", "wordpress")):
+                    auto_chk = True
+                elif cid == "csharp" and any(k in det_low for k in ("c#", ".net", "csharp")):
+                    auto_chk = True
+                elif cid == "cpp" and any(k in det_low for k in ("c++", "cpp", "c / c++")):
+                    auto_chk = True
+                elif cid == "java" and "java" in det_low:
+                    auto_chk = True
+                elif cid in ("ps_winrm", "powershell") and "powershell" in det_low:
+                    auto_chk = True
+                elif cid == "excel_vba" and any(k in det_low for k in ("vba", "excel")):
+                    auto_chk = True
+            bv = tk.BooleanVar(value=auto_chk)
+            self._cap_vars[cid] = bv
+            self._cap_items[cid] = item
+            badge = f" [\u2713 {item['detected_detail']}]" if item.get("installed") else f" [\u2b07 {item.get('install_label') or 'Optional'}]"
+            cb = ttk.Checkbutton(
+                self.caps_grid, text=f"{item['label']}{badge}", variable=bv,
+                command=self._update_download_summary,
+            )
+            cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 8), pady=1)
+
+        self._ide_map.clear()
+        if ptype in ("Software Application", "WordPress & Websites"):
+            ides = bk.detect_installed_ides()
+            ide_opts: list[str] = []
+            installed_ids = {i["id"] for i in ides}
+            for i in ides:
+                lbl = f"{i['name']} (\u2713 {'Built-in' if i['id'] == 'cline' else 'Installed'})"
+                ide_opts.append(lbl)
+                self._ide_map[lbl] = (i["name"], None)
+            for opt_id, opt_name, inst_lbl in (
+                ("netbeans", "Apache NetBeans", "Install Apache NetBeans (FOSS)"),
+                ("vscode", "VS Code", "Install VS Code"),
+            ):
+                if opt_id not in installed_ids:
+                    lbl = f"{opt_name} (\u2b07 {inst_lbl})"
+                    ide_opts.append(lbl)
+                    self._ide_map[lbl] = (opt_name, {"id": opt_id, "label": opt_name, "install_kind": "pkg_mgr", "install_id": opt_id, "install_label": inst_lbl})
+            self.ide_cb.configure(values=ide_opts)
+            if self.ide_var.get() not in self._ide_map and ide_opts:
+                self.ide_var.set(ide_opts[0])
+            if not self.ide_row.winfo_manager():
+                self.ide_row.pack(fill="x", pady=(4, 2))
+        else:
+            if self.ide_row.winfo_manager():
+                self.ide_row.pack_forget()
+            self.ide_var.set("Embedded Cline / CLI")
+        self._update_download_summary()
+    def _collect_selected_capabilities(self) -> dict[str, Any]:
+        sel_ids: list[str] = []
+        skills: list[str] = []
+        tools: list[str] = []
+        mcps: list[str] = []
+        subcats: list[str] = []
+        missing: list[dict[str, Any]] = []
+        for cid, bv in self._cap_vars.items():
+            if not bv.get():
+                continue
+            item = self._cap_items.get(cid) or {}
+            sel_ids.append(cid)
+            for s in (item.get("skills") or ()):
+                if s not in skills:
+                    skills.append(s)
+            for t in (item.get("tools") or ()):
+                if t not in tools:
+                    tools.append(t)
+            for m in (item.get("mcps") or ()):
+                if m not in mcps:
+                    mcps.append(m)
+            sc_v = str(item.get("subcat") or "").strip()
+            if sc_v and sc_v not in subcats:
+                subcats.append(sc_v)
+            if not item.get("installed") and item.get("install_kind") != "builtin":
+                missing.append(dict(item))
+        ide_sel = self.ide_var.get().strip()
+        ide_name, ide_dl = self._ide_map.get(ide_sel, ("Embedded Cline / CLI", None))
+        if ide_dl is not None:
+            missing.append(ide_dl)
+        return {
+            "selected_capabilities": sel_ids,
+            "selected_skills": skills,
+            "selected_tools": tools,
+            "selected_mcps": mcps,
+            "subcategories": subcats,
+            "preferred_ide": ide_name,
+            "missing_downloads": missing,
+        }
+
+    def _update_download_summary(self) -> None:
+        info = self._collect_selected_capabilities()
+        miss = info["missing_downloads"]
+        if miss:
+            names = ", ".join(m.get("install_label") or m.get("label") or "" for m in miss[:3])
+            more = f" (+{len(miss) - 3} more)" if len(miss) > 3 else ""
+            self.dl_status_var.set(f"Will offer/install: {names}{more}")
+            if not self.dl_row.winfo_manager():
+                self.dl_row.pack(fill="x", pady=(2, 0))
+        else:
+            self.dl_status_var.set("All selected tools are already installed locally.")
+            if self.dl_row.winfo_manager():
+                self.dl_row.pack_forget()
+
     def _on_type_change(self) -> None:
         sel = (self.type_var.get() or "").strip()
         if sel == self.CUSTOM_TYPE_OPTION:
             if not self.custom_type_entry.winfo_manager():
                 self.custom_type_entry.pack(side="left", padx=(8, 0), fill="x", expand=True)
-            self.type_note_var.set("New custom Project Type: Cline will research & propose FOSS Skills, Tools/MCPs, and Templates via Web Search before deploying.")
+            self.type_note_var.set("Custom Project Type: pick any baseline Skills & Tools below; Cline will research & propose extra FOSS Skills/Tools via Web Search.")
             self.type_note_lbl.configure(fg="#92400e")
         else:
             if self.custom_type_entry.winfo_manager():
                 self.custom_type_entry.pack_forget()
-            self.type_note_var.set(f"Built-in Project Type '{sel}': baseline Skills, Tools & Templates attach automatically; Cline refines details and asks only for gaps.")
+            self.type_note_var.set(f"Project Type '{sel}': select the Skills & Tools needed below (already-installed tools are auto-detected).")
             self.type_note_lbl.configure(fg="#166534")
-        self._run_folder_scan()
+        sc = self._run_folder_scan()
+        self._rebuild_capability_choices(sel, detected_stacks=list(sc.get("detected_stacks") or []))
 
     def _run_folder_scan(self, *, auto_pick_type: bool = False) -> dict[str, Any]:
         pdir = self.dir_var.get().strip()
@@ -950,10 +1105,13 @@ class InlineNewProjectForm(ttk.Frame):
             return
         is_sa = (self.kind_var.get() == "standalone")
         sc = bk.inspect_folder_for_project_details(pdir, pt, summary=summary, is_standalone_app=is_sa)
+        cap_info = self._collect_selected_capabilities()
         self._on_confirm({
             "project_dir": pdir, "name": pname, "project_type": pt,
             "parent_project_id": (None if is_sa else self._parent_map.get(self.parent_var.get())),
             "is_custom_type": is_custom or bool(sc.get("custom_type_needs_provisioning")),
             "is_standalone_app": is_sa, "summary": summary, "scan": sc, "launch_cline": bool(launch_cline),
+            "auto_install_missing": bool(self.auto_install_var.get()),
+            **cap_info,
         })
 

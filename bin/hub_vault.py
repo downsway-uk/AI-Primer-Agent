@@ -143,7 +143,10 @@ def save_target_username(
     if not u or not h:
         return
     doc = _read_vault(vault_path)
-    doc["targets"][_target_key(h, port, protocol)] = {"user": u}
+    key = _target_key(h, port, protocol)
+    prev = doc["targets"].get(key) if isinstance(doc["targets"].get(key), dict) else {}
+    prev["user"] = u
+    doc["targets"][key] = prev
     _write_vault(doc, vault_path)
 
 
@@ -160,6 +163,122 @@ def get_target_username(
     doc = _read_vault(vault_path)
     rec = doc.get("targets", {}).get(_target_key(h, port, protocol))
     return str(rec.get("user") or "") if isinstance(rec, dict) else ""
+
+
+def save_target_credential(
+    host: str,
+    port: int | str,
+    protocol: str,
+    username: str,
+    password: str = "",
+    *,
+    auth_mode: str = "password",
+    key_path: str = "",
+    keep_existing_password: bool = True,
+    vault_path: Path | None = None,
+) -> dict[str, object]:
+    """Encrypt & store remote login credentials strictly in per-user Windows DPAPI (zero plaintext on disk)."""
+    h = (host or "").strip()
+    if not h:
+        raise ValueError("Host / IP is required to store encrypted credentials.")
+    u = (username or "").strip()
+    mode = (auth_mode or "password").strip().lower()
+    if mode not in ("password", "ssh_key", "sso"):
+        mode = "password"
+    kp = (key_path or "").strip()
+    doc = _read_vault(vault_path)
+    key = _target_key(h, port, protocol)
+    prev = doc.get("targets", {}).get(key) if isinstance(doc.get("targets", {}).get(key), dict) else {}
+    eff_pw = password if password else (str(prev.get("password") or "") if (keep_existing_password and mode == "password") else "")
+    rec = {"user": u, "password": eff_pw, "auth_mode": mode, "key_path": kp}
+    doc["targets"][key] = rec
+    _write_vault(doc, vault_path)
+    return {"saved": True, "host": h, "user": u, "auth_mode": mode, "has_password": bool(eff_pw), "has_key": bool(kp)}
+
+
+def get_target_credential(
+    host: str,
+    port: int | str = 0,
+    protocol: str = "",
+    *,
+    vault_path: Path | None = None,
+) -> dict[str, object]:
+    """Retrieve decrypted remote login credentials from per-user Windows DPAPI vault (in-memory only)."""
+    empty: dict[str, object] = {"has_credential": False, "user": "", "password": "", "auth_mode": "password", "key_path": ""}
+    h = (host or "").strip().lower()
+    if not h:
+        return empty
+    doc = _read_vault(vault_path)
+    targets = doc.get("targets") or {}
+    proto = (protocol or "").strip().lower()
+    try:
+        p_int = int(port or 0)
+    except (TypeError, ValueError):
+        p_int = 0
+    # 1) Exact match (protocol|host|port), 2) protocol|host|0, 3) any saved credential for same host
+    cand_keys = [_target_key(h, p_int, proto), _target_key(h, 0, proto)]
+    rec = None
+    for ck in cand_keys:
+        if isinstance(targets.get(ck), dict):
+            rec = targets[ck]
+            break
+    if rec is None:
+        for k, v in targets.items():
+            parts = str(k).split("|")
+            if len(parts) == 3 and parts[1] == h and isinstance(v, dict):
+                if v.get("user") or v.get("password") or v.get("key_path") or v.get("auth_mode") == "sso":
+                    rec = v
+                    break
+    if not isinstance(rec, dict):
+        return empty
+    u = str(rec.get("user") or "")
+    pw = str(rec.get("password") or "")
+    mode = str(rec.get("auth_mode") or "password")
+    kp = str(rec.get("key_path") or "")
+    has_c = bool(u or pw or kp or mode == "sso")
+    return {"has_credential": has_c, "user": u, "password": pw, "auth_mode": mode, "key_path": kp}
+
+
+def has_target_credential(
+    host: str,
+    port: int | str = 0,
+    protocol: str = "",
+    *,
+    vault_path: Path | None = None,
+) -> bool:
+    """Return True if encrypted DPAPI login credentials exist for this remote Workspace."""
+    return bool(get_target_credential(host, port, protocol, vault_path=vault_path).get("has_credential"))
+
+
+def delete_target_credential(
+    host: str,
+    port: int | str = 0,
+    protocol: str = "",
+    *,
+    vault_path: Path | None = None,
+) -> bool:
+    """Remove stored DPAPI login credentials for a remote host (specific key or all entries for host)."""
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    doc = _read_vault(vault_path)
+    targets = doc.get("targets") or {}
+    removed = False
+    if protocol:
+        for ck in (_target_key(h, port, protocol), _target_key(h, 0, protocol)):
+            if ck in targets:
+                targets.pop(ck, None)
+                removed = True
+    if not removed:
+        for k in list(targets.keys()):
+            parts = str(k).split("|")
+            if len(parts) == 3 and parts[1] == h:
+                targets.pop(k, None)
+                removed = True
+    if removed:
+        doc["targets"] = targets
+        _write_vault(doc, vault_path)
+    return removed
 
 
 def save_api_key(provider: str, api_key: str, vault_path: Path | None = None) -> None:

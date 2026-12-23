@@ -795,3 +795,142 @@ class ClineComposerBar(ctk.CTkFrame):
             self.input_box._textbox.focus_set()
         except Exception:
             pass
+
+
+def center_window_over_parent(win: tk.Misc, parent: tk.Misc | None = None) -> tuple[int, int]:
+    """Position a Tk Toplevel window dead-center over its parent application window (clamped on-screen)."""
+    try:
+        win.update_idletasks()
+        w = max(int(win.winfo_reqwidth() or 360), int(win.winfo_width() or 0))
+        h = max(int(win.winfo_reqheight() or 140), int(win.winfo_height() or 0))
+        scr_w = max(800, int(win.winfo_screenwidth() or 1920))
+        scr_h = max(600, int(win.winfo_screenheight() or 1080))
+        cand_ref = parent if (parent is not None and hasattr(parent, "winfo_exists") and parent.winfo_exists()) else getattr(tk, "_default_root", None)
+        ref = cand_ref.winfo_toplevel() if (cand_ref is not None and hasattr(cand_ref, "winfo_exists") and cand_ref.winfo_exists()) else None
+        if ref is not None:
+            ref.update_idletasks()
+            pw, ph = int(ref.winfo_width() or 0), int(ref.winfo_height() or 0)
+            px, py = int(ref.winfo_rootx() or 0), int(ref.winfo_rooty() or 0)
+            if pw >= 120 and ph >= 120:
+                x, y = px + (pw - w) // 2, py + (ph - h) // 2
+            else:
+                x, y = (scr_w - w) // 2, (scr_h - h) // 2
+        else:
+            x, y = (scr_w - w) // 2, (scr_h - h) // 2
+        x = max(16, min(x, max(16, scr_w - w - 16)))
+        y = max(16, min(y, max(16, scr_h - h - 48)))
+        win.geometry(f"+{x}+{y}")
+        return x, y
+    except Exception:
+        return 100, 100
+
+
+def show_centered_dialog(
+    parent: tk.Misc | None,
+    title: str,
+    message: str,
+    *,
+    kind: str = "info",
+    buttons: list[str] | tuple[str, ...] = ("OK",),
+    default_button: str | None = None,
+    cancel_value: str | None = None,
+) -> str:
+    """Display a clean modal dialog always centered within the main application form (never top-left)."""
+    cand_ref = parent if (parent is not None and hasattr(parent, "winfo_exists") and parent.winfo_exists()) else getattr(tk, "_default_root", None)
+    ref = cand_ref.winfo_toplevel() if (cand_ref is not None and hasattr(cand_ref, "winfo_exists") and cand_ref.winfo_exists()) else None
+    dlg = tk.Toplevel(ref) if ref is not None else tk.Toplevel()
+    dlg.withdraw()
+    dlg.title(str(title or "AI Primer Agent"))
+    if ref is not None:
+        try:
+            dlg.transient(ref)
+        except Exception:
+            pass
+    dlg.resizable(False, False)
+    dlg.configure(bg="#f5f5f5")
+    acc_col, glyph = {
+        "error": ("#b91c1c", "\u2716"),
+        "warning": ("#b45309", "\u26a0"),
+        "question": ("#1d4ed8", "?"),
+        "info": ("#1d4ed8", "\u2139"),
+    }.get((kind or "info").lower(), ("#1d4ed8", "\u2139"))
+
+    outer = tk.Frame(dlg, bg="#f5f5f5", padx=16, pady=14)
+    outer.pack(fill="both", expand=True)
+    top_row = tk.Frame(outer, bg="#f5f5f5")
+    top_row.pack(fill="x", pady=(0, 12))
+    tk.Label(top_row, text=glyph, bg="#f5f5f5", fg=acc_col, font=("Segoe UI", 16, "bold"), width=2, anchor="n").pack(side="left", anchor="n", padx=(0, 10))
+    tk.Label(top_row, text=str(message or "").strip(), bg="#f5f5f5", fg="#111827", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=440).pack(side="left", fill="both", expand=True)
+
+    btn_list = list(buttons or ("OK",))
+    def_btn = default_button if (default_button in btn_list) else btn_list[0]
+    cancel_v = cancel_value if cancel_value is not None else btn_list[-1]
+    result = [cancel_v]
+
+    def _pick(val: str) -> None:
+        result[0] = val
+        try:
+            dlg.grab_release()
+        except Exception:
+            pass
+        try:
+            dlg.destroy()
+        except Exception:
+            pass
+
+    brow = tk.Frame(outer, bg="#f5f5f5")
+    brow.pack(fill="x", pady=(2, 0))
+    for btxt in reversed(btn_list):
+        is_def = (btxt == def_btn)
+        b = tk.Button(
+            brow, text=btxt, command=lambda v=btxt: _pick(v),
+            font=("Segoe UI", 9, "bold" if is_def else "normal"),
+            bg=("#1f6feb" if is_def else "#e5e7eb"), fg=("#ffffff" if is_def else "#111827"),
+            activebackground=("#1a5bc4" if is_def else "#d1d5db"), activeforeground=("#ffffff" if is_def else "#111827"),
+            relief="raised", bd=1, padx=12, pady=3, cursor="hand2",
+        )
+        b.pack(side="right", padx=(6, 0))
+        if is_def:
+            b.focus_set()
+
+    dlg.protocol("WM_DELETE_WINDOW", lambda: _pick(cancel_v))
+    dlg.bind("<Escape>", lambda _e: _pick(cancel_v))
+    dlg.bind("<Return>", lambda _e: _pick(def_btn))
+    center_window_over_parent(dlg, ref)
+    dlg.deiconify()
+    try:
+        dlg.lift()
+        dlg.grab_set()
+    except Exception:
+        pass
+    try:
+        (ref.wait_window(dlg) if ref is not None else dlg.wait_window())
+    except Exception:
+        pass
+    return result[0]
+class _CenteredMessageBoxFacade:
+    """Drop-in replacement for tkinter.messagebox that always centers dialogs over the main app window."""
+
+    @staticmethod
+    def showerror(title: str = "", message: str = "", **kwargs: Any) -> str:
+        return show_centered_dialog(kwargs.get("parent"), title, message, kind="error", buttons=("OK",))
+
+    @staticmethod
+    def showwarning(title: str = "", message: str = "", **kwargs: Any) -> str:
+        return show_centered_dialog(kwargs.get("parent"), title, message, kind="warning", buttons=("OK",))
+
+    @staticmethod
+    def showinfo(title: str = "", message: str = "", **kwargs: Any) -> str:
+        return show_centered_dialog(kwargs.get("parent"), title, message, kind="info", buttons=("OK",))
+
+    @staticmethod
+    def askyesno(title: str = "", message: str = "", **kwargs: Any) -> bool:
+        return show_centered_dialog(kwargs.get("parent"), title, message, kind="question", buttons=("Yes", "No"), default_button="Yes", cancel_value="No") == "Yes"
+
+    @staticmethod
+    def askyesnocancel(title: str = "", message: str = "", **kwargs: Any) -> bool | None:
+        r = show_centered_dialog(kwargs.get("parent"), title, message, kind="question", buttons=("Yes", "No", "Cancel"), default_button="Yes", cancel_value="Cancel")
+        return True if r == "Yes" else (False if r == "No" else None)
+
+
+centered_messagebox = _CenteredMessageBoxFacade()

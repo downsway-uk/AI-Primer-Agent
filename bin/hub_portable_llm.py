@@ -284,14 +284,143 @@ def _detect_gpus_from_llama_server(portable_root: Path | None) -> list[dict]:
     if not exe.is_file():
         return []
     try:
-        res = subprocess.run(
-            [str(exe), "--list-devices"],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore",
-            timeout=10, creationflags=_NO_WIN,
-        )
+        with _hp.isolated_child_dll_dir():
+            res = subprocess.run(
+                [str(exe), "--list-devices"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                cwd=str(exe.parent), env=_hp.clean_subprocess_env(),
+                timeout=15, creationflags=_NO_WIN,
+            )
         return parse_llama_list_devices((res.stdout or "") + "\n" + (res.stderr or ""))
     except Exception:
         return []
+
+
+def _detect_gpus_from_dxgi() -> list[dict]:
+    """Zero-subprocess Windows DXGI hardware GPU probe (64-bit VRAM + real monitor output check, works in frozen runw.exe & RDP)."""
+    if not IS_WINDOWS:
+        return []
+    out: list[dict] = []
+    try:
+        import ctypes.wintypes as wt
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [("Data1", wt.DWORD), ("Data2", wt.WORD), ("Data3", wt.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wt.DWORD), ("HighPart", wt.LONG)]
+
+        class _DXGI_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", wt.WCHAR * 128),
+                ("VendorId", wt.UINT), ("DeviceId", wt.UINT), ("SubSysId", wt.UINT), ("Revision", wt.UINT),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", _LUID),
+                ("Flags", wt.UINT),
+            ]
+
+        iid = _GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+        factory = ctypes.c_void_p()
+        if ctypes.windll.dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0 or not factory.value:
+            return []
+        vtbl = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        enum_ad1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p))(vtbl[12])
+        rel_f = ctypes.WINFUNCTYPE(wt.ULONG, ctypes.c_void_p)(vtbl[2])
+        by_luid: dict[tuple[int, int], dict] = {}
+        try:
+            i = 0
+            while True:
+                ad = ctypes.c_void_p()
+                if enum_ad1(factory, i, ctypes.byref(ad)) != 0 or not ad.value:
+                    break
+                i += 1
+                avtbl = ctypes.cast(ctypes.cast(ad, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                enum_out = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p))(avtbl[7])
+                get_d1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_DXGI_DESC1))(avtbl[10])
+                rel_a = ctypes.WINFUNCTYPE(wt.ULONG, ctypes.c_void_p)(avtbl[2])
+                try:
+                    desc = _DXGI_DESC1()
+                    if get_d1(ad, ctypes.byref(desc)) == 0:
+                        if int(desc.Flags) & 2:  # DXGI_ADAPTER_FLAG_SOFTWARE
+                            continue
+                        name = str(desc.Description or "").strip()
+                        low = name.lower()
+                        if not name or any(s in low for s in ("microsoft basic", "microsoft remote", "virtual")):
+                            continue
+                        out_p = ctypes.c_void_p()
+                        has_disp = (enum_out(ad, 0, ctypes.byref(out_p)) == 0 and bool(out_p.value))
+                        if out_p.value:
+                            ovtbl = ctypes.cast(ctypes.cast(out_p, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                            ctypes.WINFUNCTYPE(wt.ULONG, ctypes.c_void_p)(ovtbl[2])(out_p)
+                        vram_gb = round(int(desc.DedicatedVideoMemory) / (1024 ** 3), 1)
+                        luid = (int(desc.AdapterLuid.LowPart), int(desc.AdapterLuid.HighPart))
+                        prev = by_luid.get(luid)
+                        if prev is not None:
+                            prev["has_display"] = bool(prev.get("has_display") or has_disp)
+                            if vram_gb > prev["vram_total_gb"]:
+                                prev["vram_total_gb"] = vram_gb
+                                prev["vram_free_gb"] = vram_gb
+                        else:
+                            entry = {
+                                "name": name, "vendor": _gpu_vendor(name),
+                                "vram_total_gb": vram_gb, "vram_free_gb": vram_gb,
+                                "has_display": has_disp, "source": "dxgi",
+                            }
+                            by_luid[luid] = entry
+                            out.append(entry)
+                finally:
+                    rel_a(ad)
+        finally:
+            rel_f(factory)
+    except Exception:
+        return []
+    return out
+
+
+def _read_winreg_gpu_vram_map() -> dict[str, int]:
+    """Read accurate 64-bit HardwareInformation.qwMemorySize per DriverDesc via winreg (0 subprocesses)."""
+    out: dict[str, int] = {}
+    if not IS_WINDOWS:
+        return out
+    try:
+        import winreg
+        base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(k, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{base}\\{sub}") as sk:
+                        desc = str(winreg.QueryValueEx(sk, "DriverDesc")[0] or "").strip()
+                        if not desc:
+                            continue
+                        best_b = 0
+                        for vn in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                            try:
+                                val = winreg.QueryValueEx(sk, vn)[0]
+                                if isinstance(val, (bytes, bytearray)):
+                                    val = int.from_bytes(val[:8], "little", signed=False)
+                                val_i = int(val)
+                                if val_i > best_b:
+                                    best_b = val_i
+                            except (OSError, ValueError, TypeError):
+                                pass
+                        if best_b > out.get(desc.lower(), 0):
+                            out[desc.lower()] = best_b
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return out
 
 
 def _detect_gpus_from_os() -> list[dict]:
@@ -301,11 +430,13 @@ def _detect_gpus_from_os() -> list[dict]:
     nv = shutil.which("nvidia-smi")
     if nv:
         try:
-            res = subprocess.run(
-                [nv, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, encoding="utf-8", errors="ignore",
-                timeout=5, creationflags=_NO_WIN,
-            )
+            with _hp.isolated_child_dll_dir():
+                res = subprocess.run(
+                    [nv, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                    env=_hp.clean_subprocess_env(), timeout=6, creationflags=_NO_WIN,
+                )
             if res.returncode == 0 and res.stdout.strip():
                 for line in res.stdout.strip().splitlines():
                     parts = [x.strip() for x in line.split(",")]
@@ -324,46 +455,63 @@ def _detect_gpus_from_os() -> list[dict]:
     gpus: list[dict] = []
     seen_norms: set[str] = set()
     if IS_WINDOWS:
-        try:
-            ps_cmd = (
-                "$reg = @{}; "
-                "Get-ItemProperty -Path 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | "
-                "ForEach-Object { if ($_.DriverDesc -and $_.'HardwareInformation.qwMemorySize') { $reg[$_.DriverDesc] = [int64]$_.'HardwareInformation.qwMemorySize' } }; "
-                "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Status -ne 'Error' } | "
-                "ForEach-Object { [PSCustomObject]@{ Name=$_.Name; AdapterRAM=$_.AdapterRAM; QwRam=($reg[$_.Name]) } } | "
-                "ConvertTo-Json -Compress"
-            )
-            res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True, text=True, encoding="utf-8", errors="ignore",
-                timeout=8, creationflags=_NO_WIN,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                raw = json.loads(res.stdout.strip())
-                for row in (raw if isinstance(raw, list) else [raw]):
-                    name = str((row or {}).get("Name") or "").strip()
-                    low = name.lower()
-                    if not name or any(s in low for s in ("microsoft basic", "microsoft remote", "virtual")):
-                        continue
-                    norm = re.sub(r"[^a-z0-9]+", "", low)
-                    if norm in seen_norms:
-                        continue
-                    seen_norms.add(norm)
-                    nv_match = nv_by_norm.get(norm) or next((v for k, v in nv_by_norm.items() if k and (k in norm or norm in k)), None)
-                    if nv_match:
-                        gpus.append(dict(nv_match, name=name))
-                        continue
-                    qw_ram = int((row or {}).get("QwRam") or 0)
-                    ad_ram = int((row or {}).get("AdapterRAM") or 0)
-                    vram_b = qw_ram if qw_ram > 0 else ad_ram
-                    vram_gb = round(vram_b / (1024 ** 3), 1) if vram_b > 0 else 0.0
-                    gpus.append({
-                        "name": name, "vendor": _gpu_vendor(name),
-                        "vram_total_gb": vram_gb, "vram_free_gb": vram_gb,
-                        "source": "windows-reg" if qw_ram > 0 else "wmi",
-                    })
-        except Exception:
-            pass
+        # 1) Primary zero-subprocess Windows DXGI probe (64-bit VRAM + real monitor output check; immune to runw.exe console handle issues!)
+        for dg in _detect_gpus_from_dxgi():
+            name = str(dg.get("name") or "").strip()
+            norm = re.sub(r"[^a-z0-9]+", "", name.lower())
+            if not norm or norm in seen_norms:
+                continue
+            seen_norms.add(norm)
+            nv_match = nv_by_norm.get(norm) or next((v for k, v in nv_by_norm.items() if k and (k in norm or norm in k)), None)
+            if nv_match:
+                item = dict(nv_match, name=name, has_display=bool(dg.get("has_display")))
+            else:
+                item = dict(dg)
+            gpus.append(item)
+        # 2) Fallback PowerShell CIM + winreg only if DXGI returned nothing
+        if not gpus:
+            reg_vram = _read_winreg_gpu_vram_map()
+            try:
+                ps_cmd = (
+                    "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Status -ne 'Error' } | "
+                    "ForEach-Object { [PSCustomObject]@{ Name=$_.Name; AdapterRAM=$_.AdapterRAM } } | "
+                    "ConvertTo-Json -Compress"
+                )
+                with _hp.isolated_child_dll_dir():
+                    res = subprocess.run(
+                        ["powershell.exe", "-NoProfile", "-InputFormat", "None", "-Command", ps_cmd],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                        env=_hp.clean_subprocess_env(), timeout=12, creationflags=_NO_WIN,
+                    )
+                if res.returncode == 0 and res.stdout.strip():
+                    raw = json.loads(res.stdout.strip())
+                    for row in (raw if isinstance(raw, list) else [raw]):
+                        name = str((row or {}).get("Name") or "").strip()
+                        low = name.lower()
+                        if not name or any(s in low for s in ("microsoft basic", "microsoft remote", "virtual")):
+                            continue
+                        norm = re.sub(r"[^a-z0-9]+", "", low)
+                        if norm in seen_norms:
+                            continue
+                        seen_norms.add(norm)
+                        nv_match = nv_by_norm.get(norm) or next((v for k, v in nv_by_norm.items() if k and (k in norm or norm in k)), None)
+                        if nv_match:
+                            gpus.append(dict(nv_match, name=name))
+                            continue
+                        qw_ram = int(reg_vram.get(low) or 0)
+                        if qw_ram <= 0:
+                            qw_ram = next((v for k, v in reg_vram.items() if norm and norm == re.sub(r"[^a-z0-9]+", "", k)), 0)
+                        ad_ram = int((row or {}).get("AdapterRAM") or 0)
+                        vram_b = qw_ram if qw_ram > 0 else ad_ram
+                        vram_gb = round(vram_b / (1024 ** 3), 1) if vram_b > 0 else 0.0
+                        gpus.append({
+                            "name": name, "vendor": _gpu_vendor(name),
+                            "vram_total_gb": vram_gb, "vram_free_gb": vram_gb,
+                            "source": "windows-reg" if qw_ram > 0 else "wmi",
+                        })
+            except Exception:
+                pass
 
     for item in nv_list:
         norm = re.sub(r"[^a-z0-9]+", "", item["name"].lower())
@@ -431,29 +579,125 @@ def pick_best_local_model(portable_root: Path | None = None) -> dict | None:
     }
 
 
+def _gpu_name_norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
+
+
+def _detect_display_connected_gpu_norms() -> set[str]:
+    """Return normalized names of physical GPUs currently attached to an active display (0 subprocesses)."""
+    connected: set[str] = set()
+    if IS_WINDOWS:
+        try:
+            import ctypes.wintypes as wt
+
+            class _DISPLAY_DEVICEW(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wt.DWORD), ("DeviceName", wt.WCHAR * 32), ("DeviceString", wt.WCHAR * 128),
+                    ("StateFlags", wt.DWORD), ("DeviceID", wt.WCHAR * 128), ("DeviceKey", wt.WCHAR * 128),
+                ]
+
+            dd = _DISPLAY_DEVICEW()
+            dd.cb = ctypes.sizeof(dd)
+            i = 0
+            while ctypes.windll.user32.EnumDisplayDevicesW(None, i, ctypes.byref(dd), 0):
+                i += 1
+                if not (int(dd.StateFlags) & 0x00000001):  # DISPLAY_DEVICE_ATTACHED_TO_DESKTOP
+                    continue
+                ds = str(dd.DeviceString or "").strip()
+                low = ds.lower()
+                if not ds or any(s in low for s in ("microsoft remote", "microsoft basic", "virtual")):
+                    continue
+                connected.add(_gpu_name_norm(ds))
+        except Exception:
+            pass
+    return connected
+
+
+def _gpu_avail_vram_gb(g: dict) -> float:
+    """Return available (free) VRAM in GB, falling back to total VRAM when free is unknown."""
+    free = float(g.get("vram_free_gb") or 0.0)
+    tot = float(g.get("vram_total_gb") or 0.0)
+    return free if free > 0.0 else tot
+
+
+def pick_default_gpu(gpus: list[dict] | None) -> dict | None:
+    """Pick the best default GPU: most available VRAM, preferring a headless GPU (not connected to a display)."""
+    items = [g for g in (gpus or []) if isinstance(g, dict)]
+    if not items:
+        return None
+    if len(items) == 1:
+        return items[0]
+    max_avail = max(_gpu_avail_vram_gb(g) for g in items)
+    # Within 15% of highest available VRAM, strongly prefer a GPU not connected to a display.
+    band_floor = max_avail * 0.85
+    in_band = [g for g in items if _gpu_avail_vram_gb(g) >= band_floor] or items
+    return max(
+        in_band,
+        key=lambda g: (
+            0 if bool(g.get("has_display")) else 1,
+            _gpu_avail_vram_gb(g),
+            float(g.get("vram_total_gb") or 0.0),
+        ),
+    )
+
+
 def detect_all_gpus(portable_root: Path | None = None) -> list[dict]:
-    """Return all usable GPUs, preferring live `llama-server --list-devices` when installed."""
-    return _detect_gpus_from_llama_server(portable_root) or _detect_gpus_from_os()
+    """Return all usable GPUs, merging live `llama-server --list-devices` with OS/registry detection so no GPU is missed."""
+    llama_gpus = _detect_gpus_from_llama_server(portable_root)
+    os_gpus = _detect_gpus_from_os()
+    if not llama_gpus:
+        merged = [dict(g) for g in os_gpus]
+    else:
+        merged = [dict(g) for g in llama_gpus]
+        seen_norms = [_gpu_name_norm(g.get("name", "")) for g in merged]
+        next_vk = len(merged)
+        for og in os_gpus:
+            on = _gpu_name_norm(og.get("name", ""))
+            if not on:
+                continue
+            if any(on == sn or (len(on) >= 5 and (on in sn or sn in on)) for sn in seen_norms if sn):
+                continue
+            item = dict(og)
+            if not str(item.get("device_id") or "").strip() or any(
+                str(m.get("device_id") or "").lower() == str(item.get("device_id") or "").lower() for m in merged
+            ):
+                item["device_id"] = f"Vulkan{next_vk}"
+                next_vk += 1
+            merged.append(item)
+            seen_norms.append(on)
+    disp_norms = _detect_display_connected_gpu_norms()
+    for og in os_gpus:
+        if og.get("has_display"):
+            on = _gpu_name_norm(og.get("name", ""))
+            if on:
+                disp_norms.add(on)
+    for g in merged:
+        gn = _gpu_name_norm(g.get("name", ""))
+        g["has_display"] = bool(
+            g.get("has_display")
+            or (gn and any(gn == dn or (len(gn) >= 5 and (gn in dn or dn in gn)) for dn in disp_norms if dn))
+        )
+    return merged
 
 
 def _detect_gpu(portable_root: Path | None = None) -> dict:
-    """Return the highest-VRAM detected GPU summary dict (backward-compatible helper)."""
-    gpus = detect_all_gpus(portable_root)
-    if gpus:
-        best = max(gpus, key=lambda g: float(g.get("vram_total_gb") or 0.0))
+    """Return the best default GPU summary dict (most available VRAM, preferably headless)."""
+    best = pick_default_gpu(detect_all_gpus(portable_root))
+    if best:
         return {
             "gpu_name": best["name"], "gpu_vendor": best["vendor"],
             "vram_total_gb": best["vram_total_gb"], "vram_free_gb": best["vram_free_gb"],
+            "has_display": bool(best.get("has_display")),
         }
-    return {"gpu_name": "None / CPU Only", "gpu_vendor": "CPU", "vram_total_gb": 0.0, "vram_free_gb": 0.0}
+    return {"gpu_name": "None / CPU Only", "gpu_vendor": "CPU", "vram_total_gb": 0.0, "vram_free_gb": 0.0, "has_display": False}
 
 
 def detect_host_hardware(portable_root: Path | None = None) -> dict:
     """Detect host OS, architecture, RAM, all GPUs/VRAM, and recommended llama.cpp backend."""
     ram_total, ram_avail = _detect_ram_gb()
     gpus = detect_all_gpus(portable_root)
-    if gpus:
-        best = max(gpus, key=lambda g: float(g.get("vram_total_gb") or 0.0))
+    best = pick_default_gpu(gpus)
+    if best:
         gpu = {
             "gpu_name": best["name"], "gpu_vendor": best["vendor"],
             "vram_total_gb": best["vram_total_gb"], "vram_free_gb": best["vram_free_gb"],
@@ -481,21 +725,25 @@ def detect_host_hardware(portable_root: Path | None = None) -> dict:
 def build_gpu_selector_options(gpus: list[dict]) -> list[dict]:
     """Build selectable GPU options for llama.cpp (individual GPUs, All GPUs when >=2, CPU Only)."""
     opts: list[dict] = []
+    multi = len(gpus or []) >= 2
     for g in gpus or []:
         dev_id = str(g.get("device_id") or "").strip()
         name = str(g.get("name") or "GPU").strip()
         tot = float(g.get("vram_total_gb") or 0.0)
         free = float(g.get("vram_free_gb") or tot)
+        has_disp = bool(g.get("has_display"))
         free_note = f", {free:.1f} GB free" if (g.get("source") in ("llama-server", "nvidia-smi") and free > 0) else ""
+        disp_note = (", Display" if has_disp else ", Dedicated") if multi else ""
         opts.append({
             "id": dev_id,
-            "label": f"{dev_id} — {name} ({tot:.1f} GB VRAM{free_note})",
+            "label": f"{dev_id} — {name} ({tot:.1f} GB VRAM{free_note}{disp_note})",
             "gpu_name": name,
             "gpu_vendor": str(g.get("vendor") or _gpu_vendor(name)),
             "vram_total_gb": tot,
             "vram_free_gb": free,
+            "has_display": has_disp,
         })
-    if len(gpus or []) >= 2:
+    if multi:
         tot_all = round(sum(float(g.get("vram_total_gb") or 0.0) for g in gpus), 1)
         free_all = round(sum(float(g.get("vram_free_gb") or 0.0) for g in gpus), 1)
         opts.append({
@@ -505,6 +753,7 @@ def build_gpu_selector_options(gpus: list[dict]) -> list[dict]:
             "gpu_vendor": "Multi",
             "vram_total_gb": tot_all,
             "vram_free_gb": free_all,
+            "has_display": False,
         })
     opts.append({
         "id": "none",
@@ -513,12 +762,13 @@ def build_gpu_selector_options(gpus: list[dict]) -> list[dict]:
         "gpu_vendor": "CPU",
         "vram_total_gb": 0.0,
         "vram_free_gb": 0.0,
+        "has_display": False,
     })
     return opts
 
 
 def resolve_selected_gpu(hw: dict, manifest: dict | None = None) -> dict:
-    """Resolve the active GPU option from manifest, defaulting to the highest-VRAM GPU."""
+    """Resolve the active GPU option from manifest, defaulting to most available VRAM + preferably no display."""
     opts = build_gpu_selector_options(hw.get("gpus") or [])
     saved = str((manifest or {}).get("gpu_device") or "").strip()
     if saved:
@@ -526,9 +776,8 @@ def resolve_selected_gpu(hw: dict, manifest: dict | None = None) -> dict:
         if hit:
             return hit
     gpu_opts = [o for o in opts if o["id"] not in ("all", "none")]
-    if gpu_opts:
-        return max(gpu_opts, key=lambda o: float(o.get("vram_total_gb") or 0.0))
-    return opts[-1]
+    best = pick_default_gpu(gpu_opts)
+    return best if best is not None else opts[-1]
 
 
 def hardware_for_gpu_option(hw: dict, gpu_opt: dict) -> dict:
@@ -539,6 +788,9 @@ def hardware_for_gpu_option(hw: dict, gpu_opt: dict) -> dict:
     scoped["vram_total_gb"] = float(gpu_opt.get("vram_total_gb") or 0.0)
     scoped["vram_free_gb"] = float(gpu_opt.get("vram_free_gb") or 0.0)
     return scoped
+
+
+apply_gpu_selection_to_hw = hardware_for_gpu_option
 
 
 def build_llama_device_args(gpu_device: str, gpus: list[dict] | None = None) -> list[str]:
@@ -612,19 +864,73 @@ def get_compatible_models(hw: dict, include_oversized: bool = False) -> list[dic
 
 
 _HF_QUANT_RE = re.compile(r"(UD-[A-Z0-9_]+|IQ[1-4]_[A-Z0-9]+|Q[2-8]_[A-Z0-9_]+|BF16|F16)", re.I)
-_HF_SHARD_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.I)
+_HF_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
 _HF_SIDECAR_RE = re.compile(r"(?:^mtp[-_.]|[-_.](?:draft|lora|adapter|imatrix)(?:[-_.]|$))", re.I)
-_HF_QUANT_PRIORITY = ("Q4_K_M", "UD-Q4_K_XL", "Q5_K_M", "Q6_K", "IQ4_XS", "Q4_K_S", "Q4_0", "Q8_0", "Q3_K_M")
+_HF_QUANT_PRIORITY = ("Q4_K_M", "UD-Q4_K_M", "UD-Q4_K_XL", "Q5_K_M", "Q6_K", "IQ4_XS", "Q4_K_S", "Q4_0", "Q8_0", "Q3_K_M")
+_HF_TRUSTED_ORGS = frozenset({
+    "unsloth", "bartowski", "ggml-org", "qwen", "mistralai", "google", "lmstudio-community", "mlx-community",
+})
+_HF_NOISE_RE = re.compile(
+    r"(?i)(?:uncensored|abliterat|heretic|roleplay|nsfw|erotica|whisper|embed|rerank|bge-|tts|kokoro|orpheus|audio|speech|ocr|vision-only|flux|sdxl|diffusion|draft|mtp)"
+)
 
 
-def _is_non_standalone_gguf(rel_path: str) -> bool:
-    """Return True for non-standalone sidecar/split GGUFs (mmproj, mtp-*, MTP/*, draft, lora, shards)."""
+def classify_hardware_tier(hw: dict | None) -> dict:
+    """Classify host hardware into a dynamic memory budget for zero-hardcode live model selection."""
+    info = hw if isinstance(hw, dict) else {}
+    ram = float(info.get("ram_total_gb") or info.get("ram_gb") or 16.0)
+    vram = float(info.get("vram_total_gb") or info.get("vram_gb") or 0.0)
+    os_name = str(info.get("os") or sys.platform).lower()
+    gpu_name = str(info.get("gpu_name") or "").lower()
+    is_mac = "darwin" in os_name or "mac" in os_name or "apple" in gpu_name
+    is_unified = is_mac or (vram <= 0.0) or any(k in gpu_name for k in ("radeon(tm) graphics", "iris", "uhd graphics", "arc graphics", "apple"))
+
+    if is_unified:
+        if ram < 14.0:
+            tier, imin, imax, hmax, p_moe = "Compact Laptop", 1.5, 4.2, 5.2, False
+        elif ram < 21.0:
+            tier, imin, imax, hmax, p_moe = "Entry Unified", 4.5, 8.5, 10.5, False
+        elif ram < 29.0:
+            tier, imin, imax, hmax, p_moe = "Mid Unified (24 GB)", 8.0, 15.5, 17.5, False
+        elif ram < 44.0:
+            tier, imin, imax, hmax, p_moe = "32 GB Unified / Modern iGPU", 12.0, 19.5, 22.0, True
+        else:
+            tier, imin, imax, hmax, p_moe = "High Unified Workstation", 15.0, 40.0, 48.0, True
+    else:
+        if vram >= 22.0 and (ram >= 44.0 or vram >= 40.0):
+            tier, imin, imax, hmax, p_moe = "High VRAM Workstation", 15.0, 40.0, 48.0, True
+        elif vram >= 11.0 and ram >= 48.0:
+            tier, imin, imax, hmax, p_moe = "Hybrid Sweet Spot Desktop", 14.0, 38.0, 42.0, True
+        elif vram >= 7.0 and ram >= 28.0:
+            tier, imin, imax, hmax, p_moe = "Hybrid Entry Desktop", 10.0, 20.0, 22.0, True
+        elif vram >= 7.0:
+            tier, imin, imax, hmax, p_moe = "Small GPU Desktop", 4.0, 8.5, 10.5, False
+        else:
+            tier, imin, imax, hmax, p_moe = "Compact GPU / Laptop", 1.5, 4.2, 5.5, False
+
+    return {
+        "tier": tier,
+        "is_unified": is_unified,
+        "ram_gb": round(ram, 1),
+        "vram_gb": round(vram, 1),
+        "ideal_min_gb": imin,
+        "ideal_max_gb": imax,
+        "hard_max_gb": hmax,
+        "prefer_moe": p_moe,
+        "summary": f"{tier} ({ram:.0f} GB RAM" + (f" + {vram:.0f} GB VRAM" if (vram > 0 and not is_unified) else "") + f" -> target {imin:.0f}-{imax:.0f} GB models)",
+    }
+
+
+def _is_non_standalone_gguf(rel_path: str, *, allow_shards: bool = False) -> bool:
+    """Return True for non-standalone sidecar GGUFs (mmproj, mtp-*, MTP/*, draft, lora; optionally split shards)."""
     norm = (rel_path or "").replace("\\", "/").strip("/")
     fname = Path(norm).name
     low = fname.lower()
     if not low.endswith(".gguf"):
         return True
-    if "mmproj" in low or _HF_SHARD_RE.search(low):
+    if "mmproj" in low:
+        return True
+    if (not allow_shards) and _HF_SHARD_RE.search(low):
         return True
     if "/mtp/" in f"/{norm.lower()}" or _HF_SIDECAR_RE.search(Path(low).stem):
         return True
@@ -703,21 +1009,30 @@ def list_huggingface_repo_ggufs(
 
     out: list[dict] = []
     seen_fn: set[str] = set()
+    shard_groups: dict[str, list[dict]] = {}
     for node in tree:
         if not isinstance(node, dict) or node.get("type") != "file":
             continue
         rel_path = str(node.get("path") or "").strip()
         fname = Path(rel_path).name
         low = fname.lower()
-        if _is_non_standalone_gguf(rel_path):
+        if _is_non_standalone_gguf(rel_path, allow_shards=True):
             continue
-        if low in seen_fn:
-            continue
-        seen_fn.add(low)
         lfs = node.get("lfs") if isinstance(node.get("lfs"), dict) else {}
         sz_bytes = int(lfs.get("size") or node.get("size") or 0)
         if sz_bytes <= 0:
             continue
+        m_sh = _HF_SHARD_RE.search(fname)
+        if m_sh:
+            idx_s, tot_s = int(m_sh.group(1)), int(m_sh.group(2))
+            g_key = f"{Path(rel_path).parent.as_posix().lower()}::{fname[:m_sh.start()].lower()}::{tot_s}"
+            shard_groups.setdefault(g_key, []).append({
+                "idx": idx_s, "total": tot_s, "rel_path": rel_path, "fname": fname, "size_bytes": sz_bytes,
+            })
+            continue
+        if low in seen_fn:
+            continue
+        seen_fn.add(low)
         size_gb = round(sz_bytes / (1024 ** 3), 2)
         quant = _extract_quant_tag(fname)
         enc_path = urllib.parse.quote(rel_path, safe="/")
@@ -736,6 +1051,51 @@ def list_huggingface_repo_ggufs(
             "filename": fname,
             "url": f"https://huggingface.co/{enc_repo}/resolve/main/{enc_path}",
             "notes": f"Hugging Face: {rid} ({fname}, {size_gb:.2f} GB{dl_txt}).",
+            "downloads": downloads,
+            "source": "huggingface",
+        }
+        if hw is not None:
+            entry.update(evaluate_model_fit(entry, hw))
+            if not include_oversized and not entry["fits"]:
+                continue
+        out.append(entry)
+
+    # Assemble complete multi-shard GGUF sets (e.g. 00001-of-00002 + 00002-of-00002) with true summed size_gb
+    for _gk, parts in shard_groups.items():
+        parts.sort(key=lambda x: x["idx"])
+        tot_expected = int(parts[0]["total"])
+        if len(parts) != tot_expected or parts[0]["idx"] != 1:
+            continue
+        first_fn = parts[0]["fname"]
+        total_bytes = sum(int(p["size_bytes"]) for p in parts)
+        size_gb = round(total_bytes / (1024 ** 3), 2)
+        quant = _extract_quant_tag(first_fn)
+        clean_stem = _HF_SHARD_RE.sub("", first_fn)
+        alias = re.sub(r"[^A-Za-z0-9._-]+", "-", clean_stem).strip("-").lower()[:64]
+        repo_subdir = re.sub(r"[^A-Za-z0-9._-]+", "_", rid.replace("/", "_")).strip("_") or "sharded_model"
+        shard_list = [
+            {
+                "filename": f"{repo_subdir}/{p['fname']}",
+                "url": f"https://huggingface.co/{enc_repo}/resolve/main/{urllib.parse.quote(p['rel_path'], safe='/')}",
+                "size_bytes": int(p["size_bytes"]),
+            }
+            for p in parts
+        ]
+        dl_txt = f" | {downloads:,} downloads" if downloads > 0 else ""
+        entry = {
+            "id": f"hf::{rid}::{first_fn}",
+            "name": f"{rid} [{quant}, {tot_expected} shards]",
+            "alias": alias or clean_stem.lower(),
+            "tier": quant,
+            "params": quant,
+            "size_gb": size_gb,
+            "min_ram_gb": round(size_gb * HEADROOM_FACTOR + 1.5, 1),
+            "ctx_default": DEFAULT_CTX_SIZE,
+            "repo": rid,
+            "filename": shard_list[0]["filename"],
+            "url": shard_list[0]["url"],
+            "shard_files": shard_list,
+            "notes": f"Hugging Face: {rid} ({tot_expected} shards, {size_gb:.2f} GB total{dl_txt}).",
             "downloads": downloads,
             "source": "huggingface",
         }
@@ -785,6 +1145,176 @@ def search_huggingface_gguf_models(
         for batch in pool.map(_fetch_one, repos):
             results.extend(batch)
     return results
+
+
+def _score_live_model_for_tier(entry: dict, tier_info: dict) -> float:
+    """Rank a live-discovered Hugging Face GGUF candidate dynamically for the detected hardware tier."""
+    sz = float(entry.get("size_gb") or 0.0)
+    imin = float(tier_info.get("ideal_min_gb") or 2.0)
+    imax = float(tier_info.get("ideal_max_gb") or 10.0)
+    hmax = float(tier_info.get("hard_max_gb") or 12.0)
+    if sz <= 0.4 or sz > hmax:
+        return -1e9
+
+    repo_low = str(entry.get("repo") or "").lower()
+    fn_low = str(entry.get("filename") or "").lower()
+    quant_up = str(entry.get("tier") or "").upper()
+    org = repo_low.split("/", 1)[0] if "/" in repo_low else ""
+    if _HF_NOISE_RE.search(repo_low) or _HF_NOISE_RE.search(fn_low):
+        return -1e9
+    # Avoid ultra-low 1-bit/2-bit/IQ3_XXS quants for auto-recommendations (poor Cline JSON/MCP tool-calling)
+    if re.search(r"(?:IQ[12]_|Q2_|IQ3_XXS|IQ3_XS)", quant_up):
+        return -1e9
+
+    if imin <= sz <= imax:
+        mid = (imin + imax) / 2.0
+        span = max(1.0, (imax - imin) / 2.0)
+        size_score = 45.0 - 8.0 * abs(sz - mid) / span + (4.0 * (sz - imin) / max(1.0, imax - imin))
+    elif sz < imin:
+        size_score = max(5.0, 30.0 - 5.0 * (imin - sz))
+    else:
+        size_score = max(10.0, 32.0 - 8.0 * (sz - imax))
+
+    q_rank = _quant_rank(str(entry.get("tier") or ""))
+    quant_score = max(0.0, 12.0 - 2.0 * q_rank)
+    trust_score = 12.0 if org in _HF_TRUSTED_ORGS else 0.0
+    is_moe = bool(re.search(r"[-_]a\d+b|moe", repo_low))
+    moe_score = (8.0 if tier_info.get("prefer_moe") else 2.0) if is_moe else 0.0
+    agent_score = 0.0
+    if any(k in repo_low for k in ("coder", "devstral", "qwen", "gemma", "deepseek", "llama", "codestral", "mistral")):
+        agent_score += 8.0
+    if any(k in repo_low for k in ("coder", "devstral", "instruct")):
+        agent_score += 4.0
+
+    import math
+    dls = max(0, int(entry.get("downloads") or 0))
+    pop_score = min(15.0, math.log10(dls + 10) * 2.1)
+    trend_score = min(8.0, float(entry.get("trending") or 0.0) * 0.2)
+    return round(size_score + quant_score + trust_score + moe_score + agent_score + pop_score + trend_score, 2)
+
+
+def discover_recommended_models_for_hardware(
+    hw: dict | None,
+    *,
+    limit: int = 8,
+    timeout: float = 12.0,
+    allow_network: bool = True,
+) -> tuple[dict, list[dict], bool]:
+    """Live-query Hugging Face Hub (zero hard-coded model list) and rank best GGUF fits for detected hardware."""
+    tier_info = classify_hardware_tier(hw)
+    if not allow_network:
+        fallback = get_compatible_models(hw or {}, include_oversized=False)
+        return tier_info, fallback[:limit], False
+
+    raw_repos: dict[str, dict] = {}
+    queries = (("", "trendingScore", 24), ("", "downloads", 24), ("coder", "downloads", 12))
+
+    def _q_one(args: tuple[str, str, int]) -> list[dict]:
+        q_s, sort_s, lim_s = args
+        try:
+            return search_huggingface_gguf_repos(q_s, sort=sort_s, limit=lim_s, timeout=timeout)
+        except Exception:
+            return []
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            for batch in pool.map(_q_one, queries):
+                for r in batch:
+                    rid = str(r.get("repo") or "").strip()
+                    if not rid or _HF_NOISE_RE.search(rid):
+                        continue
+                    org = rid.lower().split("/", 1)[0] if "/" in rid else ""
+                    if org not in _HF_TRUSTED_ORGS:
+                        continue
+                    prev = raw_repos.get(rid)
+                    if prev is None or int(r.get("downloads") or 0) > int(prev.get("downloads") or 0):
+                        raw_repos[rid] = r
+    except Exception:
+        raw_repos = {}
+
+    if not raw_repos:
+        fallback = get_compatible_models(hw or {}, include_oversized=False)
+        return tier_info, fallback[:limit], False
+
+    top_repos = sorted(
+        raw_repos.values(),
+        key=lambda x: (float(x.get("trending") or 0.0) * 50000 + int(x.get("downloads") or 0)),
+        reverse=True,
+    )[:18]
+
+    def _inspect(rinfo: dict) -> dict | None:
+        try:
+            ggufs = list_huggingface_repo_ggufs(
+                rinfo["repo"], hw=hw, include_oversized=True,
+                downloads=int(rinfo.get("downloads") or 0), timeout=timeout,
+            )
+            best_e: dict | None = None
+            best_sc = -1e9
+            for e in ggufs:
+                e["trending"] = float(rinfo.get("trending") or 0.0)
+                sc = _score_live_model_for_tier(e, tier_info)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_e = e
+            if best_e is not None and best_sc > 0:
+                best_e["hw_score"] = best_sc
+                return best_e
+        except Exception:
+            return None
+        return None
+
+    picked: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(top_repos)))) as pool:
+        for res in pool.map(_inspect, top_repos):
+            if res is not None:
+                picked.append(res)
+
+    picked.sort(key=lambda e: (float(e.get("hw_score") or 0.0), int(e.get("downloads") or 0)), reverse=True)
+    picked = picked[:max(1, int(limit))]
+    if picked:
+        picked[0]["best_match"] = True
+        return tier_info, picked, True
+    fallback = get_compatible_models(hw or {}, include_oversized=False)
+    return tier_info, fallback[:limit], False
+
+
+def resolve_user_gguf_input(raw_input: str, hw: dict | None = None) -> dict:
+    """Resolve a user-supplied local .gguf path, direct .gguf URL, Hugging Face repo URL, or owner/repo ID."""
+    s = (raw_input or "").strip().strip('"').strip("'")
+    if not s:
+        raise ValueError("Enter a .gguf file path, direct download URL, or Hugging Face owner/repo.")
+    local_p = Path(s)
+    if local_p.is_file() and local_p.suffix.lower() == ".gguf":
+        return {
+            "source": "local_file",
+            "local_path": str(local_p.resolve()),
+            "filename": local_p.name,
+            "name": _strip_shard_suffix(local_p.stem),
+            "alias": _strip_shard_suffix(local_p.stem),
+            "size_gb": round(local_p.stat().st_size / (1024 ** 3), 2),
+        }
+    m_hf_repo = re.match(r"^https?://(?:www\.)?huggingface\.co/([^/\s]+/[^/\s?#]+?)(?:/tree/[^/\s?#]+)?/?$", s, re.I)
+    if m_hf_repo or ("/" in s and " " not in s and not s.lower().startswith(("http://", "https://")) and len(s.split("/")) == 2):
+        rid = m_hf_repo.group(1) if m_hf_repo else s
+        ggufs = list_huggingface_repo_ggufs(rid, hw=hw, include_oversized=True)
+        if not ggufs:
+            raise ValueError(f"No GGUF model files found in Hugging Face repo '{rid}'.")
+        tier_info = classify_hardware_tier(hw)
+        fitting = [g for g in ggufs if float(g.get("size_gb") or 0.0) <= float(tier_info["hard_max_gb"])]
+        return dict((fitting or ggufs)[0])
+    if s.lower().startswith(("http://", "https://")):
+        fname = Path(urllib.parse.urlparse(s).path).name or "model.gguf"
+        if not fname.lower().endswith(".gguf"):
+            fname += ".gguf"
+        return {
+            "source": "direct_url",
+            "filename": fname,
+            "url": s,
+            "name": _strip_shard_suffix(Path(fname).stem),
+            "alias": _strip_shard_suffix(Path(fname).stem),
+            "size_gb": 0.0,
+        }
+    raise ValueError("Input must be an existing .gguf file path, direct .gguf URL, or Hugging Face owner/repo.")
 
 
 def _asset_pattern(backend: str = "vulkan", os_name: str | None = None, arch: str = "x64") -> re.Pattern[str]:
@@ -1193,19 +1723,73 @@ def download_gguf_model(
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Path:
-    """Stream a single-file GGUF model from Hugging Face into <Target>\\PortableLLM\\models\\."""
+    """Stream a single-file or multi-shard GGUF model from Hugging Face into <Target>\\LocalLLM\\models\\."""
     mdir = models_dir(portable_root)
     mdir.mkdir(parents=True, exist_ok=True)
-    dest = mdir / str(model_entry["filename"])
-    _download_file(str(model_entry["url"]), dest, progress_cb=progress_cb, cancel_event=cancel_event, timeout=45)
+    shards = model_entry.get("shard_files")
+    if isinstance(shards, list) and len(shards) > 1:
+        total_all = sum(max(0, int(s.get("size_bytes") or 0)) for s in shards)
+        done_prev = 0
+        first_dest: Path | None = None
+        for sh in shards:
+            rel_fn = str(sh.get("filename") or "").strip()
+            sh_url = str(sh.get("url") or "").strip()
+            sh_sz = max(0, int(sh.get("size_bytes") or 0))
+            dest_s = mdir / rel_fn
+            dest_s.parent.mkdir(parents=True, exist_ok=True)
+            if first_dest is None:
+                first_dest = dest_s
+
+            def _sh_prog(d_cur: int, t_cur: int, base=done_prev, tot=total_all) -> None:
+                if progress_cb:
+                    progress_cb(base + d_cur, tot if tot > 0 else (base + t_cur))
+
+            _download_file(sh_url, dest_s, progress_cb=_sh_prog, cancel_event=cancel_event, timeout=45)
+            done_prev += dest_s.stat().st_size if dest_s.is_file() else sh_sz
+        dest = first_dest or (mdir / str(model_entry["filename"]))
+    else:
+        dest = mdir / str(model_entry["filename"])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _download_file(str(model_entry["url"]), dest, progress_cb=progress_cb, cancel_event=cancel_event, timeout=45)
+    rel_active = str(dest.relative_to(mdir)).replace("\\", "/") if dest.is_relative_to(mdir) else dest.name
     man = load_manifest(portable_root)
     if not man.get("active_model"):
         save_manifest(portable_root, {
-            "active_model": dest.name,
-            "active_alias": model_entry.get("alias") or dest.stem,
+            "active_model": rel_active,
+            "active_alias": model_entry.get("alias") or _strip_shard_suffix(dest.stem),
             "ctx_size": int(model_entry.get("ctx_default") or DEFAULT_CTX_SIZE),
         })
     return dest
+
+
+def import_local_gguf_model(src_gguf: str | Path, portable_root: Path) -> Path:
+    """Copy a user-selected local .gguf (plus sibling shards if sharded) into <Target>\\LocalLLM\\models\\."""
+    src = Path(src_gguf).resolve()
+    if not src.is_file() or src.suffix.lower() != ".gguf":
+        raise FileNotFoundError(f"Selected file is not a valid .gguf model: {src}")
+    mdir = models_dir(portable_root).resolve()
+    mdir.mkdir(parents=True, exist_ok=True)
+    if src.is_relative_to(mdir):
+        return src
+    m_sh = _SHARD_RE.search(src.stem)
+    if m_sh:
+        base_stem = _strip_shard_suffix(src.stem)
+        sub = mdir / re.sub(r"[^A-Za-z0-9._-]+", "_", base_stem).strip("_")
+        sub.mkdir(parents=True, exist_ok=True)
+        pref = base_stem.lower() + "-"
+        first_dst: Path | None = None
+        for sib in sorted(src.parent.glob("*.gguf"), key=lambda x: x.name.lower()):
+            if sib.name.lower().startswith(pref):
+                d = sub / sib.name
+                if not d.exists() or d.stat().st_size != sib.stat().st_size:
+                    shutil.copy2(sib, d)
+                if first_dst is None or "-00001-of-" in sib.name.lower():
+                    first_dst = d
+        return first_dst or (sub / src.name)
+    dst = mdir / src.name
+    if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+        shutil.copy2(src, dst)
+    return dst
 
 
 def set_active_model(portable_root: Path, filename: str, alias: str = "", ctx_size: int | None = None) -> dict:
@@ -1812,7 +2396,7 @@ def start_portable_llm(
     gpus = hw.get("gpus") or detect_all_gpus(root)
     eff_gpu = (gpu_device if gpu_device is not None else str(man.get("gpu_device") or "")).strip()
     if not eff_gpu and gpus:
-        best = max(gpus, key=lambda g: float(g.get("vram_total_gb") or 0.0))
+        best = pick_default_gpu(gpus) or gpus[0]
         eff_gpu = str(best.get("device_id") or "")
     dev_args = build_llama_device_args(eff_gpu, gpus)
     user_lm = str(man.get("load_mode") or "auto").strip().lower()

@@ -11,10 +11,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import scrolledtext, ttk
 from typing import Any
 
 import hub_backend as bk
+import hub_chat_ui as _hcui
+
+messagebox = _hcui.centered_messagebox
 
 UI_BG = "#f2f2f2"
 UI_HDR_BG = "#e6e6e6"

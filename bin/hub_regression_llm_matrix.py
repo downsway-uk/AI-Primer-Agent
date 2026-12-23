@@ -216,6 +216,15 @@ def test_web_search_probe_mismatch_detection() -> tuple[str, str]:
             self.end_headers()
             self.wfile.write(body)
 
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = json.dumps({"id": "m1-ok", "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, *_a):
             return
 
@@ -301,8 +310,9 @@ def _test_slot_web_search_off(slot: dict[str, Any]) -> tuple[str, str]:
     ws = (meta or {}).get("web_search") or {}
     if ok and rep.strip() and ws.get("enabled") is False and int(ws.get("count") or 0) == 0:
         return "Pass", f"Web Search OFF air-gap OK (0 web calls, {meta.get('duration_ms', 0)}ms): {rep.strip()[:55]}"
-    if (not ok) and "timed out" in str(rep).lower():
-        return "Not Sure", f"LLM {snum} timed out (cold model load) with 0 web calls: {rep[:60]}"
+    if (not ok) and any(k in str(rep).lower() for k in ("timed out", "http 402", "http 429", "prepayment", "quota", "insufficient", "billing", "rate limit")):
+        bk.invalidate_slot_inference_cache(snum)
+        return "Not Sure", f"LLM {snum} unavailable (quota/billing/timeout): {str(rep)[:60]}"
     return "Fail", f"Web Search OFF failed on LLM {snum}: ok={ok} ws={ws} rep={str(rep)[:70]}"
 
 
@@ -324,8 +334,9 @@ def _test_slot_web_search_on(slot: dict[str, Any]) -> tuple[str, str]:
         return "Pass", f"Web Search ON grounded via {ws.get('provider')} ({cnt} sources, {meta.get('duration_ms', 0)}ms): {rep.strip()[:55]}"
     if ok and rep.strip() and cnt == 0:
         return "Not Sure", f"LLM {snum} replied cleanly, but search returned 0 sources ({ws.get('detail', 'offline')})"
-    if (not ok) and "timed out" in str(rep).lower():
-        return "Not Sure", f"LLM {snum} timed out (cold load); search={ws.get('provider')}:{cnt}"
+    if (not ok) and any(k in str(rep).lower() for k in ("timed out", "http 402", "http 429", "prepayment", "quota", "insufficient", "billing", "rate limit")):
+        bk.invalidate_slot_inference_cache(snum)
+        return "Not Sure", f"LLM {snum} unavailable (quota/billing/timeout); search={ws.get('provider')}:{cnt}"
     return "Fail", f"Web Search ON failed on LLM {snum}: ok={ok} ws={ws} rep={str(rep)[:70]}"
 
 

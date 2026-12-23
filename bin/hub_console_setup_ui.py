@@ -10,15 +10,19 @@ Right Pane: Focused single-object editor for the active node on the left, with s
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, font as tkfont, messagebox, ttk
+from tkinter import filedialog, font as tkfont, ttk
 from typing import Any, Callable
 
 import hub_backend as bk
+import hub_chat_ui as _hcui
 import hub_playbooks as hpb
 import hub_projects as proj
+
+messagebox = _hcui.centered_messagebox
 
 UI_BG = "#f2f2f2"
 UI_CARD_BG = "#ffffff"
@@ -112,6 +116,7 @@ class SharedConsoleSetupForm(tk.Frame):
         self._key_fields_unlocked: dict[str, bool] = {"project": False, "workspace": False}
         self._node_meta: dict[str, dict[str, Any]] = {}
         self._show_hidden: bool = False
+        self._show_closed: bool = False
         self._hidden_branches: set[str] = set()
         self._hidden_items: list[dict[str, Any]] = list(hidden_items_init or [])
         self._panel_errors: dict[str, str] = {}
@@ -129,7 +134,16 @@ class SharedConsoleSetupForm(tk.Frame):
             "project": bool(v_init.get("project", False)),
             "task": bool(v_init.get("task", False)),
         }
-        self._services: list[dict[str, Any]] = hpb.normalize_service_entries((st.get("workspace") or {}).get("services") or [])
+        ws_init = dict(st.get("workspace") or {})
+        self._services: list[dict[str, Any]] = hpb.normalize_service_entries(ws_init.get("services") or [])
+        raw_conns = ws_init.get("connections")
+        if raw_conns is not None and len(raw_conns) > 0:
+            self._connections: list[dict[str, Any]] = hpb.normalize_connection_entries(raw_conns)
+        else:
+            self._connections = hpb.default_connections_for_workspace(
+                str(ws_init.get("os_type") or detect_os_fn()),
+                is_remote=hpb.is_remote_workspace_host(str(ws_init.get("host") or ""), str(ws_init.get("protocol") or "")),
+            )
         self._subprojects: list[dict[str, Any]] = list(st.get("subprojects") or [])
         self._tasks: list[dict[str, Any]] = list(st.get("tasks") or [])
         # Filter previously removed/hidden tasks, services & folders persisted in self._hidden_items across restarts
@@ -194,6 +208,7 @@ class SharedConsoleSetupForm(tk.Frame):
         self._creating_new_task: bool = False
         self._task_parent_ctx: dict[str, Any] = {"kind": "project", "iid": "project", "label": "Project"}
         self._svc_map: dict[str, dict[str, Any]] = {}
+        self._conn_map: dict[str, dict[str, Any]] = {}
         self._proj_tpl_map: dict[str, dict[str, Any]] = {}
         self._task_tpl_map: dict[str, dict[str, Any]] = {}
         self._active_proj_tpl: dict[str, Any] | None = None
@@ -203,6 +218,9 @@ class SharedConsoleSetupForm(tk.Frame):
         self._proj_saved_values: dict[str, str] = dict((st.get("project") or {}).get("fields") or {})
         self._task_saved_values: dict[str, str] = dict((st.get("task") or {}).get("fields") or {})
         self._cap_bars: dict[str, dict[str, Any]] = {}
+        self._cap_data: dict[str, dict[str, Any]] = {}
+        self._oi_probe_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._syncing_scope_txt: bool = False
         self._pending_attachments: dict[str, dict[str, list[str]]] = {
             sk: {"skills": [], "tools": [], "templates": []} for sk in ("project", "workspace", "task")
         }
@@ -453,10 +471,14 @@ class SharedConsoleSetupForm(tk.Frame):
         self.wp_v = tk.StringVar(value=ws.get("protocol", "local"))
         self.wpt_v = tk.StringVar(value=str(ws.get("port") or 0))
         self.wu_v = tk.StringVar(value=ws.get("url", ""))
+        self.conn_choice_v = tk.StringVar(value="")
+        self.conn_port_v = tk.StringVar(value="")
         self.svc_choice_v = tk.StringVar(value="")
         self.svc_port_v = tk.StringVar(value="")
         self.other_svc_name_v = tk.StringVar(value="")
         self.other_svc_port_v = tk.StringVar(value="0")
+        for _v_add in (self.conn_choice_v, self.conn_port_v, self.svc_choice_v, self.svc_port_v, self.other_svc_name_v, self.other_svc_port_v):
+            _v_add.trace_add("write", lambda *_a: self._sync_ws_add_btn_states())
         wf_list = [str(f).strip() for f in (ws.get("folders") or []) if str(f).strip()]
         self.wf_v = tk.StringVar(value="; ".join(wf_list))
 
@@ -532,7 +554,7 @@ class SharedConsoleSetupForm(tk.Frame):
         tb = ttk.Frame(left)
         tb.pack(fill="x", pady=(0, 6))
         tree_btn_font = tkfont.Font(root=self._app, family="Segoe UI", size=8, weight="bold")
-        tree_caps = ("+ Workspace", "+ Service", "+ Folder", "+ Task", "+ Error / Enh", "Remove", "Restore", "Delete Forever", "Show Hidden", "Hide Hidden")
+        tree_caps = ("+ Workspace", "+ Service", "+ Folder", "+ Task", "+ Error / Enh", "Remove", "Restore", "Delete Forever", "Show Closed", "Hide Closed", "Show Hidden", "Hide Hidden")
         tree_col_min = max(self._spx(84), max(tree_btn_font.measure(c) for c in tree_caps) + self._spx(16))
         self._left_pane_min_w = max(self._spx(345), 4 * tree_col_min + self._spx(28))
         for col_i in range(4):
@@ -558,11 +580,14 @@ class SharedConsoleSetupForm(tk.Frame):
         self.tree_add_task_btn = _mk_tree_btn("+ Task", lambda: self._add_task_to_selected("Task"), 0, 3)
         self.tree_add_enh_btn = _mk_tree_btn("+ Error / Enh", lambda: self._add_task_to_selected("Error Report"), 1, 0)
         self.tree_remove_btn = _mk_tree_btn("Remove", self._remove_selected_child, 1, 1, state="disabled")
-        self.tree_perm_del_btn = _mk_tree_btn("Delete Forever", self._permanently_delete_selected_hidden, 1, 2, state="disabled")
+        self.tree_closed_btn = _mk_tree_btn("Show Closed", self._toggle_show_closed, 1, 2, state="disabled")
         self.tree_hidden_btn = _mk_tree_btn("Show Hidden", self._toggle_show_hidden, 1, 3, state="disabled")
+        self.tree_perm_del_btn = _mk_tree_btn("Delete Forever", self._permanently_delete_selected_hidden, 2, 0, state="disabled")
+        self.tree_perm_del_btn.grid_remove()  # Visible ONLY when Removed/Hidden items are displayed
         self.tree_toolbar_btns: list[tk.Button] = [
             self.tree_add_ws_btn, self.tree_add_svc_btn, self.tree_add_fld_btn, self.tree_add_task_btn,
-            self.tree_add_enh_btn, self.tree_remove_btn, self.tree_perm_del_btn, self.tree_hidden_btn,
+            self.tree_add_enh_btn, self.tree_remove_btn, self.tree_closed_btn, self.tree_hidden_btn,
+            self.tree_perm_del_btn,
         ]
 
         tree_wrap = tk.Frame(left, bg="#ffffff", bd=1, relief="sunken")
@@ -738,7 +763,11 @@ class SharedConsoleSetupForm(tk.Frame):
         is_hid = bool(t_rec.get("hidden"))
         item_type = str(t_rec.get("item_type") or "Task").strip() or "Task"
         prefix, ico_key = self._work_item_prefix(item_type)
-        t_title = str(t_rec.get("title") or f"(New {prefix})")
+        raw_title = str(t_rec.get("title") or "").strip()
+        p_dt, clean_title = bk.split_task_date_prefix(raw_title)
+        t_title = clean_title or f"(New {prefix})"
+        c_date = str(t_rec.get("created_date") or t_rec.get("created_at") or p_dt or "").strip()[:10]
+        disp_title = f"{c_date} - {t_title}" if c_date else t_title
         prio = str(t_rec.get("priority") or "Medium").strip()
         status = str(t_rec.get("status") or "").strip()
         if status == "Blocked":
@@ -749,7 +778,7 @@ class SharedConsoleSetupForm(tk.Frame):
             hidx, hrec = self._find_hidden_record("task", task_uid=tid)
             self.hierarchy_tree.insert(
                 tree_parent, "end", iid=tid,
-                text=f" {prefix}: {t_title}  [Hidden]",
+                text=f" {prefix}: {disp_title}  [Hidden]",
                 values=("Hidden",), tags=("branch_task", "hidden_item"), open=True, **_ico("hidden"),
             )
             self._node_meta[tid] = {
@@ -775,7 +804,7 @@ class SharedConsoleSetupForm(tk.Frame):
                 tag_st = "item_closed" if status in ("Closed", "Completed") else ("item_error" if status == "Failed" else tg_t)
             self.hierarchy_tree.insert(
                 tree_parent, "end", iid=tid,
-                text=f" {prefix}: {t_title}",
+                text=f" {prefix}: {disp_title}",
                 values=(col_st,), tags=("branch_task", tag_st), open=True, **_ico(ico_key),
             )
             self._node_meta[tid] = {
@@ -798,6 +827,11 @@ class SharedConsoleSetupForm(tk.Frame):
             t_rec for t_rec in list(self._tasks)
             if str(t_rec.get("parent_iid") or "project") == parent_iid
             and ((not bool(t_rec.get("hidden"))) or self._show_hidden)
+            and (
+                bool(t_rec.get("hidden"))
+                or self._show_closed
+                or str(t_rec.get("status") or "").strip() not in ("Closed", "Completed")
+            )
         ]
         one_off = [t for t in matching if str(t.get("schedule_type") or "one_off").strip().lower() != "scheduled"]
         scheduled = [t for t in matching if str(t.get("schedule_type") or "one_off").strip().lower() == "scheduled"]
@@ -887,6 +921,13 @@ class SharedConsoleSetupForm(tk.Frame):
                     st_w, tg_w = self._node_status_tag("workspace")
                     self.hierarchy_tree.insert("project", "end", iid="workspace", text=ws_lbl, values=(_fmt_status(st_w),), tags=("branch_ws", tg_w), open=True, **_ico("workspace"))
                     self._node_meta["workspace"] = {"kind": "workspace", "parent": "project", "label": ws_name, "card": "workspace"}
+
+                for idx, conn in enumerate(self._connections):
+                    cid = f"conn_{idx}"
+                    cname = hpb.format_connection_entry(conn)
+                    self.hierarchy_tree.insert("workspace", "end", iid=cid, text=f" Connection: {cname}", values=("Connection",), tags=("child",), **_ico("workspace"))
+                    self._node_meta[cid] = {"kind": "connection", "parent": "workspace", "index": idx, "connection": dict(conn), "label": cname, "card": "workspace"}
+                self._insert_hidden_leaves("workspace", "connection")
 
                 for idx, svc in enumerate(self._services):
                     sid = f"svc_{idx}"
@@ -981,7 +1022,8 @@ class SharedConsoleSetupForm(tk.Frame):
         self._loading = True
         try:
             self._active_task_uid = str(t_rec.get("uid") or "")
-            self.tt_v.set(str(t_rec.get("title") or ""))
+            _pd, _ct = bk.split_task_date_prefix(str(t_rec.get("title") or ""))
+            self.tt_v.set(_ct)
             it = str(t_rec.get("item_type") or "Task").strip()
             self.t_type_v.set(it if it in WORK_ITEM_TYPES else "Task")
             pr = str(t_rec.get("priority") or "Medium").strip()
@@ -1098,12 +1140,31 @@ class SharedConsoleSetupForm(tk.Frame):
                 return
         self.select_node(nid)
 
-    def _update_hidden_btn_caption(self) -> None:
-        if not hasattr(self, "tree_hidden_btn"):
+    def _update_closed_btn_caption(self) -> None:
+        if not hasattr(self, "tree_closed_btn"):
             return
-        cnt = len(self._hidden_items)
-        lbl = "Hide Hidden" if self._show_hidden else "Show Hidden"
-        self._set_tree_btn(self.tree_hidden_btn, text=lbl, state=("normal" if (cnt > 0 or self._show_hidden) else "disabled"))
+        closed_cnt = sum(
+            1 for t in self._tasks
+            if (not bool(t.get("hidden"))) and str(t.get("status") or "").strip() in ("Closed", "Completed")
+        )
+        lbl = "Hide Closed" if self._show_closed else "Show Closed"
+        self._set_tree_btn(self.tree_closed_btn, text=lbl, state=("normal" if (closed_cnt > 0 or self._show_closed) else "disabled"))
+
+    def _toggle_show_closed(self) -> None:
+        self._show_closed = not self._show_closed
+        self.refresh_hierarchy_tree(select_id=self._selected_node_id)
+
+    def _update_hidden_btn_caption(self) -> None:
+        if hasattr(self, "tree_hidden_btn"):
+            cnt = len(self._hidden_items)
+            lbl = "Hide Hidden" if self._show_hidden else "Show Hidden"
+            self._set_tree_btn(self.tree_hidden_btn, text=lbl, state=("normal" if (cnt > 0 or self._show_hidden) else "disabled"))
+        if hasattr(self, "tree_perm_del_btn"):
+            if self._show_hidden:
+                self.tree_perm_del_btn.grid()
+            else:
+                self.tree_perm_del_btn.grid_remove()
+        self._update_closed_btn_caption()
 
     def _toggle_show_hidden(self) -> None:
         self._show_hidden = not self._show_hidden
@@ -1288,6 +1349,19 @@ class SharedConsoleSetupForm(tk.Frame):
             return True
 
         idx = int(meta.get("index", -1))
+        if kind == "connection" and 0 <= idx < len(self._connections):
+            conn_copy = dict(self._connections[idx])
+            self._remove_connection(idx)
+            rec = {"kind": "connection", "parent": "workspace", "label": label, "connection": conn_copy, "card": "workspace", "hidden_at": now_iso}
+            self._hidden_items.append(rec)
+            if callable(self._on_soft_delete):
+                try:
+                    self._on_soft_delete("connection", rec)
+                except Exception:
+                    pass
+            self.refresh_hierarchy_tree(select_id="workspace")
+            return True
+
         if kind == "service" and 0 <= idx < len(self._services):
             svc_copy = dict(self._services[idx])
             self._remove_service(idx)
@@ -1346,6 +1420,15 @@ class SharedConsoleSetupForm(tk.Frame):
                 self._hidden_branches.discard("project")
                 self._hidden_items = [x for x in self._hidden_items if not (x.get("kind") == "project" and not x.get("task_uid"))]
             target_sel = kind
+        elif kind == "connection":
+            self._hidden_branches.discard("project")
+            self._hidden_branches.discard("workspace")
+            conn = rec.get("connection")
+            if isinstance(conn, dict):
+                self._connections.append(dict(conn))
+                self._render_connections_list()
+                self._mark_dirty("workspace")
+            target_sel = "workspace"
         elif kind == "service":
             self._hidden_branches.discard("project")
             self._hidden_branches.discard("workspace")
@@ -1484,7 +1567,7 @@ class SharedConsoleSetupForm(tk.Frame):
     def _build_workspace_card(self, parent: tk.Misc) -> None:
         col0_w = self._spx(136)
         col2_w = self._spx(116)
-        ws_caps = ["This PC", "Add Service", "Add Folder", "Check / Test", "Verify / Save"]
+        ws_caps = ["This PC", "Add Connection", "Add Service", "Add Folder", "Check / Test", "Verify / Save"]
         if self._on_open_admin_workspaces is not None:
             ws_caps.append("Manage Workspaces")
         w_bw, w_bh = self._measure_uniform_btn_size(ws_caps, min_w=116, min_h=30)
@@ -1494,41 +1577,83 @@ class SharedConsoleSetupForm(tk.Frame):
         c2.columnconfigure(1, weight=2)
         c2.columnconfigure(2, minsize=col2_w)
         c2.columnconfigure(3, weight=3)
-        c2.rowconfigure(4, weight=1)
+        c2.rowconfigure(5, weight=1)
 
         self._ws_lock_bar, self._ws_lock_lbl, self.ws_unlock_btn = self._build_lock_banner(c2, "workspace")
         self._ws_lock_bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 8))
         self._ws_lock_bar.grid_remove()
 
-        self._mk_wrapped_caption(c2, "Workspace Name *:").grid(row=1, column=0, sticky="w", pady=9)
+        self._mk_wrapped_caption(c2, "Workspace Name *:").grid(row=1, column=0, sticky="w", pady=7)
         self.ws_name_ent = ttk.Entry(c2, textvariable=self.wn_v, width=22)
-        self.ws_name_ent.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=9)
-        self._mk_wrapped_caption(c2, "Host / IP *:", wrap=self._spx(110)).grid(row=1, column=2, sticky="w", pady=9)
+        self.ws_name_ent.grid(row=1, column=1, sticky="ew", padx=(8, 18), pady=7)
+        self._mk_wrapped_caption(c2, "Host / IP *:", wrap=self._spx(110)).grid(row=1, column=2, sticky="w", pady=7)
         self.ws_host_ent = ttk.Entry(c2, textvariable=self.wh_v, width=22)
-        self.ws_host_ent.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=9)
+        self.ws_host_ent.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=7)
+        self.ws_host_ent.bind("<FocusOut>", lambda _e: self._on_workspace_host_change())
+        self.wh_v.trace_add("write", lambda *_a: self._on_workspace_host_change())
 
-        self._mk_wrapped_caption(c2, "Workspace OS *:").grid(row=2, column=0, sticky="w", pady=9)
-        self.ws_os_cb = ttk.Combobox(c2, textvariable=self.wo_v, values=("Linux", "macOS", "Network Device", "Windows 10", "Windows 11", "Windows Server"), state="readonly", width=19)
-        self.ws_os_cb.grid(row=2, column=1, sticky="ew", padx=(8, 18), pady=9)
+        self._mk_wrapped_caption(c2, "Workspace OS *:").grid(row=2, column=0, sticky="w", pady=7)
+        self.ws_os_cb = ttk.Combobox(
+            c2, textvariable=self.wo_v,
+            values=("Linux", "macOS", "Network Device", "Printer / Peripheral", "Router / Switch / Firewall", "Windows 10", "Windows 11", "Windows Server"),
+            state="readonly", width=22,
+        )
+        self.ws_os_cb.grid(row=2, column=1, sticky="ew", padx=(8, 18), pady=7)
         self.ws_os_cb.bind("<<ComboboxSelected>>", self._on_workspace_os_change)
-        self._mk_wrapped_caption(c2, "Protocol / Port:", wrap=self._spx(110)).grid(row=2, column=2, sticky="w", pady=9)
+        self._mk_wrapped_caption(c2, "Protocol / Port:", wrap=self._spx(110)).grid(row=2, column=2, sticky="w", pady=7)
         pr_f = ttk.Frame(c2)
-        pr_f.grid(row=2, column=3, sticky="ew", padx=(8, 0), pady=9)
+        pr_f.grid(row=2, column=3, sticky="ew", padx=(8, 0), pady=7)
         w_this_pc, self.ws_this_pc_btn = self._make_fixed_action_btn(pr_f, "This PC", self._set_this_pc, px_w=w_bw, px_h=w_bh)
         w_this_pc.pack(side="right", padx=(8, 0))
-        self.ws_proto_cb = ttk.Combobox(pr_f, textvariable=self.wp_v, values=("http", "https", "local", "rdp", "ssh-dpapi", "winrm"), state="readonly", width=10)
+        self.ws_proto_cb = ttk.Combobox(pr_f, textvariable=self.wp_v, values=("http", "https", "local", "rdp", "ssh-dpapi", "vnc", "winrm", "winrm-https"), state="readonly", width=10)
         self.ws_proto_cb.pack(side="left", fill="x", expand=True)
         self.ws_proto_cb.bind("<<ComboboxSelected>>", self._on_workspace_protocol_change)
         self.ws_port_ent = ttk.Entry(pr_f, textvariable=self.wpt_v, width=7)
         self.ws_port_ent.pack(side="left", padx=(6, 0))
 
-        self._mk_wrapped_caption(c2, "Site / App URL:").grid(row=3, column=0, sticky="w", pady=9)
-        self.ws_url_ent = ttk.Entry(c2, textvariable=self.wu_v, width=48)
-        self.ws_url_ent.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
+        self._mk_wrapped_caption(c2, "Site / App URL:").grid(row=3, column=0, sticky="w", pady=7)
+        self.ws_url_ent = ttk.Entry(c2, textvariable=self.wu_v, width=26)
+        self.ws_url_ent.grid(row=3, column=1, sticky="ew", padx=(8, 18), pady=7)
+        self._mk_wrapped_caption(c2, "Login Credentials:", wrap=self._spx(110)).grid(row=3, column=2, sticky="w", pady=7)
+        cred_f = ttk.Frame(c2)
+        cred_f.grid(row=3, column=3, sticky="ew", padx=(8, 0), pady=7)
+        self.ws_creds_btn = tk.Button(
+            cred_f, text="Login Credentials...", command=self._open_workspace_credentials_dialog,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", padx=8, pady=2,
+        )
+        self.ws_creds_btn.pack(side="right", padx=(6, 0))
+        self._ws_creds_lbl = tk.Label(cred_f, text="Local (Not Needed)", bg=PANE_EN_BG, fg="#555555", font=("Segoe UI", 8, "bold"), anchor="w")
+        self._ws_creds_lbl.pack(side="left", fill="x", expand=True)
 
-        self._mk_wrapped_caption(c2, "Services:").grid(row=4, column=0, sticky="nw", pady=(12, 9))
+        # Row 4: OS-Aware Workspace Connections (SSH, RDP, WinRM, VNC, Open Interpreter — distinct from Services)
+        self._mk_wrapped_caption(c2, "Connections:").grid(row=4, column=0, sticky="nw", pady=(10, 6))
+        conn_col = ttk.Frame(c2)
+        conn_col.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=6)
+        self._ws_connections_col = conn_col
+        cn_top = ttk.Frame(conn_col)
+        cn_top.pack(fill="x")
+        self.ws_deploy_oi_btn = tk.Button(
+            cn_top, text="Deploy Open Interpreter", command=self._open_deploy_oi_dialog,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#dbeafe", fg="#0c2d57", activebackground="#bfdbfe", padx=8, pady=2,
+        )
+        self.ws_deploy_oi_btn.pack(side="right", padx=(6, 0))
+        w_add_conn, self.add_conn_btn = self._make_fixed_action_btn(cn_top, "Add Connection", self._add_selected_connection, px_w=w_bw, px_h=w_bh)
+        w_add_conn.pack(side="right", padx=(8, 0))
+        self.conn_port_ent = ttk.Entry(cn_top, textvariable=self.conn_port_v, width=7)
+        self.conn_port_ent.pack(side="right", padx=(4, 0))
+        ttk.Label(cn_top, text="Port:", font=("Segoe UI", 8, "bold")).pack(side="right", padx=(8, 0))
+        self.conn_cb = ttk.Combobox(cn_top, textvariable=self.conn_choice_v, state="readonly", width=26)
+        self.conn_cb.pack(side="left", fill="x", expand=True)
+        self.conn_cb.bind("<<ComboboxSelected>>", self._on_connection_combo_change)
+        self._conn_list_frame = tk.Frame(conn_col, bg=UI_CARD_BG, bd=1, relief="sunken", padx=8, pady=4)
+        self._conn_list_frame._keep_bg = True
+        self._conn_list_frame.pack(fill="x", pady=(6, 0))
+
+        self._mk_wrapped_caption(c2, "Services:").grid(row=5, column=0, sticky="nw", pady=(10, 7))
         svc_col = ttk.Frame(c2)
-        svc_col.grid(row=4, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=9)
+        svc_col.grid(row=5, column=1, columnspan=3, sticky="nsew", padx=(8, 0), pady=7)
         self._ws_services_col = svc_col
         s_top = ttk.Frame(svc_col)
         s_top.pack(fill="x")
@@ -1552,9 +1677,9 @@ class SharedConsoleSetupForm(tk.Frame):
         self._svc_list_frame._keep_bg = True
         self._svc_list_frame.pack(fill="both", expand=True, pady=(8, 0))
 
-        self._mk_wrapped_caption(c2, "Workspace Folders:").grid(row=5, column=0, sticky="w", pady=9)
+        self._mk_wrapped_caption(c2, "Workspace Folders:").grid(row=6, column=0, sticky="w", pady=7)
         fr_f = ttk.Frame(c2)
-        fr_f.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=9)
+        fr_f.grid(row=6, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=7)
         w_ws_addf, self.ws_add_folder_btn = self._make_fixed_action_btn(
             fr_f, "Add Folder", lambda: self._append_folder_to(self.wf_v, "Add Workspace Folder", "workspace"), px_w=w_bw, px_h=w_bh,
         )
@@ -1562,15 +1687,15 @@ class SharedConsoleSetupForm(tk.Frame):
         self.ws_folders_ent = ttk.Entry(fr_f, textvariable=self.wf_v, width=40)
         self.ws_folders_ent.pack(side="left", fill="x", expand=True)
 
-        self._build_deployed_capabilities_bar(c2, "workspace", row=6)
+        self._build_deployed_capabilities_bar(c2, "workspace", row=7)
 
         ws_foot = ttk.Frame(c2)
-        ws_foot.grid(row=7, column=0, columnspan=4, sticky="ew", pady=(10, 2))
+        ws_foot.grid(row=8, column=0, columnspan=4, sticky="ew", pady=(10, 2))
         w_ws_save, self.verify_ws_btn = self._make_fixed_action_btn(ws_foot, "Verify / Save", self._verify_save_workspace, px_w=w_bw, px_h=w_bh, accent=True)
         w_ws_save.pack(side="right")
         w_ws_chk, self.check_ws_btn = self._make_fixed_action_btn(ws_foot, "Check / Test", self._check_test_workspace, px_w=w_bw, px_h=w_bh)
         w_ws_chk.pack(side="right", padx=(0, 8))
-        ws_wraps: list[tk.Frame] = [w_this_pc, w_add_svc, w_ws_addf, w_ws_chk]
+        ws_wraps: list[tk.Frame] = [w_this_pc, w_add_conn, w_add_svc, w_ws_addf, w_ws_chk]
         if self._on_open_admin_workspaces is not None:
             w_ws_mgr, self.ws_manage_btn = self._make_fixed_action_btn(ws_foot, "Manage Workspaces", self._on_open_admin_workspaces, px_w=w_bw, px_h=w_bh)
             w_ws_mgr.pack(side="right", padx=(0, 8))
@@ -1582,6 +1707,8 @@ class SharedConsoleSetupForm(tk.Frame):
 
         self.ws_action_btn_wraps: list[tk.Frame] = ws_wraps
         self._refresh_panel_badge("workspace")
+        self._refresh_connection_dropdown()
+        self._render_connections_list()
         self._refresh_service_dropdown()
         self._render_services_list()
 
@@ -1663,11 +1790,38 @@ class SharedConsoleSetupForm(tk.Frame):
         return bar
 
     def _on_capability_selected(self, scope_kind: str, bucket: str, name: str) -> None:
+        if bucket in ("skills", "tools"):
+            self._apply_capability_filter(scope_kind)
         info = self._cap_bars.get(scope_kind) or {}
         prefix = {"skills": "skill", "tools": "tool", "templates": "template"}.get(bucket, "skill")
         desc = (info.get("descriptions") or {}).get(f"{prefix}:{name}", "")
         if desc:
             self._set_panel_badge(scope_kind, f"{prefix.title()} '{name}': {desc[:110]}", "blue")
+
+    def _apply_capability_filter(self, scope_kind: str) -> dict[str, Any]:
+        """Dynamically filter Tools by the active Skill, and Templates by active Skill + Tool."""
+        bar = self._cap_bars.get(scope_kind)
+        caps = self._cap_data.get(scope_kind)
+        if not bar or not caps:
+            return {}
+        sel_sk = bar["skills_v"].get().strip()
+        sel_tl = bar["tools_v"].get().strip()
+        filt = bk.filter_capabilities_for_selection(caps, selected_skill=sel_sk, selected_tool=sel_tl)
+        disp_tools = list(filt.get("display_tools") or [])
+        disp_tpls = list(filt.get("display_templates") or [])
+        tool_opts = (["All Tools"] + disp_tools) if disp_tools else ["(none)"]
+        bar["tools_lbl"].configure(text=f"Tools ({len(disp_tools)})")
+        bar["tools_cb"].configure(values=tool_opts)
+        if bar["tools_v"].get() not in tool_opts:
+            bar["tools_v"].set("All Tools" if disp_tools else "(none)")
+            if sel_tl and sel_tl != "All Tools":
+                filt = bk.filter_capabilities_for_selection(caps, selected_skill=sel_sk, selected_tool="")
+                disp_tpls = list(filt.get("display_templates") or [])
+        bar["templates_lbl"].configure(text=f"Templates ({len(disp_tpls)})")
+        bar["templates_cb"].configure(values=disp_tpls or ["(none)"])
+        if bar["templates_v"].get() not in disp_tpls:
+            bar["templates_v"].set(disp_tpls[0] if disp_tpls else "(none)")
+        return filt
 
     def _capability_context_for(self, scope_kind: str) -> dict[str, Any]:
         hi_pt, subs = proj.normalize_project_type_and_subcategories(
@@ -1683,6 +1837,7 @@ class SharedConsoleSetupForm(tk.Frame):
             "project_type": hi_pt,
             "subcategories": subs,
             "workspace_os": self.wo_v.get().strip() or "Windows",
+            "connections": list(self._connections or []),
             "services": [str(s.get("name") or s.get("service_name") or "") for s in (self._services or [])],
             "scope_key": scope_key,
             "scope_label": scope_label or scope_kind.title(),
@@ -1690,7 +1845,7 @@ class SharedConsoleSetupForm(tk.Frame):
         }
 
     def refresh_deployed_capabilities(self, scope_kind: str | None = None) -> dict[str, dict[str, Any]]:
-        """Populate the read-only Skills / Tools / Templates dropdowns for one or all scopes."""
+        """Populate plain-English Skills / Tools / Templates dropdowns with dynamic Skill -> Tool -> Template filtering."""
         targets = [scope_kind] if scope_kind else list(self._cap_bars.keys())
         out: dict[str, dict[str, Any]] = {}
         for sk in targets:
@@ -1700,16 +1855,21 @@ class SharedConsoleSetupForm(tk.Frame):
             caps = bk.get_deployed_capabilities(sk, self._capability_context_for(sk), app_root=self._app_root)
             pend = self._pending_attachments.get(sk) or {}
             bar["descriptions"] = dict(caps.get("descriptions") or {})
-            for key, label in (("skills", "Skills"), ("tools", "Tools"), ("templates", "Templates")):
+            for key, kind_s in (("skills", "skill"), ("tools", "tool"), ("templates", "template")):
                 vals = list(caps.get(key) or [])
                 for extra in pend.get(key) or []:
                     if extra not in vals:
                         vals.append(extra)
                 caps[key] = vals
-                bar[f"{key}_lbl"].configure(text=f"{label} ({len(vals)})")
-                bar[f"{key}_cb"].configure(values=vals)
-                if bar[f"{key}_v"].get() not in vals:
-                    bar[f"{key}_v"].set(vals[0] if vals else "(none)")
+                caps[f"display_{key}"] = [bk.capability_friendly_label(kind_s, v) for v in vals]
+            self._cap_data[sk] = caps
+            disp_sk = list(caps.get("display_skills") or [])
+            sk_opts = (["All Skills"] + disp_sk) if disp_sk else ["(none)"]
+            bar["skills_lbl"].configure(text=f"Skills ({len(disp_sk)})")
+            bar["skills_cb"].configure(values=sk_opts)
+            if bar["skills_v"].get() not in sk_opts:
+                bar["skills_v"].set("All Skills" if disp_sk else "(none)")
+            self._apply_capability_filter(sk)
             out[sk] = caps
         return out
 
@@ -1729,7 +1889,17 @@ class SharedConsoleSetupForm(tk.Frame):
             self.refresh_deployed_capabilities(scope_kind)
             bar = self._cap_bars.get(scope_kind)
             if bar and aname:
-                bar[f"{bucket}_v"].set(aname)
+                flbl = bk.capability_friendly_label(asset_kind.strip().lower(), aname)
+                if bucket == "skills":
+                    bar["skills_v"].set(flbl)
+                    self._apply_capability_filter(scope_kind)
+                elif bucket == "tools":
+                    bar["skills_v"].set("All Skills")
+                    self._apply_capability_filter(scope_kind)
+                    bar["tools_v"].set(flbl)
+                    self._apply_capability_filter(scope_kind)
+                else:
+                    bar["templates_v"].set(flbl)
             self._set_panel_badge(scope_kind, str(res.get("summary") or "Attached."), "green")
         elif res.get("action") == "ai_request":
             self._set_panel_badge(scope_kind, str(res.get("summary") or "Sent to Cline."), "amber")
@@ -1760,15 +1930,19 @@ class SharedConsoleSetupForm(tk.Frame):
             font=("Segoe UI", 8), justify="left",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
         cat = bk.list_catalog_assets(self._app_root)
+        def _friendly_vals(k_name: str) -> list[str]:
+            bkey = {"Skill": "skills", "Tool": "tools", "Template": "templates"}[k_name]
+            ak = k_name.lower()
+            return sorted({bk.capability_friendly_label(ak, cid) for cid in cat[bkey].keys()}, key=lambda s: s.lower())
         kind_v = tk.StringVar(value="Skill")
         query_v = tk.StringVar(value="")
         ttk.Label(frm, text="Type:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=4)
         k_cb = ttk.Combobox(frm, textvariable=kind_v, values=("Skill", "Tool", "Template"), state="readonly", width=18)
         k_cb.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
         ttk.Label(frm, text="Select or Describe:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", pady=4)
-        q_cb = ttk.Combobox(frm, textvariable=query_v, values=sorted(cat["skills"].keys()), width=42)
+        q_cb = ttk.Combobox(frm, textvariable=query_v, values=_friendly_vals("Skill"), width=44)
         q_cb.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
-        k_cb.bind("<<ComboboxSelected>>", lambda _e: q_cb.configure(values=sorted(cat[{"Skill": "skills", "Tool": "tools", "Template": "templates"}[kind_v.get()]].keys())))
+        k_cb.bind("<<ComboboxSelected>>", lambda _e: q_cb.configure(values=_friendly_vals(kind_v.get())))
         btns = ttk.Frame(frm)
         btns.grid(row=3, column=0, columnspan=2, sticky="e", pady=(12, 0))
         def _submit() -> None:
@@ -1839,43 +2013,61 @@ class SharedConsoleSetupForm(tk.Frame):
         # Row 4: Skills, Tools and Templates bar directly under Project Template (left edge of Skills aligned with col 1)
         self._build_deployed_capabilities_bar(c3, "project", row=4)
 
-        # Row 5: Compact 3-column Focus Presets (starter bundles driving Skills, Tools & Templates above)
-        self._mk_wrapped_caption(c3, "Focus Presets:").grid(row=5, column=0, sticky="nw", pady=(6, 4))
+        # Row 5: Compact 3-column Focus Areas (starter bundles driving Skills, Tools & Templates above)
+        self._mk_wrapped_caption(c3, "Project Focus Areas:").grid(row=5, column=0, sticky="nw", pady=(6, 4))
         self._proj_subcats_frame = ttk.Frame(c3)
         self._proj_subcats_frame.grid(row=5, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
         for _ci in range(3):
             self._proj_subcats_frame.columnconfigure(_ci, weight=1)
 
-        # Row 6: Project Scope / Description + Standalone App toggle + Preferred IDE (for Software Application)
-        self._mk_wrapped_caption(c3, "Scope & Options:").grid(row=6, column=0, sticky="nw", pady=(4, 4))
+        # Row 6: User-Friendly Project Summary (multi-line, readable) + Clear Plain-English Options
+        self._proj_scope_caption_lbl = self._mk_wrapped_caption(c3, "Project Summary & Options:")
+        self._proj_scope_caption_lbl.grid(row=6, column=0, sticky="nw", pady=(4, 4))
         scope_box = ttk.Frame(c3)
         scope_box.grid(row=6, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=(4, 4))
         sc_top = ttk.Frame(scope_box)
         sc_top.pack(fill="x")
-        self.proj_scope_ent = ttk.Entry(sc_top, textvariable=self.p_scope_v, width=40)
-        self.proj_scope_ent.pack(side="left", fill="x", expand=True)
-        self.proj_ai_provision_btn = tk.Button(
-            sc_top, text="AI Provision", command=self._run_ai_scope_provisioning,
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg="#dbeafe", fg="#0c2d57", activebackground="#bfdbfe", padx=8, pady=1,
+        sc_txt_wrap = ttk.Frame(sc_top)
+        sc_txt_wrap.pack(side="left", fill="x", expand=True)
+        self.proj_scope_txt = tk.Text(
+            sc_txt_wrap, height=3, wrap="word", font=("Segoe UI", 9),
+            bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken",
         )
-        self.proj_ai_provision_btn.pack(side="right", padx=(6, 0))
-        self.proj_add_sub_btn = tk.Button(
-            sc_top, text="+ Sub-Project", command=lambda: self._on_add_subproject() if callable(self._on_add_subproject) else None,
+        sc_sb = ttk.Scrollbar(sc_txt_wrap, orient="vertical", command=self.proj_scope_txt.yview)
+        self.proj_scope_txt.configure(yscrollcommand=sc_sb.set)
+        self.proj_scope_txt.pack(side="left", fill="both", expand=True)
+        sc_sb.pack(side="right", fill="y")
+        self.proj_scope_ent = self.proj_scope_txt
+        init_scope_txt = self._format_scope_for_display(self.p_scope_v.get())
+        if init_scope_txt:
+            self.proj_scope_txt.insert("1.0", init_scope_txt)
+        self.proj_scope_txt.bind("<KeyRelease>", self._on_scope_text_key)
+        self.p_scope_v.trace_add("write", self._on_scope_var_changed)
+
+        sc_btns = ttk.Frame(sc_top)
+        sc_btns.pack(side="right", fill="y", padx=(6, 0))
+        self.proj_ai_provision_btn = tk.Button(
+            sc_btns, text="Auto-Setup Tools", command=self._run_ai_scope_provisioning,
             font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", padx=8, pady=1,
+            bg="#dbeafe", fg="#0c2d57", activebackground="#bfdbfe", padx=8, pady=2,
+        )
+        self.proj_ai_provision_btn.pack(fill="x", pady=(0, 3))
+        self.proj_add_sub_btn = tk.Button(
+            sc_btns, text="+ Sub-Project", command=lambda: self._on_add_subproject() if callable(self._on_add_subproject) else None,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", padx=8, pady=2,
         )
         if callable(self._on_add_subproject):
-            self.proj_add_sub_btn.pack(side="right", padx=(6, 0))
+            self.proj_add_sub_btn.pack(fill="x")
         sc_opt = ttk.Frame(scope_box)
-        sc_opt.pack(fill="x", pady=(4, 0))
+        sc_opt.pack(fill="x", pady=(5, 0))
         self.proj_standalone_chk = ttk.Checkbutton(
-            sc_opt, text="Standalone Application (bundle Core AI Primer Agent)",
+            sc_opt, text="Package as Standalone Windows App",
             variable=self.p_standalone_v, command=self._on_standalone_toggle,
         )
         self.proj_standalone_chk.pack(side="left")
         self.proj_build_exe_btn = tk.Button(
-            sc_opt, text="Build Standalone .exe", command=self._trigger_build_standalone_exe,
+            sc_opt, text="Build Windows App (.exe)", command=self._trigger_build_standalone_exe,
             font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
             bg="#dcfce7", fg="#14532d", activebackground="#bbf7d0", padx=8, pady=1,
         )
@@ -1883,7 +2075,7 @@ class SharedConsoleSetupForm(tk.Frame):
             self.proj_build_exe_btn.pack(side="left", padx=(8, 0))
             self._sync_build_exe_btn()
         self._proj_ide_wrap = ttk.Frame(sc_opt)
-        ttk.Label(self._proj_ide_wrap, text="IDE:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(12, 4))
+        ttk.Label(self._proj_ide_wrap, text="Code Editor:", font=("Segoe UI", 8, "bold")).pack(side="left", padx=(12, 4))
         self.proj_ide_cb = ttk.Combobox(
             self._proj_ide_wrap, textvariable=self.p_ide_v, values=list(proj.PREFERRED_IDES), state="readonly", width=18,
         )
@@ -2439,6 +2631,8 @@ class SharedConsoleSetupForm(tk.Frame):
         self._set_subtree_enabled(getattr(self, "_task_card", None), True)
         self._apply_key_field_locks()
         self._sync_github_button_states()
+        self._sync_oi_deploy_btn_state()
+        self._sync_ws_add_btn_states()
 
         for key in ("llm", "workspace", "project", "task"):
             if self._panel_errors.get(key):
@@ -2447,6 +2641,472 @@ class SharedConsoleSetupForm(tk.Frame):
                 self._set_panel_badge(key, self._panel_success.get(key) or "Verified & Saved", "green")
             else:
                 self._set_panel_badge(key, "Not Verified — click Verify / Save", "amber")
+
+    # --- Project Summary Formatter & Workspace Connections (OS-aware, Local/Remote) ---
+    @staticmethod
+    def _format_scope_for_display(raw: str) -> str:
+        """Convert long single-line comma/semicolon-delimited technical strings into readable lines."""
+        txt = str(raw or "").strip()
+        if not txt or "\n" in txt or len(txt) <= 110:
+            return txt
+        lead, rest = ("", txt)
+        if ":" in txt and txt.index(":") < 90:
+            lead, rest = [x.strip() for x in txt.split(":", 1)]
+        parts = [p.strip().rstrip(".") for p in re.split(r"\s*[;,]\s*", rest) if p.strip()]
+        if len(parts) < 3:
+            return txt
+        lines = ([f"{lead}:"] if lead else []) + [f"• {p}" for p in parts]
+        return "\n".join(lines)
+
+    def _on_scope_text_key(self, *_a) -> None:
+        if self._syncing_scope_txt or not hasattr(self, "proj_scope_txt"):
+            return
+        self._syncing_scope_txt = True
+        try:
+            self.p_scope_v.set(self.proj_scope_txt.get("1.0", "end-1c").strip())
+        finally:
+            self._syncing_scope_txt = False
+        self._mark_dirty("project")
+
+    def _on_scope_var_changed(self, *_a) -> None:
+        if self._syncing_scope_txt or not hasattr(self, "proj_scope_txt") or not self.proj_scope_txt.winfo_exists():
+            return
+        self._syncing_scope_txt = True
+        try:
+            disp = self._format_scope_for_display(self.p_scope_v.get())
+            if disp != self.proj_scope_txt.get("1.0", "end-1c").strip():
+                self.proj_scope_txt.delete("1.0", "end")
+                if disp:
+                    self.proj_scope_txt.insert("1.0", disp)
+        finally:
+            self._syncing_scope_txt = False
+
+    def _is_remote_workspace(self) -> bool:
+        return hpb.is_remote_workspace_host(self.wh_v.get(), self.wp_v.get())
+
+    def _on_workspace_host_change(self, *_a) -> None:
+        if self._loading or not hasattr(self, "conn_cb"):
+            return
+        self._refresh_connection_dropdown()
+
+    def _ws_vault_path(self) -> Path | None:
+        return getattr(self._app, "_vault_path", None)
+
+    def _sync_workspace_creds_ui(self) -> None:
+        """Update the encrypted DPAPI Login Credentials button and badge for Local vs. Remote Workspace."""
+        btn = getattr(self, "ws_creds_btn", None)
+        lbl = getattr(self, "_ws_creds_lbl", None)
+        if btn is None or not btn.winfo_exists():
+            return
+        remote = self._is_remote_workspace()
+        try:
+            if not remote:
+                btn.configure(state="disabled", bg="#f4f4f4", fg="#888888", relief="flat", cursor="arrow")
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(text="Local (Not Needed)", fg="#555555")
+                return
+            btn.configure(state="normal", bg="#e6e6e6", fg="#000000", relief="raised", cursor="hand2")
+            proto, port = self._best_deploy_connection()
+            cred = bk.get_target_credential(self.wh_v.get().strip(), port, proto, vault_path=self._ws_vault_path())
+            if lbl is not None and lbl.winfo_exists():
+                if cred.get("has_credential"):
+                    mode_lbl = {"password": "DPAPI Encrypted", "ssh_key": "SSH Key", "sso": "Windows SSO"}.get(str(cred.get("auth_mode") or "password"), "DPAPI")
+                    u_tag = f" ({cred['user']})" if cred.get("user") else ""
+                    lbl.configure(text=f"Saved ({mode_lbl}){u_tag}", fg=BRAG_HEX["green"])
+                else:
+                    lbl.configure(text="Login Required (Not Set)", fg=BRAG_HEX["amber"])
+        except tk.TclError:
+            pass
+
+    def save_workspace_credentials(
+        self, username: str, password: str = "", *, auth_mode: str = "password", key_path: str = "",
+    ) -> dict[str, Any]:
+        """Encrypt and save remote Workspace login credentials strictly in per-user Windows DPAPI vault."""
+        host = self.wh_v.get().strip()
+        proto, port = self._best_deploy_connection()
+        res = bk.save_target_credential(
+            host, port, proto, username, password,
+            auth_mode=auth_mode, key_path=key_path, vault_path=self._ws_vault_path(),
+        )
+        self._sync_workspace_creds_ui()
+        self._set_panel_badge("workspace", f"Login credentials encrypted & saved in Windows DPAPI vault for {host}.", "green")
+        return res
+
+    def _open_workspace_credentials_dialog(self) -> None:
+        """Modal dialog to save/clear remote Workspace login credentials encrypted via Windows DPAPI."""
+        if not self._is_remote_workspace():
+            return
+        host = self.wh_v.get().strip()
+        proto, port = self._best_deploy_connection()
+        cur = bk.get_target_credential(host, port, proto, vault_path=self._ws_vault_path())
+        dlg = tk.Toplevel(self._app)
+        dlg.title(f"Encrypted Login Credentials — {host}")
+        dlg.transient(self._app)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(
+            frm,
+            text="Credentials are encrypted with Windows DPAPI (your Windows account only)\n"
+                 "in Data\\vault.dpapi. Plaintext passwords are NEVER written to Project files, SQLite, or logs.",
+            font=("Segoe UI", 8), justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        mode_map = {"Password (Encrypted DPAPI)": "password", "SSH Private Key File": "ssh_key", "Current Windows Login (SSO)": "sso"}
+        rev_map = {v: k for k, v in mode_map.items()}
+        mode_v = tk.StringVar(value=rev_map.get(str(cur.get("auth_mode") or "password"), "Password (Encrypted DPAPI)"))
+        user_v = tk.StringVar(value=str(cur.get("user") or ""))
+        pw_v = tk.StringVar(value="")
+        key_v = tk.StringVar(value=str(cur.get("key_path") or ""))
+        ttk.Label(frm, text="Login Method:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Combobox(frm, textvariable=mode_v, values=list(mode_map.keys()), state="readonly", width=34).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(frm, text="Username:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=user_v, width=34).grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(frm, text="Password:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=pw_v, show="•", width=34).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
+        pw_hint = "(Encrypted password already saved — leave blank to keep existing)" if cur.get("password") else "(Encrypted via Windows DPAPI on save)"
+        ttk.Label(frm, text=pw_hint, font=("Segoe UI", 7)).grid(row=4, column=1, sticky="w", padx=(8, 0))
+        ttk.Label(frm, text="SSH Key File:", font=("Segoe UI", 9, "bold")).grid(row=5, column=0, sticky="w", pady=4)
+        kf = ttk.Frame(frm)
+        kf.grid(row=5, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Entry(kf, textvariable=key_v, width=26).pack(side="left", fill="x", expand=True)
+        ttk.Button(kf, text="Browse...", command=lambda: key_v.set(filedialog.askopenfilename(parent=dlg, title="Select SSH Private Key") or key_v.get())).pack(side="right", padx=(4, 0))
+
+        def _do_save() -> None:
+            am = mode_map.get(mode_v.get(), "password")
+            u = user_v.get().strip()
+            if am != "sso" and not u:
+                messagebox.showwarning("Username Required", "Enter a remote Username before saving.", parent=dlg)
+                return
+            self.save_workspace_credentials(u, pw_v.get(), auth_mode=am, key_path=key_v.get().strip())
+            dlg.destroy()
+
+        def _do_clear() -> None:
+            bk.delete_target_credential(host, port, proto, vault_path=self._ws_vault_path())
+            self._sync_workspace_creds_ui()
+            self._set_panel_badge("workspace", f"Cleared saved DPAPI credentials for {host}.", "amber")
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        ttk.Button(btns, text="Cancel", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Save Encrypted", command=_do_save).pack(side="right")
+        if cur.get("has_credential"):
+            ttk.Button(btns, text="Clear Saved", command=_do_clear).pack(side="left")
+
+    def detect_workspace_open_interpreter(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Detect whether Open Interpreter is already installed on this Workspace (auto-probed locally, cached for remote)."""
+        host = self.wh_v.get().strip() or "127.0.0.1"
+        ws_os = self.wo_v.get().strip() or self._detect_os()
+        remote = self._is_remote_workspace()
+        ckey = (host.lower(), ws_os.lower())
+        if not hpb.supports_open_interpreter(ws_os):
+            return {"ok": False, "installed": False, "supported": False, "summary": f"Not supported on {ws_os}"}
+        if not remote:
+            if refresh or ckey not in self._oi_probe_cache:
+                self._oi_probe_cache[ckey] = bk.probe_oi_workspace(
+                    "localhost", os_type=ws_os, protocol="local",
+                    app_root=self._app_root, include_version=bool(refresh),
+                )
+            res = dict(self._oi_probe_cache[ckey])
+            res["supported"] = True
+            return res
+        if refresh:
+            proto, port = self._best_deploy_connection()
+            self._oi_probe_cache[ckey] = bk.probe_oi_workspace(
+                host, os_type=ws_os, protocol=proto, port=port,
+                app_root=self._app_root, vault_path=self._ws_vault_path(),
+            )
+        if ckey in self._oi_probe_cache:
+            res = dict(self._oi_probe_cache[ckey])
+            res["supported"] = True
+            return res
+        listed = any("open interpreter" in str(c.get("name") or "").lower() for c in self._connections)
+        return {"ok": listed, "installed": listed, "supported": True, "summary": ("Open Interpreter listed in Connections" if listed else "Not checked yet")}
+
+    def _sync_oi_deploy_btn_state(self) -> None:
+        """Enable/label Open Interpreter button based on OS support AND live installed detection."""
+        self._sync_workspace_creds_ui()
+        btn = getattr(self, "ws_deploy_oi_btn", None)
+        if btn is None or not btn.winfo_exists():
+            return
+        ws_os = self.wo_v.get()
+        if not hpb.supports_open_interpreter(ws_os):
+            try:
+                btn.configure(text="Deploy Open Interpreter", state="disabled", bg="#f4f4f4", fg="#888888", relief="flat", cursor="arrow")
+            except tk.TclError:
+                pass
+            return
+        oi_info = self.detect_workspace_open_interpreter(refresh=False)
+        installed = bool(oi_info.get("installed"))
+        if installed and (not self._is_remote_workspace()) and not any("open interpreter" in str(c.get("name") or "").lower() for c in self._connections):
+            self._connections.append({
+                "name": "Open Interpreter (Local)", "protocol": "open-interpreter", "port": 0,
+                "description": str(oi_info.get("summary") or "Already installed locally"),
+            })
+            self._sync_ws_add_btn_states()
+        try:
+            if installed:
+                btn.configure(text="Open Interpreter (Installed)", state="normal", bg="#dcfce7", fg="#14532d", relief="raised", cursor="hand2")
+            else:
+                btn.configure(text="Deploy Open Interpreter", state="normal", bg="#dbeafe", fg="#0c2d57", relief="raised", cursor="hand2")
+        except tk.TclError:
+            pass
+
+    def _refresh_connection_dropdown(self) -> None:
+        if not hasattr(self, "conn_cb"):
+            return
+        labels, mapping = hpb.connection_display_options(self.wo_v.get(), is_remote=self._is_remote_workspace())
+        self._conn_map = mapping
+        self.conn_cb.configure(values=labels)
+        if self.conn_choice_v.get() not in labels and labels:
+            self.conn_choice_v.set(labels[0])
+        elif not labels:
+            self.conn_choice_v.set("")
+        self._on_connection_combo_change()
+        self._sync_oi_deploy_btn_state()
+
+    def _sync_ws_add_btn_states(self) -> None:
+        """Enable 'Add Connection' and 'Add Service' ONLY when the currently selected dropdown item is not yet deployed."""
+        def _set_btn(btn: Any, enabled: bool) -> None:
+            if btn is None or not btn.winfo_exists():
+                return
+            try:
+                if enabled:
+                    btn.configure(state="normal", bg="#e6e6e6", fg="#000000", relief="raised", cursor="hand2")
+                else:
+                    btn.configure(state="disabled", bg="#f4f4f4", fg="#888888", relief="flat", cursor="arrow")
+            except tk.TclError:
+                pass
+
+        # 1) Connections: enabled only if current dropdown item (+ port) is NOT already in self._connections
+        conn_en = False
+        cat_c = self._conn_map.get(self.conn_choice_v.get().strip()) if hasattr(self, "_conn_map") else None
+        if cat_c:
+            raw_cp = (self.conn_port_v.get() or "").strip()
+            try:
+                c_port = max(0, min(65535, int(raw_cp))) if raw_cp else int(cat_c.get("port") or 0)
+            except ValueError:
+                c_port = -1
+            c_key = (str(cat_c["name"]).lower(), c_port)
+            conn_en = not any((str(c.get("name") or "").lower(), int(c.get("port") or 0)) == c_key for c in (self._connections or []))
+        _set_btn(getattr(self, "add_conn_btn", None), conn_en)
+
+        # 2) Services: enabled only if current dropdown item (+ port) is NOT already in self._services
+        svc_en = False
+        choice_s = self.svc_choice_v.get().strip() if hasattr(self, "svc_choice_v") else ""
+        if choice_s == hpb.OTHER_SERVICE_OPTION:
+            raw_nm = (self.other_svc_name_v.get() or "").strip()
+            if not raw_nm:
+                svc_en = True
+            else:
+                nm_s = raw_nm.split(" - ", 1)[0].strip() if " - " in raw_nm else raw_nm
+                try:
+                    s_port = max(0, min(65535, int((self.other_svc_port_v.get() or "0").strip() or "0")))
+                except ValueError:
+                    s_port = -1
+                s_key = (nm_s.lower(), s_port)
+                svc_en = not any((str(s.get("name") or "").lower(), int(s.get("port") or 0)) == s_key for s in (self._services or []))
+        else:
+            cat_s = self._svc_map.get(choice_s) if hasattr(self, "_svc_map") else None
+            if cat_s:
+                raw_sp = (self.svc_port_v.get() or "").strip()
+                try:
+                    s_port = max(0, min(65535, int(raw_sp))) if raw_sp else int(cat_s.get("port") or 0)
+                except ValueError:
+                    s_port = -1
+                s_key = (str(cat_s["name"]).lower(), s_port)
+                svc_en = not any((str(s.get("name") or "").lower(), int(s.get("port") or 0)) == s_key for s in (self._services or []))
+        _set_btn(getattr(self, "add_svc_btn", None), svc_en)
+
+    def _on_connection_combo_change(self, *_a) -> None:
+        cat = self._conn_map.get(self.conn_choice_v.get()) or {}
+        def_p = int(cat.get("port") or 0)
+        self.conn_port_v.set(str(def_p) if def_p > 0 else "")
+        self._sync_ws_add_btn_states()
+
+    def _add_selected_connection(self) -> None:
+        cat = self._conn_map.get(self.conn_choice_v.get().strip())
+        if not cat:
+            return
+        raw_p = (self.conn_port_v.get() or "").strip()
+        if raw_p:
+            try:
+                p_int = max(0, min(65535, int(raw_p)))
+            except ValueError:
+                self._set_panel_badge("workspace", "Connection Port must be a number (0-65535).", "red")
+                return
+        else:
+            p_int = int(cat.get("port") or 0)
+        entry = {"name": cat["name"], "protocol": cat.get("protocol", "local"), "port": p_int, "description": cat.get("description", "")}
+        key = (entry["name"].lower(), int(entry["port"]))
+        if not any((c["name"].lower(), int(c.get("port") or 0)) == key for c in self._connections):
+            self._connections.append(entry)
+        self._render_connections_list()
+        self._mark_dirty("workspace")
+        self.refresh_hierarchy_tree(select_id="workspace")
+
+    def _remove_connection(self, idx: int) -> None:
+        if 0 <= idx < len(self._connections):
+            self._connections.pop(idx)
+            self._render_connections_list()
+            self._mark_dirty("workspace")
+            self.refresh_hierarchy_tree(select_id="workspace")
+
+    def _render_connections_list(self) -> None:
+        if not hasattr(self, "_conn_list_frame") or not self._conn_list_frame.winfo_exists():
+            return
+        for ch in self._conn_list_frame.winfo_children():
+            ch.destroy()
+        if not self._connections:
+            ttk.Label(self._conn_list_frame, text="No connections added — pick an OS connection above and click Add Connection.", font=("Segoe UI", 8)).pack(anchor="w")
+            self.refresh_deployed_capabilities("workspace")
+            self._sync_ws_add_btn_states()
+            return
+        for idx, conn in enumerate(self._connections):
+            row = ttk.Frame(self._conn_list_frame)
+            row.pack(fill="x", pady=1)
+            desc = str(conn.get("description") or "").strip()
+            lbl = hpb.format_connection_entry(conn) + (f" — {desc}" if desc else "")
+            ttk.Label(row, text=f"• {lbl}", font=("Segoe UI", 8)).pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="Remove", command=lambda i=idx: self._remove_connection(i), width=8).pack(side="right")
+        self.refresh_deployed_capabilities("workspace")
+        self._sync_ws_add_btn_states()
+        if not self._loading:
+            self._sync_panel_locks()
+
+    def _best_deploy_connection(self) -> tuple[str, int]:
+        """Pick the best command-capable connection (Local, WinRM, or SSH) for Open Interpreter deployment."""
+        if not self._is_remote_workspace():
+            return "local", 0
+        for c in self._connections:
+            pr = str(c.get("protocol") or "").strip().lower()
+            if pr in ("winrm", "winrm-https", "ssh", "ssh-dpapi", "ssh-key", "powershell"):
+                return pr, int(c.get("port") or 0)
+        pr0 = self.wp_v.get().strip().lower()
+        try:
+            pt0 = int((self.wpt_v.get() or "0").strip() or "0")
+        except ValueError:
+            pt0 = 0
+        if pr0 in ("winrm", "winrm-https", "ssh", "ssh-dpapi", "ssh-key", "powershell"):
+            return pr0, pt0
+        return ("winrm", 5985) if "win" in (self.wo_v.get() or "").strip().lower() else ("ssh-dpapi", 22)
+
+    def deploy_open_interpreter_for_workspace(
+        self, *, user: str = "", model: str = "", base_url: str = "",
+        repair: bool = False, dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Deploy Open Interpreter into the current local or remote Workspace and attach it to Connections on success."""
+        host = self.wh_v.get().strip() or "127.0.0.1"
+        ws_os = self.wo_v.get().strip() or self._detect_os()
+        proto, port = self._best_deploy_connection()
+        eff_model = (model or self.mv.get().strip() or "qwen3:32b-q4_K_M").strip()
+        eff_url = (base_url or self.uv.get().strip() or "http://127.0.0.1:11434/v1").strip()
+        res = bk.deploy_oi_to_workspace(
+            host, os_type=ws_os, protocol=proto, port=port, user=user,
+            model=eff_model, base_url=eff_url, repair=repair, dry_run=dry_run,
+            app_root=self._app_root, vault_path=self._ws_vault_path(),
+        )
+        self._last_oi_deploy_result = res
+        if res.get("ok") and not dry_run:
+            self._oi_probe_cache[(host.lower(), ws_os.lower())] = {"ok": True, "installed": True, "summary": res.get("summary", "")}
+            cname = "Open Interpreter (Remote Agent)" if self._is_remote_workspace() else "Open Interpreter (Local)"
+            if not any("open interpreter" in str(c.get("name") or "").lower() for c in self._connections):
+                self._connections.append({"name": cname, "protocol": "open-interpreter", "port": 0, "description": "AI assistant deployed on this Workspace"})
+                self._render_connections_list()
+                self._mark_dirty("workspace")
+                self.refresh_hierarchy_tree(select_id="workspace")
+            self._sync_oi_deploy_btn_state()
+        self._set_panel_badge("workspace", str(res.get("summary") or "Deploy checked."), ("green" if res.get("ok") else "red"))
+        return res
+
+    def _open_deploy_oi_dialog(self) -> None:
+        """Dialog to check status, preview plan (dry run), or deploy Open Interpreter into this Workspace."""
+        ws_os = self.wo_v.get().strip() or self._detect_os()
+        if not hpb.supports_open_interpreter(ws_os):
+            self._set_panel_badge(
+                "workspace",
+                f"Open Interpreter deploy is only supported on Windows 11, macOS, and Linux Servers/Workstations (not '{ws_os}').",
+                "amber",
+            )
+            return
+        host = self.wh_v.get().strip() or "127.0.0.1"
+        proto, port = self._best_deploy_connection()
+        remote = self._is_remote_workspace()
+        dlg = tk.Toplevel(self._app)
+        dlg.title(f"Open Interpreter — {self.wn_v.get().strip() or host}")
+        dlg.transient(self._app)
+        dlg.grab_set()
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text="Target Workspace:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(frm, text=f"{self.wn_v.get().strip() or host} ({host} | {ws_os} | {proto.upper()}{f':{port}' if port else ''})", font=("Segoe UI", 9)).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=4)
+        cred_row = ttk.Frame(frm)
+        cred_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
+        cred_lbl = tk.Label(cred_row, text="", bg=PANE_EN_BG, font=("Segoe UI", 8, "bold"), anchor="w")
+        cred_lbl.pack(side="left", fill="x", expand=True)
+        def _refresh_cred_lbl() -> None:
+            if not remote:
+                cred_lbl.configure(text="Credentials: Local PC (no remote login needed)", fg="#555555")
+            else:
+                cr = bk.get_target_credential(host, port, proto, vault_path=self._ws_vault_path())
+                if cr.get("has_credential"):
+                    cred_lbl.configure(text=f"Credentials: Encrypted DPAPI login saved ({cr.get('user') or 'SSO'})", fg=BRAG_HEX["green"])
+                else:
+                    cred_lbl.configure(text="Credentials: Not set — click 'Login Credentials...' to save encrypted login", fg=BRAG_HEX["amber"])
+        if remote:
+            ttk.Button(cred_row, text="Login Credentials...", command=lambda: (self._open_workspace_credentials_dialog(), _refresh_cred_lbl())).pack(side="right")
+        _refresh_cred_lbl()
+        url_v = tk.StringVar(value=self.uv.get().strip() or "http://192.168.0.16:11434/v1")
+        mdl_v = tk.StringVar(value=self.mv.get().strip() or "qwen3:32b-q4_K_M")
+        rep_v = tk.BooleanVar(value=False)
+        for r_i, (cap, var) in enumerate((("LLM Server URL:", url_v), ("LLM Model:", mdl_v)), start=2):
+            ttk.Label(frm, text=cap, font=("Segoe UI", 9, "bold")).grid(row=r_i, column=0, sticky="w", pady=4)
+            ttk.Entry(frm, textvariable=var, width=40).grid(row=r_i, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Checkbutton(frm, text="Repair / update existing Open Interpreter configuration", variable=rep_v).grid(row=4, column=1, sticky="w", padx=(8, 0), pady=4)
+        out_txt = tk.Text(frm, height=6, width=64, wrap="word", font=("Consolas", 8), bg=UI_CARD_BG, fg="#000000", bd=1, relief="sunken")
+        out_txt.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(8, 6))
+
+        def _show(txt: str) -> None:
+            if out_txt.winfo_exists():
+                out_txt.delete("1.0", "end")
+                out_txt.insert("1.0", txt)
+
+        def _run_action(mode: str) -> None:
+            if mode == "deploy" and remote:
+                if not messagebox.askyesno("Confirm Remote Deployment", f"Deploy/configure Open Interpreter on remote Workspace '{host}' ({ws_os}) via {proto.upper()}?", parent=dlg):
+                    return
+            _show("Checking..." if mode == "probe" else "Working...")
+            def _bg() -> None:
+                if mode == "probe":
+                    r = self.detect_workspace_open_interpreter(refresh=True)
+                    inst_s = "ALREADY INSTALLED" if r.get("installed") else "Not Installed"
+                    extra = f"\nBinary: {r.get('binary')}" if r.get("binary") else ""
+                    if r.get("llm") and isinstance(r["llm"], dict) and r["llm"].get("model"):
+                        extra += f"\nConfigured Model: {r['llm']['model']} ({r['llm'].get('base_url', '')})"
+                    msg = f"Status: {inst_s}\n{r.get('summary') or r.get('error') or ''}{extra}"
+                    try:
+                        self._app.after(0, self._sync_oi_deploy_btn_state)
+                    except Exception:
+                        pass
+                else:
+                    r = self.deploy_open_interpreter_for_workspace(model=mdl_v.get().strip(), base_url=url_v.get().strip(), repair=bool(rep_v.get()), dry_run=(mode == "dry"))
+                    msg = f"{r.get('summary', '')}\n\n{r.get('stdout', '')}" + (f"\nErrors:\n{r.get('stderr', '')}" if r.get("stderr") else "")
+                try:
+                    self._app.after(0, lambda m=msg: _show(m))
+                except Exception:
+                    pass
+            threading.Thread(target=_bg, daemon=True).start()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Button(btns, text="Close", command=dlg.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Deploy / Configure", command=lambda: _run_action("deploy")).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Preview Plan", command=lambda: _run_action("dry")).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Check Status", command=lambda: _run_action("probe")).pack(side="left")
+        _run_action("probe")
 
     # --- Workspace Services Dropdown + Other (Name/Description + Port) & Folders ---
     def _set_this_pc(self) -> None:
@@ -2457,6 +3117,9 @@ class SharedConsoleSetupForm(tk.Frame):
         self.wo_v.set(self._detect_os())
         self.wp_v.set("local")
         self.wpt_v.set("0")
+        self._connections = hpb.default_connections_for_workspace(self.wo_v.get(), is_remote=False)
+        self._refresh_connection_dropdown()
+        self._render_connections_list()
         self._on_workspace_os_change()
 
     def _on_workspace_protocol_change(self, *_a) -> None:
@@ -2468,11 +3131,13 @@ class SharedConsoleSetupForm(tk.Frame):
         # Auto-fill default port only when blank/0 or still at another protocol's default (never overwrite custom ports!)
         if cur in defaults:
             self.wpt_v.set(str(bk.PROTOCOL_DEFAULT_PORTS.get(proto, 0)))
+        self._refresh_connection_dropdown()
         self._mark_dirty("workspace")
 
     def _on_workspace_os_change(self, *_a) -> None:
         if self.is_key_fields_locked("workspace"):
             return
+        self._refresh_connection_dropdown()
         self._refresh_service_dropdown()
         self._sync_templates_for_context()
         self._mark_dirty("workspace")
@@ -2626,6 +3291,7 @@ class SharedConsoleSetupForm(tk.Frame):
             cat = self._svc_map.get(choice) or {}
             def_p = int(cat.get("port") or 0)
             self.svc_port_v.set(str(def_p) if def_p > 0 else "")
+        self._sync_ws_add_btn_states()
 
     def _add_selected_service(self) -> None:
         choice = self.svc_choice_v.get().strip()
@@ -2682,12 +3348,14 @@ class SharedConsoleSetupForm(tk.Frame):
         if not self._services:
             ttk.Label(self._svc_list_frame, text="No services attached yet — pick a Service above and click Add Service.", font=("Segoe UI", 8)).pack(anchor="w")
             self.refresh_deployed_capabilities("workspace")
+            self._sync_ws_add_btn_states()
             return
         for idx, svc in enumerate(self._services):
             row = ttk.Frame(self._svc_list_frame)
             row.pack(fill="x", pady=1)
             ttk.Label(row, text=f"• {hpb.format_service_entry(svc)}", font=("Segoe UI", 8)).pack(side="left", fill="x", expand=True)
             ttk.Button(row, text="Remove", command=lambda i=idx: self._remove_service(i), width=8).pack(side="right")
+        self._sync_ws_add_btn_states()
         if not self._loading:
             self._sync_panel_locks()
 
@@ -3117,10 +3785,19 @@ class SharedConsoleSetupForm(tk.Frame):
             "protocol": self.wp_v.get().strip() or "local",
             "port": p_int,
             "url": self.wu_v.get().strip(),
+            "connections": list(self._connections),
             "services": list(self._services),
             "folders": self._split_folders(self.wf_v.get()),
         }
         res = bk.check_test_workspace(ws_data)
+        if res.get("ok") and hpb.supports_open_interpreter(ws_data["os_type"]):
+            remote = self._is_remote_workspace()
+            proto_d, port_d = self._best_deploy_connection()
+            if (not remote) or bk.has_target_credential(ws_data["host"], port_d, proto_d, vault_path=self._ws_vault_path()):
+                oi_r = self.detect_workspace_open_interpreter(refresh=True)
+                res["open_interpreter"] = oi_r
+                res.setdefault("details", []).append(oi_r.get("summary") or "")
+                self._sync_oi_deploy_btn_state()
         self._last_check_result = res
         self._set_panel_badge("workspace", res["summary"], ("green" if res["ok"] else "red"))
         return res
@@ -3197,6 +3874,7 @@ class SharedConsoleSetupForm(tk.Frame):
         ws_data = {
             "name": nm, "host": host, "os_type": os_t, "protocol": self.wp_v.get().strip() or "local",
             "port": p_int, "url": self.wu_v.get().strip(),
+            "connections": list(self._connections),
             "services": list(self._services),
             "folders": self._split_folders(self.wf_v.get()),
         }
@@ -3339,7 +4017,12 @@ class SharedConsoleSetupForm(tk.Frame):
 
     def _verify_save_task(self) -> bool:
         task_data = self._collect_task_form_payload()
-        title = task_data["title"]
+        _pdt, title = bk.split_task_date_prefix(task_data["title"])
+        task_data["title"] = title
+        if _pdt and not str(task_data.get("created_date") or "").strip():
+            task_data["created_date"] = _pdt
+        if title != self.tt_v.get().strip():
+            self.tt_v.set(title)
         pdir = task_data["project_folder"]
         item_type = task_data["item_type"]
         problems: list[str] = []

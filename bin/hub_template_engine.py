@@ -27,37 +27,203 @@ def normalize_os_family(os_str: str) -> str:
         return "Windows"
     if any(k in low for k in ("mac", "darwin", "osx", "os x")):
         return "macOS"
-    if any(k in low for k in ("linux", "ubuntu", "debian", "centos", "rhel", "fedora", "alpine", "unix")):
+    if any(k in low for k in ("network", "router", "switch", "firewall", "printer", "peripheral", "appliance", "ups", "camera", "iot", "nas", "access point")):
+        return "Network Device"
+    if any(k in low for k in ("linux", "ubuntu", "debian", "centos", "rhel", "rocky", "alma", "fedora", "arch", "manjaro", "suse", "alpine", "unix", "proxmox")):
         return "Linux"
     return "Cross-Platform"
 
 
-SERVICE_CATALOG: tuple[dict[str, Any], ...] = (
-    {"name": "PowerShell", "port": 0, "description": "Default Windows scripting & automation shell (PS 5.1 / pwsh)", "os_families": ("Windows", "Linux", "macOS"), "project_types": ("PowerShell", "IT Services", "C# / VB.NET", "Excel VBA", "Python")},
-    {"name": "Bash Shell", "port": 0, "description": "Default non-Windows scripting & automation shell (Linux / macOS)", "os_families": ("Linux", "macOS"), "project_types": ("IT Services", "Python", "PHP", "C / C++", "WordPress & Websites")},
-    {"name": "SSH", "port": 22, "description": "Secure Shell remote administration", "os_families": ("Linux", "macOS", "Windows"), "project_types": ("IT Services", "PowerShell", "WordPress & Websites", "PHP", "Python", "C / C++")},
-    {"name": "WinRM", "port": 5985, "description": "Windows Remote Management / PowerShell", "os_families": ("Windows",), "project_types": ("PowerShell", "IT Services", "C# / VB.NET")},
-    {"name": "WinRM HTTPS", "port": 5986, "description": "Encrypted Windows Remote Management", "os_families": ("Windows",), "project_types": ("PowerShell", "IT Services", "C# / VB.NET")},
-    {"name": "RDP", "port": 3389, "description": "Remote Desktop Protocol", "os_families": ("Windows",), "project_types": ("IT Services", "PowerShell")},
-    {"name": "SMB / File Share", "port": 445, "description": "Windows / Samba file sharing", "os_families": ("Windows", "Linux", "macOS"), "project_types": ("IT Services", "PowerShell", "Excel VBA")},
-    {"name": "DNS", "port": 53, "description": "Domain Name System resolver/server", "os_families": ("All",), "project_types": ("IT Services", "WordPress & Websites")},
-    {"name": "HTTP", "port": 80, "description": "Web server (HTTP)", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services", "C# / VB.NET")},
-    {"name": "HTTPS", "port": 443, "description": "TLS-encrypted Web / API server", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services", "C# / VB.NET")},
-    {"name": "WordPress", "port": 80, "description": "WordPress CMS & WP-CLI site", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP")},
-    {"name": "Apache", "port": 80, "description": "Apache HTTP Server (XAMPP / httpd)", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "IT Services")},
-    {"name": "Nginx", "port": 80, "description": "Nginx web server / reverse proxy", "os_families": ("Linux", "macOS", "Windows"), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services")},
-    {"name": "IIS", "port": 80, "description": "Windows Internet Information Services", "os_families": ("Windows",), "project_types": ("C# / VB.NET", "PowerShell", "IT Services", "WordPress & Websites")},
-    {"name": "MySQL / MariaDB", "port": 3306, "description": "MySQL / MariaDB database", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services")},
-    {"name": "PostgreSQL", "port": 5432, "description": "PostgreSQL database", "os_families": ("All",), "project_types": ("Python", "PHP", "C# / VB.NET", "IT Services")},
-    {"name": "SQL Server", "port": 1433, "description": "Microsoft SQL Server", "os_families": ("Windows", "Linux"), "project_types": ("C# / VB.NET", "PowerShell", "Excel VBA", "IT Services")},
-    {"name": "PHP / Xdebug", "port": 9003, "description": "PHP runtime & Xdebug debugger", "os_families": ("All",), "project_types": ("PHP", "WordPress & Websites")},
-    {"name": "Python App", "port": 8000, "description": "Python web service / API / script host", "os_families": ("All",), "project_types": ("Python",)},
-    {"name": ".NET / ASP.NET", "port": 5000, "description": ".NET / ASP.NET Core service", "os_families": ("All",), "project_types": ("C# / VB.NET",)},
-    {"name": "C / C++ Service", "port": 8080, "description": "Compiled native daemon or service", "os_families": ("All",), "project_types": ("C / C++",)},
-    {"name": "Excel / Office", "port": 0, "description": "Microsoft Excel workbook automation", "os_families": ("Windows", "macOS"), "project_types": ("Excel VBA",)},
-    {"name": "Docker", "port": 2375, "description": "Container runtime / Docker Engine", "os_families": ("Linux", "Windows", "macOS"), "project_types": ("IT Services", "PowerShell", "Python", "PHP", "C# / VB.NET")},
-    {"name": "SMTP / Mail", "port": 587, "description": "Outbound mail submission / relay", "os_families": ("All",), "project_types": ("IT Services", "WordPress & Websites")},
+def supports_open_interpreter(os_type: str) -> bool:
+    """Return True ONLY for Windows 11, macOS, and Linux Servers/Workstations.
+
+    Ancillary network devices (switches, routers, printers, firewalls, appliances) and
+    unsupported OS editions cannot host Open Interpreter.
+    """
+    low = (os_type or "").strip().lower()
+    if not low:
+        return False
+    if any(k in low for k in (
+        "network", "router", "switch", "printer", "peripheral", "firewall",
+        "appliance", "ups", "camera", "iot", "nas", "access point", "modem",
+    )):
+        return False
+    if any(k in low for k in ("windows 11", "win 11", "win11", "windows (11)")):
+        return True
+    if any(k in low for k in ("mac", "darwin", "osx", "os x")):
+        return True
+    if any(k in low for k in ("linux", "ubuntu", "debian", "centos", "rhel", "rocky", "alma", "fedora", "arch", "manjaro", "suse", "alpine", "proxmox")):
+        return True
+    return False
+
+
+CONNECTION_CATALOG: tuple[dict[str, Any], ...] = (
+    # Localhost / 127.0.0.1 Workspace Connections (never remote protocols)
+    {"name": "Local PowerShell", "protocol": "local", "port": 0, "description": "Run Windows PowerShell commands directly on this PC", "os_families": ("Windows",), "scope": "local"},
+    {"name": "Local Command Prompt", "protocol": "local", "port": 0, "description": "Run standard Windows command-line tools on this PC", "os_families": ("Windows",), "scope": "local"},
+    {"name": "Local Terminal (Bash / Zsh)", "protocol": "local", "port": 0, "description": "Run shell commands directly on this computer", "os_families": ("Linux", "macOS"), "scope": "local"},
+    {"name": "Local File System", "protocol": "local", "port": 0, "description": "Direct local folder and file access on this computer", "os_families": ("Windows", "Linux", "macOS"), "scope": "local"},
+    {"name": "Open Interpreter (Local)", "protocol": "open-interpreter", "port": 0, "description": "Local AI assistant running on this Windows 11, macOS, or Linux machine", "os_families": ("Windows", "Linux", "macOS"), "scope": "local", "requires_oi_os": True},
+    # Remote Workspace Connections (OS- and device-specific)
+    {"name": "Windows Remote PowerShell (WinRM)", "protocol": "winrm", "port": 5985, "description": "Remote PowerShell management for Windows PCs & Servers", "os_families": ("Windows",), "scope": "remote"},
+    {"name": "Windows Remote PowerShell (HTTPS)", "protocol": "winrm-https", "port": 5986, "description": "Encrypted remote PowerShell management for Windows", "os_families": ("Windows",), "scope": "remote"},
+    {"name": "Remote Desktop (RDP)", "protocol": "rdp", "port": 3389, "description": "Graphical Windows Remote Desktop session", "os_families": ("Windows",), "scope": "remote"},
+    {"name": "Secure Shell (SSH)", "protocol": "ssh-dpapi", "port": 22, "description": "Encrypted remote terminal & file transfer (OpenSSH)", "os_families": ("Linux", "macOS", "Windows", "Network Device"), "scope": "remote"},
+    {"name": "Remote Desktop (xRDP)", "protocol": "rdp", "port": 3389, "description": "Graphical Linux desktop over RDP protocol", "os_families": ("Linux",), "scope": "remote"},
+    {"name": "Remote Desktop (VNC)", "protocol": "vnc", "port": 5900, "description": "Graphical remote screen access over VNC", "os_families": ("Linux",), "scope": "remote"},
+    {"name": "Screen Sharing (VNC)", "protocol": "vnc", "port": 5900, "description": "Built-in macOS Screen Sharing graphical remote desktop", "os_families": ("macOS",), "scope": "remote"},
+    {"name": "Web Management Console (HTTPS)", "protocol": "https", "port": 443, "description": "Encrypted browser admin console for switches, routers, firewalls & printers", "os_families": ("Network Device",), "scope": "remote"},
+    {"name": "Web Management Console (HTTP)", "protocol": "http", "port": 80, "description": "Browser admin console for network devices & printers", "os_families": ("Network Device",), "scope": "remote"},
+    {"name": "Network Monitoring (SNMP)", "protocol": "snmp", "port": 161, "description": "Read-only SNMP health & status polling for network equipment", "os_families": ("Network Device",), "scope": "remote"},
+    {"name": "Network Printing (IPP)", "protocol": "ipp", "port": 631, "description": "Internet Printing Protocol for network printers", "os_families": ("Network Device",), "scope": "remote"},
+    {"name": "Open Interpreter (Remote Agent)", "protocol": "open-interpreter", "port": 0, "description": "Deployable AI assistant for remote Windows 11, macOS, or Linux servers/workstations", "os_families": ("Windows", "Linux", "macOS"), "scope": "remote", "requires_oi_os": True},
 )
+
+# Running application / infrastructure Services (strictly separate from Workspace Connections)
+SERVICE_CATALOG: tuple[dict[str, Any], ...] = (
+    {"name": "Web Server (HTTP)", "port": 80, "description": "Standard web server (HTTP)", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services", "C# / VB.NET")},
+    {"name": "Secure Web Server (HTTPS)", "port": 443, "description": "Encrypted web / API server (HTTPS)", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services", "C# / VB.NET")},
+    {"name": "WordPress", "port": 80, "description": "WordPress website & admin tools", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP")},
+    {"name": "Apache Web Server", "port": 80, "description": "Apache HTTP Server (XAMPP / httpd)", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "IT Services")},
+    {"name": "Nginx Web Server", "port": 80, "description": "Nginx web server / reverse proxy", "os_families": ("Linux", "macOS", "Windows"), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services")},
+    {"name": "Windows Web Server (IIS)", "port": 80, "description": "Windows Internet Information Services", "os_families": ("Windows",), "project_types": ("C# / VB.NET", "PowerShell", "IT Services", "WordPress & Websites")},
+    {"name": "MySQL / MariaDB Database", "port": 3306, "description": "MySQL or MariaDB database server", "os_families": ("All",), "project_types": ("WordPress & Websites", "PHP", "Python", "IT Services")},
+    {"name": "PostgreSQL Database", "port": 5432, "description": "PostgreSQL database server", "os_families": ("All",), "project_types": ("Python", "PHP", "C# / VB.NET", "IT Services")},
+    {"name": "Microsoft SQL Server", "port": 1433, "description": "Microsoft SQL Server database", "os_families": ("Windows", "Linux"), "project_types": ("C# / VB.NET", "PowerShell", "Excel VBA", "IT Services")},
+    {"name": "Docker Engine", "port": 2375, "description": "Docker container host service", "os_families": ("Linux", "Windows", "macOS"), "project_types": ("IT Services", "PowerShell", "Python", "PHP", "C# / VB.NET")},
+    {"name": "Proxmox VE Web Console", "port": 8006, "description": "Proxmox VE virtualization host interface", "os_families": ("Linux",), "project_types": ("IT Services",)},
+    {"name": "File Share (SMB)", "port": 445, "description": "Windows / Samba network file sharing", "os_families": ("Windows", "Linux", "macOS"), "project_types": ("IT Services", "PowerShell", "Excel VBA")},
+    {"name": "DNS Server", "port": 53, "description": "Domain Name System resolver/server", "os_families": ("All",), "project_types": ("IT Services", "WordPress & Websites")},
+    {"name": "Mail Server (SMTP)", "port": 587, "description": "Outbound email submission / relay", "os_families": ("All",), "project_types": ("IT Services", "WordPress & Websites")},
+    {"name": "PHP Debugger (Xdebug)", "port": 9003, "description": "PHP runtime & Xdebug live debugger", "os_families": ("All",), "project_types": ("PHP", "WordPress & Websites")},
+    {"name": "Python Web App / API", "port": 8000, "description": "Python web service or API server", "os_families": ("All",), "project_types": ("Python",)},
+    {"name": ".NET Web App / API", "port": 5000, "description": ".NET / ASP.NET Core web service", "os_families": ("All",), "project_types": ("C# / VB.NET",)},
+    {"name": "C / C++ Application Service", "port": 8080, "description": "Compiled native daemon or service", "os_families": ("All",), "project_types": ("C / C++",)},
+    {"name": "Microsoft Excel Automation", "port": 0, "description": "Excel workbook & macro automation", "os_families": ("Windows", "macOS"), "project_types": ("Excel VBA",)},
+)
+
+
+_LOCAL_HOSTNAMES_CACHE: frozenset[str] | None = None
+
+
+def _get_local_hostnames() -> frozenset[str]:
+    """Return cached local host aliases with zero blocking DNS / reverse-DNS lookups."""
+    global _LOCAL_HOSTNAMES_CACHE
+    if _LOCAL_HOSTNAMES_CACHE is None:
+        import socket
+        names = {"", "localhost", "127.0.0.1", "::1", ".", "this pc"}
+        try:
+            hn = socket.gethostname().strip().lower()
+            if hn:
+                names.add(hn)
+                names.add(f"{hn}.local")
+        except Exception:
+            pass
+        cn = os.environ.get("COMPUTERNAME", "").strip().lower()
+        if cn:
+            names.add(cn)
+        _LOCAL_HOSTNAMES_CACHE = frozenset(names)
+    return _LOCAL_HOSTNAMES_CACHE
+
+
+def is_remote_workspace_host(host: str = "", protocol: str = "") -> bool:
+    """Return True when the workspace targets a remote machine rather than localhost/127.0.0.1/this PC."""
+    h = (host or "").strip().lower()
+    p = (protocol or "").strip().lower()
+    if not h or h in ("localhost", "127.0.0.1", "::1", ".", "this pc"):
+        return False
+    if h in _get_local_hostnames() and p in ("", "local", "http", "https"):
+        return False
+    return True
+
+
+def list_connections_for_workspace(workspace_os: str = "", *, is_remote: bool = False) -> list[dict[str, Any]]:
+    """Return OS-appropriate available Connections for localhost/127.0.0.1 vs. a remote machine."""
+    os_fam = normalize_os_family(workspace_os)
+    oi_ok = supports_open_interpreter(workspace_os)
+    scope = "remote" if (is_remote or os_fam == "Network Device") else "local"
+    out = []
+    for item in CONNECTION_CATALOG:
+        if item.get("scope") != scope:
+            continue
+        if item.get("requires_oi_os") and not oi_ok:
+            continue
+        osf = item.get("os_families") or ("All",)
+        if "All" in osf or os_fam == "Cross-Platform" or os_fam in osf:
+            out.append(dict(item))
+    if not out and scope == "local":
+        out = [dict(i) for i in CONNECTION_CATALOG if i.get("scope") == "local" and (not i.get("requires_oi_os") or oi_ok)]
+    return out
+
+
+def connection_display_options(workspace_os: str = "", *, is_remote: bool = False) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Return dropdown labels (`Name (:Port)`) + map to connection dict for a Workspace."""
+    labels, mapping = [], {}
+    for conn in list_connections_for_workspace(workspace_os, is_remote=is_remote):
+        p = int(conn.get("port") or 0)
+        lbl = f"{conn['name']} (:{p})" if p > 0 else conn["name"]
+        labels.append(lbl)
+        mapping[lbl] = conn
+    return labels, mapping
+
+
+def default_connections_for_workspace(workspace_os: str = "", *, is_remote: bool = False) -> list[dict[str, Any]]:
+    """Return sensible starter Connection entries for a local or remote Workspace based on OS."""
+    os_fam = normalize_os_family(workspace_os)
+    avail = list_connections_for_workspace(workspace_os, is_remote=is_remote)
+    if not is_remote:
+        return avail[:1]
+    if os_fam == "Windows":
+        return [c for c in avail if c.get("protocol") in ("winrm", "rdp")] or avail[:2]
+    if os_fam in ("Linux", "macOS", "Network Device"):
+        return [c for c in avail if c.get("protocol") == "ssh-dpapi"] or avail[:1]
+    return avail[:1]
+
+
+def normalize_connection_entries(raw: Any) -> list[dict[str, Any]]:
+    """Normalize saved Connection entries into [{name, protocol, port, description}]."""
+    out, seen = [], set()
+    by_name = {c["name"].lower(): c for c in CONNECTION_CATALOG}
+    by_proto = {str(c.get("protocol") or "").lower(): c for c in CONNECTION_CATALOG}
+    items = raw if isinstance(raw, list) else ([x.strip() for x in str(raw or "").split(",") if x.strip()] if raw else [])
+    for it in items:
+        if isinstance(it, dict):
+            nm = str(it.get("name") or it.get("service_app") or "").strip()
+            proto = str(it.get("protocol") or "").strip().lower()
+            desc = str(it.get("description") or "").strip()
+            cat = by_name.get(nm.lower()) or by_proto.get(proto)
+            nm = nm or (str(cat["name"]) if cat else "")
+            proto = proto or (str(cat.get("protocol") or "local") if cat else "local")
+            desc = desc or (str(cat.get("description") or "") if cat else "")
+            try:
+                port = max(0, min(65535, int(it.get("port") or 0)))
+            except (TypeError, ValueError):
+                port = int(cat.get("port") or 0) if cat else 0
+        else:
+            txt = str(it or "").strip()
+            if not txt:
+                continue
+            m = re.match(r"^(.*?)\s*\(:?(\d+)\)\s*(?:[-—]\s*(.*))?$", txt)
+            nm, port, desc = (m.group(1).strip(), max(0, min(65535, int(m.group(2)))), (m.group(3) or "").strip()) if m else (txt, 0, "")
+            cat = by_name.get(nm.lower()) or by_proto.get(nm.lower())
+            proto = str(cat.get("protocol") or "local") if cat else "local"
+            if cat:
+                port = port or int(cat.get("port") or 0)
+                desc = desc or str(cat.get("description") or "")
+        key = (nm.lower(), port)
+        if nm and key not in seen:
+            seen.add(key)
+            out.append({"name": nm, "protocol": proto or "local", "port": port, "description": desc})
+    return out
+
+
+def format_connection_entry(conn: dict[str, Any] | str) -> str:
+    """Format a normalized Workspace Connection cleanly for UI lists and tree nodes."""
+    if isinstance(conn, str):
+        return conn.strip()
+    nm = str(conn.get("name") or "").strip()
+    p = int(conn.get("port") or 0)
+    return f"{nm} (:{p})" if p > 0 else nm
 
 
 def list_services_for_context(project_type: str = "", workspace_os: str = "") -> list[dict[str, Any]]:

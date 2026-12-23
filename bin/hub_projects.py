@@ -126,6 +126,8 @@ PROJECT_TAXONOMY: dict[str, dict[str, dict]] = {
         "PHP": {"skills": ("php-pro", "sql-pro", "security-reviewer", "mcp-live-debugging"), "tools": ("XAMPP",), "mcps": ("xdebug", "mcp-debugger"), "template_dir": "PHP"},
         "C# / VB.NET": {"skills": ("csharp-expert", "msbuild", "sql-pro", "mcp-live-debugging"), "tools": (".NET SDK",), "mcps": ("mcp-debugger",), "template_dir": "C# - VB.NET"},
         "C / C++": {"skills": ("cpp-pro", "security-reviewer", "mcp-live-debugging"), "tools": ("CMake",), "mcps": ("mcp-debugger",), "template_dir": "C - C++"},
+        "Go": {"skills": ("debugging-wizard", "security-reviewer", "mcp-live-debugging"), "tools": ("Go (golang)",), "mcps": ("mcp-debugger",), "template_dir": "_Common"},
+        "Rust": {"skills": ("debugging-wizard", "security-reviewer", "mcp-live-debugging"), "tools": ("Rust (rustc / cargo)",), "mcps": ("mcp-debugger",), "template_dir": "_Common"},
         "Excel VBA & Office Automation": {"skills": ("excel-vba-ops", "xlsx"), "tools": ("ExcelCLI",), "mcps": ("mcp-debugger",), "template_dir": "Excel VBA"},
         "SQL & Databases": {"skills": ("sql-pro", "security-reviewer"), "tools": ("SQLite / DB CLI",), "mcps": ("mcp-debugger",), "template_dir": "Python"},
         "Other / Custom Language": {"skills": ("debugging-wizard", "security-reviewer"), "tools": (), "mcps": ("mcp-debugger",), "template_dir": "_Common"},
@@ -223,6 +225,181 @@ def resolve_subcategory_bundle(
         if td and td not in tpl_dirs:
             tpl_dirs.append(td)
     return {"project_type": [hi], "subcategories": subs, "skills": skills, "tools": tools, "mcps": mcps, "template_dirs": tpl_dirs}
+
+
+def detect_installed_ides(app_root: Path | None = None) -> list[dict[str, str]]:
+    """Detect already-installed IDEs/editors on Windows 11, macOS, and Linux (fast, zero-network)."""
+    import shutil
+    import sys
+
+    root = Path(app_root) if app_root else _hp.get_app_root()
+    found: list[dict[str, str]] = [
+        {"id": "cline", "name": "Embedded Cline / CLI", "path": "built-in"},
+    ]
+    if sys.platform == "win32":
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        lad = os.environ.get("LOCALAPPDATA", "")
+        vs_hits = [
+            p for base in (pf, pf86) if Path(base, "Microsoft Visual Studio").is_dir()
+            for p in Path(base, "Microsoft Visual Studio").glob("*/*/Common7/IDE/devenv.exe")
+        ]
+        if vs_hits:
+            found.append({"id": "visual_studio", "name": "Visual Studio", "path": str(vs_hits[0])})
+        code_p = shutil.which("code") or (str(Path(lad, "Programs", "Microsoft VS Code", "Code.exe")) if lad and Path(lad, "Programs", "Microsoft VS Code", "Code.exe").is_file() else "")
+        if code_p:
+            found.append({"id": "vscode", "name": "VS Code", "path": code_p})
+        nb_hits = list(Path(pf).glob("NetBeans*/netbeans/bin/netbeans64.exe")) if Path(pf).is_dir() else []
+        if nb_hits or shutil.which("netbeans"):
+            found.append({"id": "netbeans", "name": "Apache NetBeans", "path": str(nb_hits[0] if nb_hits else shutil.which("netbeans"))})
+        jb_dir = Path(pf, "JetBrains")
+        if jb_dir.is_dir() and any(jb_dir.iterdir()):
+            found.append({"id": "jetbrains", "name": "JetBrains IDE", "path": str(jb_dir)})
+        th = _hp.resolve_software_path(Path("Thonny") / "thonny.exe", root)
+        if th.is_file() or shutil.which("thonny"):
+            found.append({"id": "thonny", "name": "Thonny", "path": str(th if th.is_file() else shutil.which("thonny"))})
+    else:
+        for iid, nm, bins, app_p in (
+            ("vscode", "VS Code", ("code",), "/Applications/Visual Studio Code.app"),
+            ("netbeans", "Apache NetBeans", ("netbeans",), "/Applications/Apache NetBeans.app"),
+            ("jetbrains", "JetBrains IDE", ("idea", "pycharm", "rider"), "/Applications/IntelliJ IDEA.app"),
+            ("thonny", "Thonny", ("thonny",), "/Applications/Thonny.app"),
+        ):
+            hit = next((shutil.which(b) for b in bins if shutil.which(b)), None)
+            if not hit and sys.platform == "darwin" and Path(app_p).exists():
+                hit = app_p
+            if hit:
+                found.append({"id": iid, "name": nm, "path": str(hit)})
+    return found
+def _cap(
+    cid: str, label: str, default: bool, subcat: str,
+    skills: tuple[str, ...], tools: tuple[str, ...], mcps: tuple[str, ...],
+    install_kind: str, install_label: str, install_id: str = "",
+) -> dict:
+    return {
+        "id": cid, "label": label, "default": default, "subcat": subcat,
+        "skills": skills, "tools": tools, "mcps": mcps,
+        "install_kind": install_kind, "install_label": install_label, "install_id": install_id,
+    }
+
+
+PROJECT_TYPE_CAPABILITY_CHOICES: dict[str, list[dict]] = {
+    "IT Services": [
+        _cap("ssh_bash", "SSH & Bash (Linux / macOS)", True, "Linux (Debian/Ubuntu, Arch/Manjaro, RHEL)", ("bash-scripting", "cross-os-target-admin", "sysadmin-it-discovery"), ("SSH (OpenSSH / DPAPI)", "Bash (Linux / macOS)"), ("remote-ops",), "builtin", "Built-in OpenSSH / Git Bash"),
+        _cap("ps_winrm", "PowerShell & WinRM (Windows)", True, "Microsoft Windows & Active Directory / Entra", ("powershell-scripting", "cross-os-target-admin", "sysadmin-incident-diagnosis"), ("PowerShell (WinRM)",), ("remote-ops",), "builtin", "Built-in PowerShell"),
+        _cap("rdp", "Remote Desktop (RDP :3389)", False, "Microsoft Windows & Active Directory / Entra", ("cross-os-target-admin",), ("Remote Desktop UI (RDP :3389)",), ("remote-ops",), "builtin", "Built-in RDP"),
+        _cap("docker", "Docker & Containers", False, "Docker & Docker Compose", ("devops-engineer", "bash-scripting"), ("Docker", "Docker Compose"), ("remote-ops",), "pkg_mgr", "Install Docker (winget / brew / apt)", "docker"),
+        _cap("proxmox", "Proxmox & Virtualization", False, "Proxmox VE & Virtualization", ("devops-engineer", "monitoring-expert", "bash-scripting"), ("Proxmox CLI (qm/pct/pvesh)", "SSH (OpenSSH / DPAPI)"), ("remote-ops",), "builtin", "Uses SSH CLI"),
+        _cap("open_interpreter", "Open Interpreter Support", False, "", ("open-interpreter-ops",), ("Open Interpreter",), ("open-interpreter",), "cline_guided", "Install Open Interpreter (isolated venv)", "open_interpreter"),
+    ],
+    "Software Application": [
+        _cap("python", "Python", True, "Python", ("python-pro", "sql-pro", "security-reviewer"), ("Python", "Thonny"), ("mcp-debugger",), "builtin", "Bundled Portable Python"),
+        _cap("csharp", "C# / .NET", False, "C# / VB.NET", ("csharp-expert", "msbuild", "sql-pro"), (".NET SDK",), ("mcp-debugger",), "pkg_mgr", "Install .NET SDK (winget / brew / apt)", "dotnet_sdk"),
+        _cap("cpp", "C / C++", False, "C / C++", ("cpp-pro", "security-reviewer"), ("CMake",), ("mcp-debugger",), "pkg_mgr", "Install C/C++ Compiler & CMake", "cpp_toolchain"),
+        _cap("go", "Go (Golang)", False, "Go", ("debugging-wizard", "security-reviewer", "mcp-live-debugging"), ("Go (golang)",), ("mcp-debugger",), "pkg_mgr", "Install Go (winget / brew / apt)", "golang"),
+        _cap("rust", "Rust (Cargo / rustc)", False, "Rust", ("debugging-wizard", "security-reviewer", "mcp-live-debugging"), ("Rust (rustc / cargo)",), ("mcp-debugger",), "pkg_mgr", "Install Rust (rustup / winget / brew)", "rustup"),
+        _cap("java", "Java (JDK + NetBeans)", False, "Other / Custom Language", ("debugging-wizard", "security-reviewer"), ("Java JDK", "Apache NetBeans"), ("mcp-debugger",), "pkg_mgr", "Install OpenJDK + Apache NetBeans", "openjdk_netbeans"),
+        _cap("nodejs", "JavaScript / TypeScript / Node.js", False, "JavaScript / TypeScript / Node.js", ("web-design-guidelines", "debugging-wizard"), ("NodeJS",), ("mcp-debugger",), "builtin", "Bundled Portable Node.js"),
+        _cap("php", "PHP", False, "PHP", ("php-pro", "sql-pro"), ("XAMPP",), ("xdebug",), "portable", "Download Portable XAMPP", "xampp"),
+        _cap("powershell", "PowerShell Scripting", False, "PowerShell", ("powershell-scripting", "security-reviewer"), ("PowerShell (WinRM)",), (), "builtin", "Built-in PowerShell"),
+        _cap("excel_vba", "Excel VBA", False, "Excel VBA & Office Automation", ("excel-vba-ops", "xlsx"), ("ExcelCLI",), (), "portable", "Download Portable ExcelCLI", "excel_cli"),
+        _cap("live_debug", "Live Step Debugger (MCP)", True, "", ("mcp-live-debugging",), ("mcp-debugger MCP",), ("mcp-debugger",), "portable", "Download Portable Debugger MCP", "mcp_debugger"),
+    ],
+    "WordPress & Websites": [
+        _cap("xampp_stack", "Local Web Stack (XAMPP)", True, "WordPress (Local & Remote — Novamira / WP-CLI)", ("wp-project-triage", "wp-plugin-development", "php-pro"), ("XAMPP",), (), "portable", "Download Portable XAMPP", "xampp"),
+        _cap("wp_cli", "WP-CLI & WordPress Ops", True, "WordPress (Local & Remote — Novamira / WP-CLI)", ("wp-wpcli-and-ops", "wp-performance"), ("WP-CLI", "Novamira"), (), "portable", "Download Portable WP-CLI", "wp_cli"),
+        _cap("xdebug", "PHP Live Debugging (Xdebug MCP)", False, "", ("mcp-live-debugging",), ("xdebug MCP",), ("xdebug",), "portable", "Download Portable Xdebug MCP", "xdebug_mcp"),
+        _cap("web_devtools", "Browser DevTools Inspector (MCP)", True, "Static / Custom Websites & Web Apps", ("web-design-guidelines",), ("chrome-devtools MCP",), ("chrome-devtools",), "portable", "Download Chrome DevTools MCP", "chrome_devtools_mcp"),
+        _cap("ssh_deploy", "Remote Hosting (SSH / SFTP)", True, "E-Commerce / WooCommerce & Hosting Ops", ("bash-scripting", "security-reviewer"), ("SSH (OpenSSH / DPAPI)",), ("remote-ops",), "builtin", "Built-in OpenSSH"),
+    ],
+    "Custom": [
+        _cap("python", "Python", True, "", ("python-pro",), ("Python",), (), "builtin", "Bundled Portable Python"),
+        _cap("nodejs", "Node.js / JS / TS", False, "", ("debugging-wizard",), ("NodeJS",), (), "builtin", "Bundled Portable Node.js"),
+        _cap("ssh_bash", "SSH & Bash / Remote Ops", False, "", ("bash-scripting", "cross-os-target-admin"), ("SSH (OpenSSH / DPAPI)",), ("remote-ops",), "builtin", "Built-in OpenSSH"),
+        _cap("ps_winrm", "PowerShell Scripting", False, "", ("powershell-scripting",), ("PowerShell (WinRM)",), (), "builtin", "Built-in PowerShell"),
+        _cap("open_interpreter", "Open Interpreter Support", False, "", ("open-interpreter-ops",), ("Open Interpreter",), ("open-interpreter",), "cline_guided", "Install Open Interpreter", "open_interpreter"),
+        _cap("live_debug", "Live Step Debugger (MCP)", False, "", ("mcp-live-debugging",), ("mcp-debugger MCP",), ("mcp-debugger",), "portable", "Download Portable Debugger MCP", "mcp_debugger"),
+    ],
+}
+def detect_capability_software(cap_id: str, app_root: Path | None = None) -> tuple[bool, str]:
+    """Fast local check returning (is_installed, human_status_badge) for a capability choice."""
+    import shutil
+    import sys
+
+    root = Path(app_root) if app_root else _hp.get_app_root()
+    cid = str(cap_id or "").strip().lower()
+    if cid in ("ssh_bash", "ssh_deploy", "proxmox"):
+        hit = shutil.which("ssh") or (r"C:\Windows\System32\OpenSSH\ssh.exe" if sys.platform == "win32" and Path(r"C:\Windows\System32\OpenSSH\ssh.exe").is_file() else "")
+        return (bool(hit), "Installed (OpenSSH)" if hit else "Not detected")
+    if cid in ("ps_winrm", "powershell"):
+        hit = shutil.which("pwsh") or shutil.which("powershell")
+        return (bool(hit), "Installed (PowerShell)" if hit else "Not detected")
+    if cid == "rdp":
+        return (True, "Built-in (RDP)") if sys.platform == "win32" else (bool(shutil.which("xfreerdp")), "Installed" if shutil.which("xfreerdp") else "Optional RDP client")
+    if cid == "python":
+        py = _hp.resolve_software_path(Path("Thonny") / "python.exe", root)
+        return (True, "Installed (Python)") if (py.is_file() or shutil.which("python") or shutil.which("python3")) else (False, "Not detected")
+    if cid == "nodejs":
+        nd = _hp.resolve_software_path(Path("NodeJS") / "node.exe", root)
+        return (True, "Installed (Node.js)") if (nd.is_file() or shutil.which("node")) else (False, "Not detected")
+    if cid == "docker":
+        return (True, "Installed (Docker)") if shutil.which("docker") else (False, "Not detected")
+    if cid == "open_interpreter":
+        oi = shutil.which("interpreter") or str(root / "Software" / "OpenInterpreter" / "Scripts" / "interpreter.exe")
+        ok = bool(oi and Path(oi).is_file())
+        return (ok, "Installed (Open Interpreter)" if ok else "Not detected")
+    if cid == "csharp":
+        ides = [i["name"] for i in detect_installed_ides(root) if i["id"] == "visual_studio"]
+        if shutil.which("dotnet") or ides:
+            lbl = " & ".join((["Visual Studio"] if ides else []) + ([".NET SDK"] if shutil.which("dotnet") else []))
+            return True, f"Installed ({lbl})"
+        return False, "Not detected"
+    if cid == "cpp":
+        if shutil.which("g++") or shutil.which("clang++") or shutil.which("cl") or shutil.which("cmake"):
+            return True, "Installed (C/C++ toolchain)"
+        return False, "Not detected"
+    if cid == "go":
+        go_bin = shutil.which("go") or (r"C:\Program Files\Go\bin\go.exe" if sys.platform == "win32" and Path(r"C:\Program Files\Go\bin\go.exe").is_file() else "")
+        if not go_bin and sys.platform != "win32" and Path("/usr/local/go/bin/go").is_file():
+            go_bin = "/usr/local/go/bin/go"
+        return (True, "Installed (Go)") if go_bin else (False, "Not detected")
+    if cid == "rust":
+        cargo_home = Path.home() / ".cargo" / "bin" / ("rustc.exe" if sys.platform == "win32" else "rustc")
+        if shutil.which("rustc") or shutil.which("cargo") or cargo_home.is_file():
+            return True, "Installed (Rust / Cargo)"
+        return False, "Not detected"
+    if cid == "java":
+        ides = [i["name"] for i in detect_installed_ides(root) if i["id"] in ("netbeans", "jetbrains")]
+        if shutil.which("javac"):
+            return True, f"Installed (JDK{(' + ' + ides[0]) if ides else ''})"
+        return False, "Not detected"
+    if cid in ("php", "xampp_stack"):
+        return (True, "Installed (XAMPP / PHP)") if (Path(r"C:\xampp\php\php.exe").is_file() or shutil.which("php")) else (False, "Not detected")
+    if cid == "wp_cli":
+        wp_p = _hp.resolve_software_path(Path("WP-CLI") / "wp-cli.phar", root)
+        return (True, "Installed (WP-CLI)") if (wp_p.is_file() or shutil.which("wp")) else (False, "Not detected")
+    if cid == "excel_vba":
+        ex_p = _hp.resolve_software_path(Path("ExcelCLI") / "vba-edit.exe", root)
+        return (True, "Installed (ExcelCLI)") if (ex_p.is_file() or shutil.which("vba-edit")) else (False, "Not detected")
+    if cid in ("live_debug", "xdebug", "web_devtools"):
+        dbg_d = root / "Software" / "DebugTools"
+        ok = dbg_d.is_dir() and any(dbg_d.iterdir())
+        return (ok, "Installed (Portable MCP)" if ok else "Not detected")
+    return False, "Optional"
+
+
+def list_capability_choices_for_type(project_type: str, app_root: Path | None = None) -> list[dict]:
+    """Return context-filtered Skills & Tools choices annotated with live local detection + 1 curated FOSS install option."""
+    pt = str(project_type or "").strip()
+    base = PROJECT_TYPE_CAPABILITY_CHOICES.get(pt) or PROJECT_TYPE_CAPABILITY_CHOICES["Custom"]
+    out: list[dict] = []
+    for item in base:
+        row = dict(item)
+        inst_ok, det_txt = detect_capability_software(row["id"], app_root=app_root)
+        row["installed"] = inst_ok
+        row["detected_detail"] = det_txt
+        out.append(row)
+    return out
 
 
 def get_common_template_dir(templates_root: Path | None = None) -> Path:

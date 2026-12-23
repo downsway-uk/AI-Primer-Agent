@@ -19,10 +19,13 @@ import threading
 import tkinter as tk
 import urllib.parse
 from pathlib import Path
-from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, ttk
+from tkinter import filedialog, font as tkfont, scrolledtext, ttk
 from typing import Callable
 
+import hub_chat_ui as _hcui
 import hub_paths as _hp
+
+messagebox = _hcui.centered_messagebox
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -633,20 +636,28 @@ class SetupWizardApp(tk.Tk):
         self.existing_model_cb = ttk.Combobox(self._llm_existing_f, textvariable=self.existing_model_var, values=[])
         self.existing_model_cb.grid(row=3, column=1, columnspan=2, sticky="ew", pady=2)
 
-        # 2b. Deploy LocalLLM & Download Model pane
+        # 2b. Deploy LocalLLM & Download Model pane (live hardware-matched recommendations + full user choice)
         self._llm_local_f = ttk.Frame(s2)
         self._llm_local_f.columnconfigure(1, weight=1)
-        tk.Label(self._llm_local_f, textvariable=self.hw_info_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        self._detected_hw: dict = {}
+        hw_row = ttk.Frame(self._llm_local_f)
+        hw_row.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        tk.Label(hw_row, textvariable=self.hw_info_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+        self._make_btn(hw_row, "\u21bb Refresh Live", self._load_hardware_and_local_models, width=14).pack(side="right")
         ttk.Label(self._llm_local_f, text="Recommended Model:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
         self.local_model_cb = ttk.Combobox(self._llm_local_f, textvariable=self.local_model_var, values=[], state="readonly")
         self.local_model_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
         ttk.Label(self._llm_local_f, text="Search Hugging Face:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
         ttk.Entry(self._llm_local_f, textvariable=self.hf_query_var).grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=2)
         self._make_btn(self._llm_local_f, "Search HF", self._search_hf_models, width=14).grid(row=2, column=2, sticky="e", pady=2)
-        ttk.Label(self._llm_local_f, text="Or Direct GGUF URL:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Label(self._llm_local_f, text="Or URL / Local .gguf:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
         ttk.Entry(self._llm_local_f, textvariable=self.custom_gguf_url_var).grid(row=3, column=1, sticky="ew", padx=(0, 6), pady=2)
-        self.deploy_local_btn = self._make_btn(self._llm_local_f, "Deploy LocalLLM & Download", self._deploy_local_llm_and_model, width=24)
-        self.deploy_local_btn.grid(row=3, column=2, sticky="e", pady=2)
+        act_row = ttk.Frame(self._llm_local_f)
+        act_row.grid(row=3, column=2, sticky="e", pady=2)
+        self.browse_gguf_btn = self._make_btn(act_row, "Browse Local...", self._browse_local_gguf, width=13)
+        self.browse_gguf_btn.pack(side="left", padx=(0, 4))
+        self.deploy_local_btn = self._make_btn(act_row, "Deploy LocalLLM & Download", self._deploy_local_llm_and_model, width=24)
+        self.deploy_local_btn.pack(side="left")
 
         # 2c. Cloud AI Provider pane
         self._llm_cloud_f = ttk.Frame(s2)
@@ -789,16 +800,31 @@ class SetupWizardApp(tk.Tk):
 
         threading.Thread(target=_probe, daemon=True).start()
 
+    def _browse_local_gguf(self) -> None:
+        picked = filedialog.askopenfilename(
+            parent=self,
+            title="Select Local GGUF Model File",
+            filetypes=[("GGUF Models", "*.gguf"), ("All Files", "*.*")],
+        )
+        if picked:
+            self.custom_gguf_url_var.set(picked)
+            self.llm_verify_var.set(f"Selected local model: {Path(picked).name} — click Deploy LocalLLM & Download to activate.")
+
     def _load_hardware_and_local_models(self) -> None:
+        self.hw_info_var.set("Detecting hardware & discovering best live GGUF models from Hugging Face...")
+
         def _hw():
             try:
                 import hub_portable_llm as pllm
-                hw = pllm.detect_host_hardware(Path(self.dir_var.get().strip() or str(default_install_dir())))
-                recs = pllm.get_compatible_models(hw, include_oversized=False)
-                downloaded = pllm.list_downloaded_models(Path(self.dir_var.get().strip() or str(default_install_dir())))
-                self._q.put(("hw_loaded", (hw, recs, downloaded)))
+                tdir = Path(self.dir_var.get().strip() or str(default_install_dir()))
+                hw = pllm.detect_host_hardware(tdir)
+                downloaded = pllm.list_downloaded_models(tdir)
+                tier_info, recs, used_live = pllm.discover_recommended_models_for_hardware(
+                    hw, limit=8, allow_network=(not self._start_hidden),
+                )
+                self._q.put(("hw_loaded", (hw, tier_info, recs, downloaded, used_live)))
             except Exception as ex:
-                self._q.put(("hw_loaded", ({}, [], [])))
+                self._q.put(("hw_loaded", ({}, {}, [], [], False)))
                 self._q.put(("log", f"[INFO] Hardware probe note: {ex}"))
 
         threading.Thread(target=_hw, daemon=True).start()
@@ -806,14 +832,16 @@ class SetupWizardApp(tk.Tk):
     def _search_hf_models(self) -> None:
         q = self.hf_query_var.get().strip()
         if not q:
-            self.llm_verify_var.set("Enter a Hugging Face model search term (e.g. Qwen3-14B or Llama-3.1-8B).")
+            self.llm_verify_var.set("Enter any Hugging Face search term or 'owner/repo' (e.g. gemma-4, devstral, or unsloth/Qwen3.8-27B-GGUF).")
             return
         self.llm_verify_var.set(f"Searching Hugging Face for '{q}' GGUF models...")
 
         def _go():
             try:
                 import hub_portable_llm as pllm
-                rows = pllm.search_huggingface_gguf_models(q, limit=12)
+                rows = pllm.search_huggingface_gguf_models(
+                    q, hw=(self._detected_hw or None), limit=12, include_oversized=True, max_quants_per_repo=3,
+                )
             except Exception as ex:
                 rows = []
                 self._q.put(("log", f"[WARN] Hugging Face search error: {ex}"))
@@ -851,18 +879,24 @@ class SetupWizardApp(tk.Tk):
                         log_fn(f"[*] Installing {it['name']}...")
                         inst.install_item(it, "portable", tdir, log_fn)
                 if custom_url:
-                    fname = Path(urllib.parse.urlparse(custom_url).path).name or "model.gguf"
-                    if not fname.lower().endswith(".gguf"):
-                        fname += ".gguf"
-                    entry = {"filename": fname, "url": custom_url, "name": Path(fname).stem, "size_gb": 0}
+                    entry = pllm.resolve_user_gguf_input(custom_url, hw=(self._detected_hw or None))
+                    if entry.get("source") == "local_file":
+                        log_fn(f"[*] Importing local model {entry['filename']}...")
+                        imp_p = pllm.import_local_gguf_model(entry["local_path"], tdir)
+                        fname = str(imp_p.relative_to(pllm.models_dir(tdir))).replace("\\", "/")
+                        entry["filename"] = fname
+                        entry["_downloaded"] = True
+                    else:
+                        fname = str(entry.get("filename") or "model.gguf")
                 elif chosen and chosen.get("_downloaded"):
                     fname = str(chosen["filename"])
                     entry = chosen
                 else:
                     entry = dict(chosen or {})
                     fname = str(entry.get("filename") or "model.gguf")
-                if not (pllm.models_dir(tdir) / fname).is_file():
-                    log_fn(f"[*] Downloading model {fname}...")
+                if (not entry.get("_downloaded")) and (not (pllm.models_dir(tdir) / fname).is_file()):
+                    sh_n = len(entry.get("shard_files") or [])
+                    log_fn(f"[*] Downloading model {fname}" + (f" ({sh_n} shards, {entry.get('size_gb', 0):.1f} GB total)..." if sh_n > 1 else "..."))
                     pllm.download_gguf_model(
                         tdir, entry, log=log_fn,
                         progress=lambda pct: self._q.put(("progress", max(5, min(99, int(pct))))),
@@ -1088,38 +1122,44 @@ class SetupWizardApp(tk.Tk):
                         if mdls and not self.existing_model_var.get().strip():
                             self.existing_model_var.set(mdls[0])
                 elif kind == "hw_loaded":
-                    hw, recs, downloaded = payload  # type: ignore[misc]
-                    ram = hw.get("ram_gb", 0) if isinstance(hw, dict) else 0
-                    gpu = hw.get("gpu_name", "CPU") if isinstance(hw, dict) else "CPU"
-                    vram = hw.get("vram_gb", 0) if isinstance(hw, dict) else 0
-                    self.hw_info_var.set(f"Detected PC Hardware: {ram:.0f} GB RAM | GPU: {gpu}" + (f" ({vram:.0f} GB VRAM)" if vram else ""))
+                    hw, tier_info, recs, downloaded, used_live = payload  # type: ignore[misc]
+                    self._detected_hw = dict(hw) if isinstance(hw, dict) else {}
+                    ram = float(hw.get("ram_total_gb") or hw.get("ram_gb") or 0) if isinstance(hw, dict) else 0.0
+                    gpu = str(hw.get("gpu_name") or "CPU") if isinstance(hw, dict) else "CPU"
+                    vram = float(hw.get("vram_total_gb") or hw.get("vram_gb") or 0) if isinstance(hw, dict) else 0.0
+                    tier_lbl = str(tier_info.get("tier") or "") if isinstance(tier_info, dict) else ""
+                    src_tag = "Live Hugging Face recommendations" if used_live else "Offline fallback list (search HF or browse local .gguf anytime)"
+                    self.hw_info_var.set(
+                        f"Hardware: {ram:.0f} GB RAM | {gpu}"
+                        + (f" ({vram:.0f} GB VRAM)" if vram else "")
+                        + (f" [{tier_lbl}]" if tier_lbl else "")
+                        + f" — {src_tag}"
+                    )
                     self._local_models_map.clear()
-                    opts: list[str] = []
-                    for d in (downloaded or []):
-                        lbl = f"[Downloaded] {d['filename']} ({d.get('size_gb', 0):.1f} GB)"
-                        opts.append(lbl)
-                        self._local_models_map[lbl] = dict(d, _downloaded=True)
-                    for r in (recs or []):
-                        lbl = f"{r.get('name', r.get('filename', ''))} ({r.get('size_gb', 0):.1f} GB) — {r.get('fit_label', 'Fits')}"
-                        opts.append(lbl)
-                        self._local_models_map[lbl] = dict(r)
+                    opts, self._local_models_map = build_deduped_model_dropdown_items(recs or [], downloaded or [])
                     self.local_model_cb.configure(values=opts)
-                    if opts and not self.local_model_var.get():
+                    if opts and (not self.local_model_var.get() or self.local_model_var.get() not in opts):
                         self.local_model_var.set(opts[0])
                 elif kind == "hf_results":
                     rows = list(payload or [])  # type: ignore[arg-type]
                     if rows:
                         opts = list(self.local_model_cb["values"])
+                        first_new = ""
                         for r in rows:
-                            lbl = f"[HF] {r.get('repo_id', '')}: {r.get('filename', '')} ({r.get('size_gb', 0):.1f} GB)"
+                            r_repo = str(r.get("repo") or r.get("repo_id") or "").strip()
+                            r_fn = Path(str(r.get("filename") or "")).name
+                            fit_s = f" \u2014 {r['fit_label']}" if r.get("fit_label") else ""
+                            lbl = f"[HF] {r_repo}: {r_fn} ({r.get('size_gb', 0):.1f} GB){fit_s}"
                             if lbl not in self._local_models_map:
                                 opts.insert(0, lbl)
                                 self._local_models_map[lbl] = dict(r)
+                            if not first_new:
+                                first_new = lbl
                         self.local_model_cb.configure(values=opts)
-                        self.local_model_var.set(opts[0])
-                        self.llm_verify_var.set(f"Found {len(rows)} GGUF model(s) on Hugging Face.")
+                        self.local_model_var.set(first_new or opts[0])
+                        self.llm_verify_var.set(f"Found {len(rows)} GGUF model(s) on Hugging Face — pick any option above or deploy directly.")
                     else:
-                        self.llm_verify_var.set("No matching GGUF models found on Hugging Face.")
+                        self.llm_verify_var.set("No matching GGUF models found on Hugging Face (try an exact 'owner/repo' or paste a direct .gguf URL).")
                 elif kind == "local_model_deployed":
                     ok_m, fname_m, msg_m = payload  # type: ignore[misc]
                     self._busy = False
@@ -1173,6 +1213,339 @@ class SetupWizardApp(tk.Tk):
         try:
             self.destroy()
         except Exception:
+            pass
+
+
+def _model_family_key(entry: dict) -> str:
+    """Return a normalized model-family key so downloaded & live HF entries for the same model deduplicate cleanly."""
+    import re as _re
+    repo = str(entry.get("repo") or entry.get("repo_id") or "").strip().lower()
+    fn = str(entry.get("filename") or "").replace("\\", "/").strip()
+    if repo:
+        base = repo.rsplit("/", 1)[-1]
+    elif "/" in fn:
+        folder = fn.split("/", 1)[0].lower()
+        base = folder.split("_", 1)[-1] if "_" in folder else folder
+    else:
+        base = Path(fn or str(entry.get("alias") or entry.get("name") or "")).stem.lower()
+    base = _re.sub(r"(?i)-gguf$", "", base)
+    base = _re.sub(r"(?i)-\d{5}-of-\d{5}$", "", base)
+    base = _re.sub(r"(?i)[-_](?:ud[-_])?(?:iq[1-4]_[a-z0-9]+|q[2-8]_[a-z0-9_]+|bf16|f16).*$", "", base)
+    return _re.sub(r"[^a-z0-9]+", "", base)
+
+
+def build_deduped_model_dropdown_items(
+    recs: list[dict], downloaded: list[dict],
+) -> tuple[list[str], dict[str, dict]]:
+    """Build a deduplicated Recommended/Downloaded dropdown list (never lists the same model twice)."""
+    opts: list[str] = []
+    mapping: dict[str, dict] = {}
+    dl_by_key: dict[str, dict] = {}
+    for d in (downloaded or []):
+        k = _model_family_key(d)
+        if k and k not in dl_by_key:
+            dl_by_key[k] = dict(d, _downloaded=True)
+
+    seen_keys: set[str] = set()
+    used_dl_keys: set[str] = set()
+    for r in (recs or []):
+        k = _model_family_key(r)
+        if k and k in seen_keys:
+            continue
+        if k:
+            seen_keys.add(k)
+        star = "\u2605 Best Match \u00b7 " if r.get("best_match") else ""
+        fit_t = r.get("fit_label") or r.get("badge") or "Fits"
+        dl_hit = dl_by_key.get(k) if k else None
+        if dl_hit is not None:
+            used_dl_keys.add(k)
+            lbl = f"{star}[Downloaded] {r.get('name', dl_hit.get('filename', ''))} ({float(dl_hit.get('size_gb') or r.get('size_gb') or 0):.1f} GB) \u2014 {fit_t}"
+            entry = dict(dl_hit, _downloaded=True)
+        else:
+            lbl = f"{star}{r.get('name', r.get('filename', ''))} ({float(r.get('size_gb') or 0):.1f} GB) \u2014 {fit_t}"
+            entry = dict(r)
+        if lbl not in mapping:
+            opts.append(lbl)
+            mapping[lbl] = entry
+
+    for d in (downloaded or []):
+        k = _model_family_key(d)
+        if k and (k in used_dl_keys or k in seen_keys):
+            continue
+        if k:
+            seen_keys.add(k)
+        lbl = f"[Downloaded] {d['filename']} ({float(d.get('size_gb') or 0):.1f} GB)"
+        if lbl not in mapping:
+            opts.append(lbl)
+            mapping[lbl] = dict(d, _downloaded=True)
+    return opts, mapping
+
+
+class LocalLLMModelPickerFrame(ttk.LabelFrame):
+    """Reusable hardware-adaptive LocalLLM Model Picker (same UX as First-Run Setup) for LLM Setup & OOM recovery."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        app_root: Path,
+        on_model_ready: Callable[[str, str], None] | None = None,
+        allow_network: bool = True,
+    ) -> None:
+        super().__init__(parent, text="Bundled LocalLLM — Hardware-Matched Model Picker (Hugging Face / Local .gguf)", padding=6)
+        self._root = Path(app_root)
+        self._on_model_ready = on_model_ready or (lambda _alias, _fname: None)
+        self._allow_network = bool(allow_network)
+        self._detected_hw: dict = {}
+        self._models_map: dict[str, dict] = {}
+        self._busy = False
+        self._q: queue.Queue = queue.Queue()
+
+        self.columnconfigure(1, weight=1)
+        self.hw_info_var = tk.StringVar(value="Detecting hardware & discovering best live models from Hugging Face...")
+        self.gpu_var = tk.StringVar(value="")
+        self._gpu_opts_map: dict[str, dict] = {}
+        self.model_var = tk.StringVar(value="")
+        self.hf_q_var = tk.StringVar(value="")
+        self.url_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="Select a hardware-matched model, search Hugging Face, or browse a local .gguf.")
+
+        hw_r = ttk.Frame(self)
+        hw_r.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 3))
+        tk.Label(hw_r, textvariable=self.hw_info_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+        ttk.Button(hw_r, text="\u21bb Refresh Live", command=self.refresh_recommendations, width=14).pack(side="right")
+
+        ttk.Label(self, text="GPU Device:", font=("Segoe UI", 8, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.gpu_cb = ttk.Combobox(self, textvariable=self.gpu_var, values=[], state="readonly")
+        self.gpu_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+        self.gpu_cb.bind("<<ComboboxSelected>>", self._on_gpu_selected)
+
+        ttk.Label(self, text="Recommended Model:", font=("Segoe UI", 8, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.model_cb = ttk.Combobox(self, textvariable=self.model_var, values=[], state="readonly")
+        self.model_cb.grid(row=2, column=1, columnspan=2, sticky="ew", pady=2)
+
+        ttk.Label(self, text="Search Hugging Face:", font=("Segoe UI", 8, "bold")).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self, textvariable=self.hf_q_var).grid(row=3, column=1, sticky="ew", padx=(0, 6), pady=2)
+        ttk.Button(self, text="Search HF", command=self._search_hf, width=12).grid(row=3, column=2, sticky="e", pady=2)
+
+        ttk.Label(self, text="Or URL / Local .gguf:", font=("Segoe UI", 8, "bold")).grid(row=4, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self, textvariable=self.url_var).grid(row=4, column=1, sticky="ew", padx=(0, 6), pady=2)
+        ar = ttk.Frame(self)
+        ar.grid(row=4, column=2, sticky="e", pady=2)
+        self.browse_btn = ttk.Button(ar, text="Browse Local...", command=self._browse_local, width=13)
+        self.browse_btn.pack(side="left", padx=(0, 4))
+        self.download_btn = ttk.Button(ar, text="Download & Activate", command=self._download_and_activate, width=19)
+        self.download_btn.pack(side="left")
+
+        self.progress = ttk.Progressbar(self, mode="determinate", maximum=100)
+        self.progress.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(3, 2))
+        ttk.Label(self, textvariable=self.status_var, foreground="#374151", font=("Segoe UI", 8)).grid(row=6, column=0, columnspan=3, sticky="w")
+        self.refresh_recommendations()
+        self._poll()
+
+    def _on_gpu_selected(self, _e=None) -> None:
+        opt = self._gpu_opts_map.get(self.gpu_var.get().strip())
+        if not opt or not self._detected_hw:
+            return
+        try:
+            import hub_portable_llm as pllm
+            pllm.save_manifest(self._root, {"gpu_device": str(opt.get("id") or ""), "gpu_label": str(opt.get("label") or "")})
+            scoped = pllm.hardware_for_gpu_option(self._detected_hw, opt)
+            self._detected_hw = scoped
+            self.hw_info_var.set(
+                f"{float(scoped.get('ram_total_gb') or 0):.0f} GB RAM | {scoped.get('gpu_name', 'CPU')}"
+                + (f" ({float(scoped.get('vram_total_gb') or 0):.0f} GB VRAM)" if float(scoped.get('vram_total_gb') or 0) > 0 else "")
+                + " — refreshing models..."
+            )
+            self.refresh_recommendations(hw_override=scoped)
+        except Exception as ex:
+            self.status_var.set(f"GPU update note: {ex}")
+
+    def refresh_recommendations(self, hw_override: dict | None = None) -> None:
+        if hw_override is None:
+            self.hw_info_var.set("Detecting hardware & discovering best live models from Hugging Face...")
+
+        def _w() -> None:
+            try:
+                import hub_portable_llm as pllm
+                hw = dict(hw_override) if isinstance(hw_override, dict) else pllm.detect_host_hardware(self._root)
+                man = pllm.load_manifest(self._root)
+                gpu_opts = pllm.build_gpu_selector_options(hw.get("gpus") or [])
+                sel_id = str(man.get("gpu_device") or "")
+                if hw_override is None and gpu_opts:
+                    chosen_opt = pllm.resolve_selected_gpu(hw, man)
+                    sel_id = str(chosen_opt.get("id") or sel_id)
+                    hw = pllm.hardware_for_gpu_option(hw, chosen_opt)
+                self._q.put(("hw_fast", (hw, gpu_opts, sel_id)))
+                downloaded = pllm.list_downloaded_models(self._root)
+                tier_info, recs, used_live = pllm.discover_recommended_models_for_hardware(
+                    hw, limit=8, allow_network=self._allow_network,
+                )
+                self._q.put(("hw", (hw, tier_info, recs, downloaded, used_live)))
+            except Exception as ex:
+                self._q.put(("err", f"Hardware/model probe note: {ex}"))
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _search_hf(self) -> None:
+        q = self.hf_q_var.get().strip()
+        if not q:
+            self.status_var.set("Enter a Hugging Face model name or 'owner/repo' (e.g. gemma-4, qwen3.8, or unsloth/Qwen3.8-27B-GGUF).")
+            return
+        self.status_var.set(f"Searching Hugging Face for '{q}'...")
+
+        def _w() -> None:
+            try:
+                import hub_portable_llm as pllm
+                rows = pllm.search_huggingface_gguf_models(
+                    q, hw=(self._detected_hw or None), limit=12, include_oversized=True, max_quants_per_repo=3,
+                )
+                self._q.put(("hf", rows))
+            except Exception as ex:
+                self._q.put(("err", f"Hugging Face search error: {ex}"))
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _browse_local(self) -> None:
+        picked = filedialog.askopenfilename(
+            parent=self.winfo_toplevel(), title="Select Local GGUF Model File",
+            filetypes=[("GGUF Models", "*.gguf"), ("All Files", "*.*")],
+        )
+        if picked:
+            self.url_var.set(picked)
+            self.status_var.set(f"Selected local file: {Path(picked).name} — click Download & Activate.")
+
+    def _download_and_activate(self) -> None:
+        if self._busy:
+            return
+        raw_u = self.url_var.get().strip()
+        chosen = self._models_map.get(self.model_var.get().strip())
+        if not raw_u and not chosen:
+            messagebox.showwarning("Model Required", "Select a recommended/Hugging Face model, paste a URL, or browse a local .gguf file.", parent=self.winfo_toplevel())
+            return
+        self._busy = True
+        self.download_btn.configure(state="disabled")
+        self.progress.configure(value=5)
+        self.status_var.set("Preparing LocalLLM model...")
+
+        def _w() -> None:
+            try:
+                import hub_portable_llm as pllm
+                if raw_u:
+                    entry = pllm.resolve_user_gguf_input(raw_u, hw=(self._detected_hw or None))
+                    if entry.get("source") == "local_file":
+                        self._q.put(("st", f"Importing local model {entry['filename']}..."))
+                        imp = pllm.import_local_gguf_model(entry["local_path"], self._root)
+                        fname = str(imp.relative_to(pllm.models_dir(self._root))).replace("\\", "/")
+                        alias = pllm._strip_shard_suffix(imp.stem)
+                        self._q.put(("done", (True, alias, fname, f"Local model ready: {alias}")))
+                        return
+                else:
+                    entry = dict(chosen or {})
+                fname = str(entry.get("filename") or "model.gguf")
+                if (not entry.get("_downloaded")) and (not (pllm.models_dir(self._root) / fname).is_file()):
+                    sh_n = len(entry.get("shard_files") or [])
+                    self._q.put(("st", f"Downloading {fname}" + (f" ({sh_n} shards, {entry.get('size_gb', 0):.1f} GB)..." if sh_n > 1 else "...")))
+                    def _prog(done: int, tot: int) -> None:
+                        if tot > 0:
+                            self._q.put(("prog", min(95, max(5, int(done * 100 / tot)))))
+                    dest = pllm.download_gguf_model(entry, self._root, progress_cb=_prog)
+                    fname = str(dest.relative_to(pllm.models_dir(self._root))).replace("\\", "/")
+                alias = str(entry.get("alias") or pllm._strip_shard_suffix(Path(fname).stem))
+                pllm.set_active_model(self._root, fname, alias=alias)
+                self._q.put(("done", (True, alias, fname, f"Activated LocalLLM model: {alias}")))
+            except Exception as ex:
+                self._q.put(("done", (False, "", "", f"Model setup failed: {ex}")))
+
+        threading.Thread(target=_w, daemon=True).start()
+    def _poll(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                kind, payload = self._q.get_nowait()
+                if kind == "hw_fast":
+                    hw_f, gpu_opts, saved_gid = payload
+                    self._detected_hw = dict(hw_f) if isinstance(hw_f, dict) else {}
+                    ram_f = float(hw_f.get("ram_total_gb") or 0) if isinstance(hw_f, dict) else 0.0
+                    gpu_f = str(hw_f.get("gpu_name") or "CPU") if isinstance(hw_f, dict) else "CPU"
+                    vram_f = float(hw_f.get("vram_total_gb") or 0) if isinstance(hw_f, dict) else 0.0
+                    self.hw_info_var.set(
+                        f"{ram_f:.0f} GB RAM | {gpu_f}"
+                        + (f" ({vram_f:.0f} GB VRAM)" if vram_f > 0 else "")
+                        + " — finding best models..."
+                    )
+                    self._gpu_opts_map.clear()
+                    glbls: list[str] = []
+                    pick_lbl = ""
+                    for opt in (gpu_opts or []):
+                        lbl = str(opt.get("label") or "").strip()
+                        if not lbl:
+                            continue
+                        glbls.append(lbl)
+                        self._gpu_opts_map[lbl] = dict(opt)
+                        if saved_gid and str(opt.get("id") or "").lower() == saved_gid.lower():
+                            pick_lbl = lbl
+                    if not pick_lbl and glbls:
+                        import hub_portable_llm as _pllm_p
+                        best_o = _pllm_p.pick_default_gpu([o for o in (gpu_opts or []) if o.get("id") not in ("all", "none")]) or (gpu_opts[0] if gpu_opts else None)
+                        pick_lbl = str((best_o or {}).get("label") or glbls[0])
+                    self.gpu_cb.configure(values=glbls)
+                    if pick_lbl and not self.gpu_var.get():
+                        self.gpu_var.set(pick_lbl)
+                elif kind == "hw":
+                    hw, tier_info, recs, downloaded, used_live = payload
+                    self._detected_hw = dict(hw) if isinstance(hw, dict) else {}
+                    ram = float(hw.get("ram_total_gb") or 0) if isinstance(hw, dict) else 0.0
+                    gpu = str(hw.get("gpu_name") or "CPU") if isinstance(hw, dict) else "CPU"
+                    vram = float(hw.get("vram_total_gb") or 0) if isinstance(hw, dict) else 0.0
+                    tier_lbl = str(tier_info.get("tier") or "") if isinstance(tier_info, dict) else ""
+                    src = "Live Hugging Face matches" if used_live else "Offline fallback list"
+                    self.hw_info_var.set(f"{ram:.0f} GB RAM | {gpu}" + (f" ({vram:.0f} GB VRAM)" if vram else "") + (f" [{tier_lbl}]" if tier_lbl else "") + f" — {src}")
+                    self._models_map.clear()
+                    opts, self._models_map = build_deduped_model_dropdown_items(recs or [], downloaded or [])
+                    self.model_cb.configure(values=opts)
+                    if opts and (not self.model_var.get() or self.model_var.get() not in opts):
+                        self.model_var.set(opts[0])
+                elif kind == "hf":
+                    rows = list(payload or [])
+                    if rows:
+                        opts = list(self.model_cb["values"])
+                        first_new = ""
+                        for r in rows:
+                            r_repo = str(r.get("repo") or "").strip()
+                            r_fn = Path(str(r.get("filename") or "")).name
+                            fit_s = f" \u2014 {r['fit_label']}" if r.get("fit_label") else ""
+                            lbl = f"[HF] {r_repo}: {r_fn} ({r.get('size_gb', 0):.1f} GB){fit_s}"
+                            if lbl not in self._models_map:
+                                opts.insert(0, lbl)
+                                self._models_map[lbl] = dict(r)
+                            if not first_new:
+                                first_new = lbl
+                        self.model_cb.configure(values=opts)
+                        self.model_var.set(first_new or opts[0])
+                        self.status_var.set(f"Found {len(rows)} GGUF model(s) on Hugging Face.")
+                    else:
+                        self.status_var.set("No matching GGUF models found.")
+                elif kind == "prog":
+                    self.progress.configure(value=int(payload))
+                elif kind in ("st", "err"):
+                    self.status_var.set(str(payload))
+                elif kind == "done":
+                    ok, alias, fname, msg = payload
+                    self._busy = False
+                    self.download_btn.configure(state="normal")
+                    self.progress.configure(value=100 if ok else 0)
+                    self.status_var.set(msg)
+                    if ok and alias:
+                        self._on_model_ready(alias, fname)
+                    elif not ok:
+                        messagebox.showerror("LocalLLM Model Error", msg, parent=self.winfo_toplevel())
+        except queue.Empty:
+            pass
+        try:
+            self.after(120, self._poll)
+        except tk.TclError:
             pass
 
 

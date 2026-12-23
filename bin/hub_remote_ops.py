@@ -164,12 +164,62 @@ def open_remote_session(
         return False, f"Failed to open SSH terminal session: {ex}"
 
 
+def _make_dpapi_ssh_askpass_env(
+    host: str, port: int, protocol: str, *, app_root: Path | None = None, vault_path: Path | None = None,
+) -> tuple[dict[str, str] | None, Path | None]:
+    """Create a zero-plaintext-secret SSH_ASKPASS wrapper backed directly by Data\\vault.dpapi."""
+    import tempfile
+    root = Path(app_root) if app_root else _hp.get_app_root()
+    py_exe = _hp.find_portable_python(root)
+    script = root / "bin" / "hub_remote_ops.py"
+    if not script.is_file():
+        script = _hp.get_bundle_root() / "bin" / "hub_remote_ops.py"
+    if not script.is_file():
+        return None, None
+    vpath = Path(vault_path) if vault_path else vault.default_vault_path()
+    suffix = ".cmd" if IS_WINDOWS else ".sh"
+    fd, tmp_name = tempfile.mkstemp(prefix="ai_primer_askpass_", suffix=suffix)
+    os.close(fd)
+    helper = Path(tmp_name)
+    if IS_WINDOWS:
+        helper.write_text(f'@echo off\r\n"{py_exe}" -u "{script}" --ssh-askpass %*\r\n', encoding="ascii")
+    else:
+        helper.write_text(f'#!/usr/bin/env sh\nexec "{py_exe}" -u "{script}" --ssh-askpass "$@"\n', encoding="utf-8")
+        os.chmod(helper, 0o700)
+    vault.tighten_file_acl(helper)
+    env = _hp.clean_subprocess_env()
+    env.update({
+        "SSH_ASKPASS": str(helper), "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": "1",
+        "AI_PRIMER_ASKPASS_HOST": str(host), "AI_PRIMER_ASKPASS_PORT": str(int(port or 0)),
+        "AI_PRIMER_ASKPASS_PROTO": str(protocol), "AI_PRIMER_VAULT_PATH": str(vpath),
+    })
+    return env, helper
+
+
+def _run_ssh_askpass_mode(prompt_args: list[str]) -> int:
+    """OpenSSH SSH_ASKPASS callback: decrypt password strictly from DPAPI vault; refuse host-key prompts."""
+    ptxt = " ".join(prompt_args).lower()
+    if any(k in ptxt for k in ("continue connecting", "fingerprint", "(yes/no")):
+        return 1
+    h = os.environ.get("AI_PRIMER_ASKPASS_HOST", "")
+    p = os.environ.get("AI_PRIMER_ASKPASS_PORT", "22")
+    pr = os.environ.get("AI_PRIMER_ASKPASS_PROTO", "ssh-dpapi")
+    vp = os.environ.get("AI_PRIMER_VAULT_PATH", "")
+    cred = vault.get_target_credential(h, p, pr, vault_path=(Path(vp) if vp else None))
+    pw = str(cred.get("password") or "")
+    if not pw:
+        return 1
+    sys.stdout.write(pw + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def run_remote_command(
     host: str, command: str, *, os_type: str = "", protocol: str = "ssh-dpapi",
     port: int | str | None = None, user: str = "", timeout: float = 30.0,
-    readonly: bool = True, app_root: Path | None = None,
+    readonly: bool = True, app_root: Path | None = None, vault_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Execute a command locally or remotely via SSH+Bash or PowerShell/WinRM (read-only guarded by default)."""
+    """Execute a command locally or remotely via SSH+Bash or PowerShell/WinRM (DPAPI vault auth, zero plaintext CLI)."""
     cmd_txt = (command or "").strip()
     if not cmd_txt:
         return {"ok": False, "returncode": -1, "stdout": "", "stderr": "Empty command."}
@@ -179,29 +229,55 @@ def run_remote_command(
 
     h, proto = (host or "").strip(), (protocol or "local").strip().lower()
     eff_port = resolve_port(proto, port)
+    cred = vault.get_target_credential(h, eff_port, proto, vault_path=vault_path) if not (is_localhost(h) or proto == "local") else {}
+    eff_user = (user or str(cred.get("user") or "")).strip()
+    eff_pw = str(cred.get("password") or "")
+    eff_key = str(cred.get("key_path") or "").strip()
+    stdin_payload: str | None = None
+    proc_env: dict[str, str] | None = None
+    askpass_helper: Path | None = None
 
     if is_localhost(h) or proto == "local":
         argv = (["powershell.exe", "-NoProfile", "-Command", cmd_txt] if IS_WINDOWS else ["bash", "-lc", cmd_txt])
     elif proto in ("winrm", "winrm-https", "powershell") or (is_windows_os(os_type) and proto not in ("ssh", "ssh-dpapi", "ssh-key")):
         safe_h = h.replace("'", "''")
-        argv = ["powershell.exe", "-NoProfile", "-Command", f"Invoke-Command -ComputerName '{safe_h}' -ScriptBlock {{ {cmd_txt} }}"]
+        ssl_arg = " -UseSSL" if (proto == "winrm-https" or eff_port == 5986) else ""
+        port_arg = f" -Port {eff_port}" if eff_port and eff_port not in (5985, 5986) else ""
+        if eff_user and eff_pw and str(cred.get("auth_mode") or "password") != "sso":
+            safe_u = eff_user.replace("'", "''")
+            ps_script = (
+                "$pw = [Console]::In.ReadLine() | ConvertTo-SecureString -AsPlainText -Force; "
+                f"$cred = New-Object System.Management.Automation.PSCredential('{safe_u}', $pw); "
+                f"Invoke-Command -ComputerName '{safe_h}'{port_arg}{ssl_arg} -Credential $cred -ScriptBlock {{ {cmd_txt} }}"
+            )
+            stdin_payload = eff_pw + "\n"
+        else:
+            ps_script = f"Invoke-Command -ComputerName '{safe_h}'{port_arg}{ssl_arg} -ScriptBlock {{ {cmd_txt} }}"
+        argv = ["powershell.exe", "-NoProfile", "-Command", ps_script]
     else:
         ssh_exe = find_ssh_exe(app_root)
-        target_spec = f"{user}@{h}" if user else h
-        argv = [ssh_exe, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        target_spec = f"{eff_user}@{h}" if eff_user else h
+        use_dpapi_pw = bool(eff_pw and str(cred.get("auth_mode") or "password") == "password")
+        argv = [ssh_exe, "-o", ("BatchMode=no" if use_dpapi_pw else "BatchMode=yes"), "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"]
+        if eff_key and Path(eff_key).is_file():
+            argv.extend(["-i", eff_key])
         if eff_port and eff_port != 22:
             argv.extend(["-p", str(eff_port)])
         argv.extend([target_spec, cmd_txt])
+        if use_dpapi_pw:
+            proc_env, askpass_helper = _make_dpapi_ssh_askpass_env(h, eff_port, proto, app_root=app_root, vault_path=vault_path)
 
     try:
         with _hp.isolated_child_dll_dir():
             proc = subprocess.run(
-                argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=max(2.0, float(timeout)), creationflags=_NO_WIN,
+                argv, input=stdin_payload, env=proc_env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=max(2.0, float(timeout)), creationflags=_NO_WIN,
             )
         out = vault.redact_secrets((proc.stdout or "").strip())[:16000]
         err = vault.redact_secrets((proc.stderr or "").strip())[:4000]
         ok = proc.returncode == 0
+        if not ok and ("permission denied" in err.lower() or "access is denied" in err.lower()) and not cred.get("has_credential"):
+            err = (err + " — Save encrypted login credentials via 'Login Credentials...' on Workspace Details.").strip()
         _audit_remote("remote_exec", {"host": h or "localhost", "protocol": proto, "rc": proc.returncode}, "OK" if ok else "Failed", app_root=app_root)
         return {"ok": ok, "returncode": int(proc.returncode), "stdout": out, "stderr": err}
     except subprocess.TimeoutExpired:
@@ -209,6 +285,12 @@ def run_remote_command(
         return {"ok": False, "returncode": -3, "stdout": "", "stderr": f"Command timed out after {timeout}s."}
     except Exception as ex:
         return {"ok": False, "returncode": -1, "stdout": "", "stderr": vault.redact_secrets(str(ex))}
+    finally:
+        if askpass_helper is not None:
+            try:
+                askpass_helper.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def find_scp_exe(app_root: Path | None = None) -> str:
@@ -233,8 +315,9 @@ def transfer_remote_file(
     recursive: bool = False,
     timeout: float = 60.0,
     app_root: Path | None = None,
+    vault_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Transfer files to/from a remote Linux/macOS host via native OpenSSH scp.exe (secret-redacted & audited)."""
+    """Transfer files to/from a remote Linux/macOS host via native OpenSSH scp.exe (DPAPI vault auth, audited)."""
     h = (host or "").strip()
     lpath, rpath = (local_path or "").strip(), (remote_path or "").strip()
     dir_norm = (direction or "upload").strip().lower()
@@ -245,19 +328,30 @@ def transfer_remote_file(
     if dir_norm == "upload" and not Path(lpath).exists():
         return {"ok": False, "returncode": -1, "stdout": "", "stderr": f"Local source path does not exist: {lpath}"}
     eff_port = resolve_port("ssh", port)
+    cred = vault.get_target_credential(h, eff_port, "ssh-dpapi", vault_path=vault_path)
+    eff_user = (user or str(cred.get("user") or "")).strip()
+    eff_pw = str(cred.get("password") or "")
+    eff_key = str(cred.get("key_path") or "").strip()
+    use_dpapi_pw = bool(eff_pw and str(cred.get("auth_mode") or "password") == "password")
     scp_exe = find_scp_exe(app_root)
-    target_spec = f"{user}@{h}" if user else h
-    argv = [scp_exe, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    target_spec = f"{eff_user}@{h}" if eff_user else h
+    argv = [scp_exe, "-o", ("BatchMode=no" if use_dpapi_pw else "BatchMode=yes"), "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"]
+    if eff_key and Path(eff_key).is_file():
+        argv.extend(["-i", eff_key])
     if eff_port and eff_port != 22:
         argv.extend(["-P", str(eff_port)])
     if recursive:
         argv.append("-r")
     remote_arg = f"{target_spec}:{rpath}"
     argv.extend([lpath, remote_arg] if dir_norm == "upload" else [remote_arg, lpath])
+    proc_env: dict[str, str] | None = None
+    askpass_helper: Path | None = None
+    if use_dpapi_pw:
+        proc_env, askpass_helper = _make_dpapi_ssh_askpass_env(h, eff_port, "ssh-dpapi", app_root=app_root, vault_path=vault_path)
     try:
         with _hp.isolated_child_dll_dir():
             proc = subprocess.run(
-                argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                argv, env=proc_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=max(5.0, float(timeout)), creationflags=_NO_WIN,
             )
         ok = proc.returncode == 0
@@ -270,6 +364,12 @@ def transfer_remote_file(
         return {"ok": False, "returncode": -3, "stdout": "", "stderr": f"SCP transfer timed out after {timeout}s."}
     except Exception as ex:
         return {"ok": False, "returncode": -1, "stdout": "", "stderr": vault.redact_secrets(str(ex))}
+    finally:
+        if askpass_helper is not None:
+            try:
+                askpass_helper.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _safe_tmux_session(session: str) -> str:
@@ -534,6 +634,9 @@ def run_mcp_stdio() -> None:
 
 
 if __name__ == "__main__":
+    if "--ssh-askpass" in sys.argv:
+        idx = sys.argv.index("--ssh-askpass")
+        sys.exit(_run_ssh_askpass_mode(sys.argv[idx + 1:]))
     if "--mcp" in sys.argv:
         run_mcp_stdio()
 

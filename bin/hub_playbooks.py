@@ -11,19 +11,27 @@ import hub_paths as _hp
 import hub_skills as hsk
 from hub_template_engine import (  # noqa: F401
     AI_GENERATE_OPTION,
+    CONNECTION_CATALOG,
     OTHER_SERVICE_OPTION,
     SERVICE_CATALOG,
     build_fallback_ai_template,
     compile_structured_brief,
+    connection_display_options,
+    default_connections_for_workspace,
+    format_connection_entry,
     format_service_entry,
     generate_ai_template,
+    is_remote_workspace_host,
+    list_connections_for_workspace,
     list_services_for_context,
     load_custom_templates,
+    normalize_connection_entries,
     normalize_os_family,
     normalize_service_entries,
     sanitize_template_dict,
     save_custom_template,
     service_display_options,
+    supports_open_interpreter,
 )
 
 ENTITY_TYPES = ("project", "task", "task_action", "test_case", "test_action")

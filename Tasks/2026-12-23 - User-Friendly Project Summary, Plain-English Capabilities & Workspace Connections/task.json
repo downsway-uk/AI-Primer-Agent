@@ -1,0 +1,10 @@
+{
+  "title": "User-Friendly Project Summary, Plain-English Capabilities & Workspace Connections",
+  "item_type": "Enhancement Request",
+  "status": "Completed",
+  "priority": "High",
+  "created_date": "2026-12-23",
+  "actual_date": "2026-12-23",
+  "project_type": "Software Application",
+  "summary": "Replaced technical jargon and single-line delimited Scope & Options on Project Details with plain-English multi-line Project Summary & Options; added plain-English Skills/Tools/Templates labels with dynamic Skill->Tools->Templates cascading filtering; separated OS-aware Workspace Connections from Services; and added remote Open Interpreter deployment."
+}

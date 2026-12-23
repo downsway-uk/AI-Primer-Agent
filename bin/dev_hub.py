@@ -45,6 +45,7 @@ for p in (BIN_DIR, IDE_ROOT / "SysAdmin", _hp.get_sysadmin_bin_dir(), _BUNDLE_RO
 
 import hub_backend as bk  # noqa: E402
 import hub_chat_ui as chat_ui  # noqa: E402
+messagebox = chat_ui.centered_messagebox  # Center all error/info/warning/question dialogs over main app window
 import hub_console_setup_ui as setup_ui  # noqa: E402
 import hub_embedded_cline as ecl  # noqa: E402
 import hub_installer as inst  # noqa: E402
@@ -542,8 +543,8 @@ class DevSysAdminHubApp(tk.Tk):
                 return
         if snum is not None and pllm.llama_server_exe(root).is_file():
             self._local_llm_toggle_busy = "starting"
-            if hasattr(self, "_sync_composer_llm_readiness"):
-                self._sync_composer_llm_readiness()
+            self._llm_slot_states[int(snum)] = ("amber", "Starting LocalLLM...")
+            self._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
             self._style_llm_toggle(snum)
 
         def _worker():
@@ -1688,7 +1689,7 @@ class DevSysAdminHubApp(tk.Tk):
                     ttk.Button(btns, text="Clear Cline", command=lambda: _pick("new_session")).pack(side="left", padx=(0, 6))
                     ttk.Button(btns, text="Cancel Request", command=lambda: _pick("cancel")).pack(side="right")
                 dlg.protocol("WM_DELETE_WINDOW", lambda: _pick("cancel" if is_mand else "stay"))
-                dlg.update_idletasks()
+                chat_ui.center_window_over_parent(dlg, self)
                 self.wait_window(dlg)
             except Exception:
                 choice[0] = "cancel" if is_mand else "stay"
@@ -2197,7 +2198,7 @@ class DevSysAdminHubApp(tk.Tk):
         if any(k in low for k in ("loading", "starting", "checking")):
             return True
         busy = str(getattr(self, "_local_llm_toggle_busy", "") or "").lower()
-        if busy == "starting":
+        if busy in ("starting", "verifying"):
             sc = next((s for s in (self._llm_slots or []) if int(s.get("slot") or 0) == int(snum)), None)
             if sc and (str(sc.get("tier") or "").lower() == "local" or "127.0.0.1" in str(sc.get("base_url") or "") or "localhost" in str(sc.get("base_url") or "").lower()):
                 return True
@@ -2249,8 +2250,8 @@ class DevSysAdminHubApp(tk.Tk):
                 return False, "Loading...", f"LLM {slot_num} is loading ({msg}) \u2014 draft freely; Send unlocks once Ready."
             return False, "LLM Offline", f"LLM {slot_num} is offline ({msg}) \u2014 turn ON LocalLLM or select an online LLM."
 
-        # Cline UI: gate Send whenever server/model/context is actively loading or processing a turn
-        if think_phase in ("loading", "warming", "prefill", "thinking", "responding"):
+        # Cline UI: gate Send whenever server/model/context is actively starting, loading, or processing a turn
+        if think_phase in ("local_llm_starting", "loading", "warming", "prefill", "thinking", "responding"):
             prog = (self.thinking_progress_var.get().strip() if hasattr(self, "thinking_progress_var") else "") or f"{think_phase.title()}..."
             return False, "Loading...", f"{prog} \u2014 draft & attach files freely; Send unlocks once Ready."
 
@@ -2274,8 +2275,8 @@ class DevSysAdminHubApp(tk.Tk):
                 return False, "Loading...", f"Selected LLM is loading ({last_msg}) \u2014 draft & attach freely; Send unlocks once Ready."
             return False, "LLM Offline", f"Selected LLM is offline ({last_msg}) \u2014 turn ON LocalLLM or pick an online LLM."
 
-        # If LocalLLM (primary) is actively starting/loading, wait for it rather than letting a Cloud fallback prematurely unlock Send
-        if busy_tok == "starting":
+        # If LocalLLM (primary) is actively starting/verifying, wait for it rather than letting a Cloud fallback prematurely unlock Send
+        if busy_tok in ("starting", "verifying"):
             return False, "Loading...", "Starting LocalLLM server & loading model \u2014 draft & attach files freely; Send unlocks once Ready."
         # If the primary enabled slot (lowest slot number, typically LocalLLM) is still checking/loading, wait for it
         prim_ok, prim_loading, prim_msg = _check_one(int(enabled[0]["slot"]))
@@ -2344,6 +2345,14 @@ class DevSysAdminHubApp(tk.Tk):
             self._sync_composer_llm_readiness()
             if getattr(self, "_thinking_pulse_job", None) is None:
                 self._tick_thinking_pulse()
+            return
+        if phase == "local_llm_starting":
+            s_txt = str(info.get("message") or "").strip() or "LocalLLM Starting..."
+            if hasattr(self, "thinking_progress_var"):
+                self.thinking_progress_var.set(s_txt)
+            if hasattr(self, "thinking_progress_lbl"):
+                self.thinking_progress_lbl.configure(bg="#e0f2fe", fg="#075985")
+            self._sync_composer_llm_readiness()
             return
         if phase == "warming":
             pct_w = int(info.get("pct") or 0)
@@ -2580,8 +2589,6 @@ class DevSysAdminHubApp(tk.Tk):
         modes.append("PowerShell" if sys.platform == "win32" else "Local Shell (Bash)")
         if any(k in joined for k in ("python", "software application")) and self._find_local_python_exe():
             modes.append("Python REPL")
-        if self._find_local_git_bash_exe():
-            modes.append("Git Bash")
         if hasattr(bk, "hoi") and bk.hoi.find_local_open_interpreter():
             modes.append("Open Interpreter")
         return modes
@@ -2828,14 +2835,24 @@ class DevSysAdminHubApp(tk.Tk):
         api_k = bk.get_llm_slot_api_key(s_num, prov, vault_path=self._vault_path, server_name=str(s1.get("name") or "")) or ""
         comps = [t for t in bk.list_targets_db(db_path=self._db_path) if str(t.get("target_type") or "") == "computer"]
         c0 = comps[0] if comps else {}
-        c0_svcs, c0_flds = [], []
+        c0_conns, c0_svcs, c0_flds = [], [], []
         if c0.get("id"):
+            try:
+                c0_meta = json.loads(str(c0.get("metadata_json") or "{}"))
+                if isinstance(c0_meta, dict) and isinstance(c0_meta.get("connections"), list):
+                    c0_conns.extend(hpb.normalize_connection_entries(c0_meta.get("connections")))
+            except Exception:
+                pass
             for ch in bk.list_targets_db(parent_target_id=int(c0["id"]), db_path=self._db_path):
-                if str(ch.get("target_type") or "") == "folder":
+                ch_tt = str(ch.get("target_type") or "").lower()
+                if ch_tt == "folder":
                     if ch.get("uri_or_path"):
                         c0_flds.append(str(ch["uri_or_path"]))
+                elif ch_tt == "connection":
+                    c0_conns.append({"name": str(ch.get("name") or ch.get("service_app") or ""), "protocol": str(ch.get("protocol") or "local"), "port": int(ch.get("port") or 0)})
                 else:
                     c0_svcs.append({"name": str(ch.get("service_app") or ch.get("name") or ""), "description": str(ch.get("name") or ""), "port": int(ch.get("port") or 0)})
+            c0_conns = hpb.normalize_connection_entries(c0_conns)
         pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
         pname = Path(pdir).name if (pdir and Path(pdir).is_dir()) else ""
         ptype = self.platform_var.get().strip() if hasattr(self, "platform_var") else "IT Services"
@@ -2975,12 +2992,16 @@ class DevSysAdminHubApp(tk.Tk):
             except Exception:
                 subprojects = []
         has_task = bool(ttitle) or bool(db_tasks)
+        c0_os = str(c0.get("os_type") or bk.detect_host_os_label())
+        if c0_os.strip().lower() == "windows" and not hpb.is_remote_workspace_host(str(c0.get("host") or ""), str(c0.get("protocol") or "local")):
+            c0_os = bk.detect_host_os_label()
         return {
             "llm": {"provider": prov, "base_url": str(s1.get("base_url") or "http://127.0.0.1:11438/v1"), "model": str(s1.get("model") or ""), "api_key": api_k},
             "workspace": {
                 "name": str(c0.get("name") or "localhost"), "host": str(c0.get("host") or "127.0.0.1"),
-                "os_type": str(c0.get("os_type") or bk.detect_host_os_label()), "protocol": str(c0.get("protocol") or "local"),
-                "port": int(c0.get("port") or 0), "url": str(c0.get("uri_or_path") or ""), "services": c0_svcs, "folders": c0_flds,
+                "os_type": c0_os, "protocol": str(c0.get("protocol") or "local"),
+                "port": int(c0.get("port") or 0), "url": str(c0.get("uri_or_path") or ""),
+                "connections": c0_conns, "services": c0_svcs, "folders": c0_flds,
             },
             "project": {
                 "name": pname, "project_type": ptype, "folder": pdir,
@@ -3013,13 +3034,22 @@ class DevSysAdminHubApp(tk.Tk):
         return True, f"Verified & Saved to Slot 1 ({prov} / {mdl})"
 
     def _pro_verify_workspace_cb(self, ws_data: dict) -> tuple[bool, str]:
+        norm_conns = hpb.normalize_connection_entries(ws_data.get("connections") or [])
         comp = bk.upsert_target_db(
             "computer", ws_data["name"], host=ws_data["host"],
             port=int(ws_data.get("port") or 0) or None, protocol=ws_data.get("protocol") or "local",
             os_type=ws_data.get("os_type") or bk.detect_host_os_label(),
-            uri_or_path=ws_data.get("url") or "", db_path=self._db_path,
+            uri_or_path=ws_data.get("url") or "",
+            metadata={"connections": norm_conns},
+            db_path=self._db_path,
         )
         cid = int(comp["id"])
+        for conn in norm_conns:
+            bk.upsert_child_service_db(
+                cid, conn["name"], target_type="connection", service_app=conn["name"],
+                port=int(conn.get("port") or 0) or None, protocol=conn.get("protocol") or "local",
+                db_path=self._db_path,
+            )
         for svc in hpb.normalize_service_entries(ws_data.get("services") or []):
             bk.upsert_child_service_db(
                 cid, svc.get("description") or svc["name"], service_app=svc["name"],
@@ -3831,6 +3861,10 @@ class DevSysAdminHubApp(tk.Tk):
     def _llm_slot_health_mode(self, slot_num: int) -> str:
         """Return exact LLM health mode: 'server_offline' (Red), 'model_unavailable' (Amber), or 'online'."""
         snum = int(slot_num)
+        if snum in self._llm_slot_states and self._llm_slot_states[snum][0] == "green":
+            return "online"
+        if self._is_local_llm_slot(snum) and getattr(self, "_local_llm_toggle_busy", "") in ("starting", "verifying"):
+            return "model_unavailable"
         if snum not in self._llm_slot_states:
             return "online" if getattr(self, "_start_hidden", False) else "server_offline"
         col, msg = self._llm_slot_states.get(snum, ("red", "Offline"))
@@ -3879,8 +3913,8 @@ class DevSysAdminHubApp(tk.Tk):
                 and self._is_local_llm_slot(slot_num)
             )
             busy_state = getattr(self, "_local_llm_toggle_busy", "") if is_con_local else ""
-            if busy_state in ("starting", "stopping"):
-                lbl_txt = "Starting..." if busy_state == "starting" else "Stopping..."
+            if busy_state in ("starting", "verifying", "stopping"):
+                lbl_txt = "Stopping..." if busy_state == "stopping" else "Starting..."
                 btn.set_status(
                     False, state="disabled", text=lbl_txt,
                     fg=BRAG_STATUS_FG["amber"], offline=True, offline_color="#d97706",
@@ -3997,7 +4031,11 @@ class DevSysAdminHubApp(tk.Tk):
         model_fname, slot_port = pllm.resolve_slot_local_llm_target(slot_rec, root)
 
         self._local_llm_toggle_busy = "starting" if want_start else "stopping"
-        self._sync_composer_llm_readiness()
+        if want_start:
+            self._llm_slot_states[snum] = ("amber", "Starting LocalLLM...")
+            self._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
+        else:
+            self._sync_composer_llm_readiness()
         self._style_llm_toggle(snum)
         self._sync_llm_chat_link(snum, slot_rec)
         port_lbl = f" on :{slot_port}" if slot_port else ""
@@ -4612,6 +4650,22 @@ class DevSysAdminHubApp(tk.Tk):
         )
         self._bind_hover(lm_cb, "LocalLLM memory load mode. Auto uses Fast Hybrid (--load-mode none) when spilling to CPU RAM, else mmap.")
 
+        def _on_picker_model_ready(alias: str, fname: str) -> None:
+            mdl_v.set(alias)
+            try:
+                cur_vals = list(mdl_cb.cget("values") or ())
+                if alias not in cur_vals:
+                    mdl_cb.configure(values=[alias] + cur_vals)
+            except Exception:
+                pass
+            st_v.set(f"Model ready: '{alias}' ({fname}). Click Apply to start & verify LocalLLM.")
+
+        import hub_setup_ui as _hsu
+        picker_frame = _hsu.LocalLLMModelPickerFrame(
+            frm, app_root=_root_llm, on_model_ready=_on_picker_model_ready,
+            allow_network=(not self._start_hidden),
+        )
+
         def _sync_adv_visibility(*_a) -> None:
             cfg_adv = {
                 "slot": int(slot_num), "name": name_v.get().strip(),
@@ -4623,11 +4677,15 @@ class DevSysAdminHubApp(tk.Tk):
                     lm_lbl.pack(side="left", padx=(10, 4))
                 if not lm_cb.winfo_manager():
                     lm_cb.pack(side="left")
+                if not picker_frame.winfo_manager():
+                    picker_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(6, 4))
             else:
                 if lm_lbl.winfo_manager():
                     lm_lbl.pack_forget()
                 if lm_cb.winfo_manager():
                     lm_cb.pack_forget()
+                if picker_frame.winfo_manager():
+                    picker_frame.grid_forget()
 
         def _pick(_e=None) -> None:
             srv = next((x for x in self._known_llm_servers if str(x.get("name") or "").strip().lower() == name_v.get().strip().lower()), None)
@@ -4646,9 +4704,10 @@ class DevSysAdminHubApp(tk.Tk):
         prov_v.trace_add("write", lambda *_a: _refresh_chat_url_link(probe_bg=False))
         tier_v.trace_add("write", lambda *_a: (_sync_model_lock(), _sync_adv_visibility()))
         url_v.trace_add("write", lambda *_a: (_sync_model_lock(), _sync_adv_visibility()))
-        ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 4))
+        ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 4))
 
         def _apply() -> None:
+            bk.invalidate_slot_inference_cache(int(slot_num))
             self._apply_console_llm_change(
                 slot_num, name_v.get(), tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get(),
                 ctx_choice=ctx_v.get(), load_mode_choice=lm_v.get(),
@@ -4656,17 +4715,55 @@ class DevSysAdminHubApp(tk.Tk):
             self._close_console_inline_panel()
 
         bf = ttk.Frame(frm)
-        bf.grid(row=8, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        bf.grid(row=9, column=0, columnspan=3, sticky="e", pady=(8, 0))
         ttk.Button(bf, text="Apply", command=_apply, width=10).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Cancel", command=self._close_console_inline_panel, width=10).pack(side="left")
         dlg._chat_link_lbl = chat_link_lbl  # type: ignore[attr-defined]
         dlg._chat_url_holder = chat_url_holder  # type: ignore[attr-defined]
         dlg._ctx_cb = ctx_cb  # type: ignore[attr-defined]
         dlg._load_mode_cb = lm_cb  # type: ignore[attr-defined]
+        dlg._local_model_picker = picker_frame  # type: ignore[attr-defined]
         _sync_adv_visibility()
         self._show_console_inline_panel(dlg)
         if _sync_model_lock():
             _fetch()
+
+    def _maybe_offer_compatible_local_model(self, slot_num: int, err_msg: str) -> bool:
+        """If the bundled LocalLLM fails to load a model (too large / OOM / 500 load crash), offer hardware-matched Setup."""
+        if self._closing or self._start_hidden:
+            return False
+        if not self._is_local_llm_slot(int(slot_num)):
+            return False
+        if not bk.is_model_load_memory_error(err_msg):
+            return False
+        slot = next((x for x in self._llm_slots if int(x.get("slot") or 0) == int(slot_num)), {})
+        mdl = str(slot.get("model") or "active model").strip()
+        seen = getattr(self, "_offered_oom_models", None)
+        if not isinstance(seen, set):
+            seen = set()
+            self._offered_oom_models = seen
+        key = (int(slot_num), mdl.lower())
+        if key in seen:
+            return True
+        seen.add(key)
+        clean_err = re.sub(r"\s+", " ", str(err_msg or "")).strip()[:220]
+        choice = chat_ui.show_centered_dialog(
+            self,
+            "LocalLLM Model Could Not Load",
+            (
+                f"The selected LocalLLM model ('{mdl}') failed to load on this PC's hardware "
+                f"(it may require more GPU VRAM or RAM than currently available).\n\n"
+                f"Details: {clean_err}\n\n"
+                f"Would you like to open LLM Setup to select or download a hardware-compatible model?"
+            ),
+            kind="warning",
+            buttons=("Choose a Compatible Model...", "Close"),
+            default_button="Choose a Compatible Model...",
+            cancel_value="Close",
+        )
+        if choice == "Choose a Compatible Model...":
+            self._change_console_llm_slot(int(slot_num))
+        return True
 
 
 
@@ -5572,12 +5669,21 @@ class DevSysAdminHubApp(tk.Tk):
                 bk.set_project_parent_db(int(rec["id"]), int(parent_pid), db_path=self._db_path)
             except Exception:
                 pass
-        rec_subs = list(scan.get("recommended_subcategories") or [])
-        pref_ide = str(scan.get("preferred_ide") or "Embedded Cline / CLI")
+        rec_subs = list(res.get("subcategories") or scan.get("recommended_subcategories") or [])
+        pref_ide = str(res.get("preferred_ide") or scan.get("preferred_ide") or "Embedded Cline / CLI")
+        sel_skills = list(res.get("selected_skills") or [])
+        sel_tools = list(res.get("selected_tools") or [])
+        sel_mcps = list(res.get("selected_mcps") or [])
+        missing_dl = list(res.get("missing_downloads") or [])
         bk.set_project_properties_db(
             pdir, subcategories=rec_subs, scope_description=summary,
             is_standalone_app=is_sa, preferred_ide=pref_ide, db_path=self._db_path,
         )
+        import hub_capabilities as _hcap
+        for sk in sel_skills:
+            _hcap.save_attached_capability("project", pdir, "Skill", sk, db_path=self._db_path)
+        for tl in sel_tools:
+            _hcap.save_attached_capability("project", pdir, "Tool", tl, db_path=self._db_path)
         gh_url = str(scan.get("github_repo_url") or "").strip()
         gh_dir = str(scan.get("github_local_dir") or "").strip()
         if gh_url or gh_dir:
@@ -5586,15 +5692,22 @@ class DevSysAdminHubApp(tk.Tk):
             except Exception:
                 pass
 
-        # Write app_profile.json (with Git metadata so Cline updates auto-sync back into Project Details)
+        # Write app_profile.json (with Git metadata + user-chosen Skills/Tools so Cline updates auto-sync back into Project Details)
         try:
             import hub_child_builder as _hcb
             prof = _hcb.build_app_profile(
                 pname, ptype, pdir,
                 subcategories=rec_subs, scope_description=summary,
                 is_standalone_app=is_sa, preferred_ide=pref_ide,
-                include_remote_access=(ptype in ("IT Services", "WordPress & Websites")),
+                include_remote_access=(ptype in ("IT Services", "WordPress & Websites") or ("remote-ops" in sel_mcps)),
+                include_open_interpreter=("open-interpreter" in sel_mcps or "Open Interpreter" in sel_tools),
             )
+            if sel_skills:
+                prof["skills"] = sorted(set(list(prof.get("skills") or []) + sel_skills))
+            if sel_tools:
+                prof["tools"] = sorted(set(list(prof.get("tools") or []) + sel_tools))
+            if sel_mcps:
+                prof["mcps"] = sorted(set(list(prof.get("mcps") or []) + sel_mcps))
             if gh_url:
                 prof["github_repo_url"] = gh_url
                 prof["github_local_dir"] = gh_dir
@@ -5602,7 +5715,23 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             pass
 
-        # Portfolio projects outside Projects\ get a convenient junction under Projects\
+        # Auto-install any checked missing portable tools cleanly in the background (non-blocking)
+        if bool(res.get("auto_install_missing", True)) and missing_dl and (not self._start_hidden):
+            port_ids = [str(m.get("install_id") or "") for m in missing_dl if m.get("install_kind") == "portable" and m.get("install_id")]
+            if port_ids:
+                def _bg_install_tools(ids=list(port_ids)) -> None:
+                    try:
+                        import hub_installer as _hinst
+                        by_id = {str(it["id"]): it for it in _hinst.CATALOG}
+                        for tid in ids:
+                            it = by_id.get(tid)
+                            if it:
+                                _hinst.install_item(it, "portable", IDE_ROOT, lambda _m: None)
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg_install_tools, daemon=True).start()
+
+        # Portfolio projects outside Projects\ get a safe .project_link.json pointer under Projects\
         if not is_sa and not self._start_hidden:
             try:
                 bk.ensure_project_junction(pdir, pname)
@@ -5613,6 +5742,17 @@ class DevSysAdminHubApp(tk.Tk):
         prompt = bk.build_new_project_onboarding_prompt(
             pname, ptype, pdir, summary=summary, is_standalone_app=is_sa, scan=scan,
         )
+        if sel_tools or missing_dl:
+            extra_lines = ["", "### User-Selected Skills, Tools & IDE"]
+            extra_lines.append(f"- **Preferred IDE:** {pref_ide}")
+            if sel_tools:
+                extra_lines.append(f"- **Selected Tools:** {', '.join(sel_tools)}")
+            if sel_skills:
+                extra_lines.append(f"- **Selected Skills:** {', '.join(sel_skills)}")
+            guided = [m for m in missing_dl if m.get("install_kind") != "portable"]
+            if guided:
+                extra_lines.append("- **Requested Missing Tools (Offer Simple Curated FOSS Install):** " + ", ".join(f"{m['label']} ({m['install_label']})" for m in guided))
+            prompt = prompt + "\n" + "\n".join(extra_lines) + "\n"
         out: dict = {"ok": True, "project_dir": pdir, "name": pname, "project_type": ptype, "is_standalone_app": is_sa, "prompt": prompt}
         if bool(res.get("launch_cline", True)):
             self._send_work_item_to_cline({
@@ -6296,7 +6436,7 @@ class DevSysAdminHubApp(tk.Tk):
         snum = int(slot_num)
         if not bool(slot.get("enabled", 1)):
             return False
-        if self._is_local_llm_slot(snum) and getattr(self, "_local_llm_toggle_busy", "") in ("starting", "stopping"):
+        if self._is_local_llm_slot(snum) and getattr(self, "_local_llm_toggle_busy", "") in ("starting", "verifying", "stopping"):
             return False
         return self._llm_slot_health_mode(snum) == "online"
 
@@ -7882,10 +8022,33 @@ class DevSysAdminHubApp(tk.Tk):
                     prev_states = dict(self._llm_slot_states)
                     by_slot_live = {int(s["slot"]): s for s in self._llm_slots}
                     merged_states: dict[int, tuple[str, str]] = dict(prev_states)
+                    local_busy_now = str(getattr(self, "_local_llm_toggle_busy", "") or "")
+                    local_verify_resolved = False
                     for snum, (sc, sm) in raw_states.items():
-                        if getattr(self, "_local_llm_toggle_busy", "") and self._is_local_llm_slot(int(snum)):
-                            merged_states[int(snum)] = prev_states.get(int(snum), (sc, sm))
-                            continue
+                        if local_busy_now and self._is_local_llm_slot(int(snum)):
+                            sm_low_v = (sm or "").lower()
+                            if local_busy_now in ("starting", "stopping"):
+                                merged_states[int(snum)] = prev_states.get(int(snum), ("amber", "Starting LocalLLM..."))
+                                continue
+                            if local_busy_now == "verifying":
+                                if sc == "green":
+                                    self._local_llm_toggle_busy = ""
+                                    local_verify_resolved = True
+                                    merged_states[int(snum)] = (sc, sm)
+                                    if str(getattr(self, "_thinking_state", {}).get("phase") or "") == "local_llm_starting":
+                                        self._update_thinking_progress({"phase": "done"})
+                                    continue
+                                if any(k in sm_low_v for k in ("loading", "starting", "warming")):
+                                    merged_states[int(snum)] = ("amber", "Starting LocalLLM...")
+                                    self._llm_probe_pending = True
+                                    continue
+                                # Genuine startup/model failure preventing transition to Active (Green)
+                                self._local_llm_toggle_busy = ""
+                                local_verify_resolved = True
+                                merged_states[int(snum)] = (sc, sm)
+                                if str(getattr(self, "_thinking_state", {}).get("phase") or "") == "local_llm_starting":
+                                    self._update_thinking_progress({"phase": "done"})
+                                continue
                         s_live = by_slot_live.get(int(snum))
                         sm_low = (sm or "").lower()
                         is_off_or_model_msg = (
@@ -7899,7 +8062,7 @@ class DevSysAdminHubApp(tk.Tk):
                             self._llm_probe_pending = True
                         else:
                             merged_states[int(snum)] = (sc, sm)
-                    if self._llm_probe_applied_once and merged_states == prev_states:
+                    if self._llm_probe_applied_once and merged_states == prev_states and (not local_verify_resolved):
                         for s in self._llm_slots:
                             self._sync_llm_chat_link(int(s["slot"]), s)
                         if self._llm_probe_pending and not self._start_hidden:
@@ -7911,6 +8074,11 @@ class DevSysAdminHubApp(tk.Tk):
                         for sn, st in merged_states.items()
                     )
                     self._llm_slot_states = merged_states
+                    for sn_chk, (st_c, st_m) in merged_states.items():
+                        if st_c == "red" and (not self._start_hidden) and bk.is_model_load_memory_error(st_m):
+                            self._maybe_offer_compatible_local_model(int(sn_chk), str(st_m))
+                        elif st_c == "green" and prev_states.get(sn_chk, ("red", ""))[0] != "green" and self._is_local_llm_slot(int(sn_chk)):
+                            self._schedule_local_kv_prewarm(delay_ms=1200)
                     for s in self._llm_slots:
                         self._sync_llm_chat_link(int(s["slot"]), s)
                     self._llm_probe_applied_once = True
@@ -7961,15 +8129,18 @@ class DevSysAdminHubApp(tk.Tk):
                         self._probe_all_llm_slots()
                 elif kind == "portable_llm_startup":
                     snum_s, code, msg = payload if (isinstance(payload, tuple) and len(payload) == 3) else (None, payload[0], payload[1])
-                    self._local_llm_toggle_busy = ""
                     self._audit_event("llm", "startup_local_llm", "ok" if code != "error" else "warn", {"state": code})
                     if snum_s is not None and code in ("started", "already_running"):
-                        ready_st = ("green", f"Ready ({msg})")
-                        self._llm_slot_states[int(snum_s)] = ready_st
+                        bk.invalidate_slot_inference_cache(int(snum_s))
+                        # Stay in Amber 'Starting...' during verification — never flash Red 'Offline' before Active (Green)
+                        self._local_llm_toggle_busy = "verifying"
+                        verify_st = ("amber", "Starting LocalLLM...")
+                        self._llm_slot_states[int(snum_s)] = verify_st
+                        self._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
                         if not self._slot_is_enabled(int(snum_s)):
                             if int(snum_s) in self._llm_menu_en_vars:
                                 self._llm_menu_en_vars[int(snum_s)].set(True)
-                            self._persist_llm_slot_enabled(int(snum_s), True, preserve_state=ready_st, trigger_probe=False)
+                            self._persist_llm_slot_enabled(int(snum_s), True, preserve_state=verify_st, trigger_probe=False)
                         if getattr(self, "_auto_router", None) is not None:
                             try:
                                 self._auto_router.reset_cooldowns()
@@ -7979,16 +8150,25 @@ class DevSysAdminHubApp(tk.Tk):
                         self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_s))
                         self._sync_embedded_cline_llm(restart_if_running=False)
-                        self._schedule_local_kv_prewarm(delay_ms=1200)
                         if hasattr(self, "activity_var"):
-                            self.activity_var.set(f"LocalLLM ready: {msg}")
-                    elif snum_s is not None:
-                        self._style_llm_toggle(int(snum_s))
+                            self.activity_var.set(f"LocalLLM starting — verifying model ({msg})...")
+                    else:
+                        self._local_llm_toggle_busy = ""
+                        if str(getattr(self, "_thinking_state", {}).get("phase") or "") == "local_llm_starting":
+                            self._update_thinking_progress({"phase": "done"})
+                        if snum_s is not None:
+                            if code == "error":
+                                short_err = str(msg or "Unknown error").replace("\n", " ").strip()[:240]
+                                self._llm_slot_states[int(snum_s)] = ("red", f"Offline: {short_err}")
+                            self._refresh_context_strip()
+                            self._style_llm_toggle(int(snum_s))
+                            if code == "error" and (not self._start_hidden):
+                                self._maybe_offer_compatible_local_model(int(snum_s), str(msg))
                     if not self._start_hidden:
                         self._probe_all_llm_slots(force=True)
                 elif kind == "local_llm_toggle_done":
                     snum_t, action_t, ok_t, msg_t = payload
-                    self._local_llm_toggle_busy = ""
+                    bk.invalidate_slot_inference_cache(int(snum_t))
                     final_msg = ""
                     if ok_t and action_t == "started":
                         self._started_portable_llm = True
@@ -7996,16 +8176,22 @@ class DevSysAdminHubApp(tk.Tk):
                             bk.set_app_kv("local_llm_user_stopped", "0", db_path=self._db_path)
                         except Exception:
                             pass
-                        ready_state = ("green", f"Ready ({msg_t})")
-                        self._llm_slot_states[int(snum_t)] = ready_state
+                        # Keep Amber 'Starting...' until probe confirms Active (Green) or fails
+                        self._local_llm_toggle_busy = "verifying"
+                        verify_state = ("amber", "Starting LocalLLM...")
+                        self._llm_slot_states[int(snum_t)] = verify_state
+                        self._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
                         if int(snum_t) in self._llm_menu_en_vars:
                             self._llm_menu_en_vars[int(snum_t)].set(True)
                         self._persist_llm_slot_enabled(
-                            int(snum_t), True, preserve_state=ready_state, trigger_probe=False,
+                            int(snum_t), True, preserve_state=verify_state, trigger_probe=False,
                         )
-                        final_msg = f"LocalLLM server started: {msg_t}"
-                        self._schedule_local_kv_prewarm(delay_ms=1200)
+                        self._style_llm_toggle(int(snum_t))
+                        final_msg = f"LocalLLM starting — verifying model ({msg_t})..."
                     elif ok_t and action_t == "stopped":
+                        self._local_llm_toggle_busy = ""
+                        if str(getattr(self, "_thinking_state", {}).get("phase") or "") == "local_llm_starting":
+                            self._update_thinking_progress({"phase": "done"})
                         self._started_portable_llm = False
                         try:
                             bk.set_app_kv("local_llm_user_stopped", "1", db_path=self._db_path)
@@ -8023,6 +8209,9 @@ class DevSysAdminHubApp(tk.Tk):
                         self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_t))
                     else:
+                        self._local_llm_toggle_busy = ""
+                        if str(getattr(self, "_thinking_state", {}).get("phase") or "") == "local_llm_starting":
+                            self._update_thinking_progress({"phase": "done"})
                         short_err = str(msg_t or "Unknown error").replace("\n", " ").strip()[:240]
                         self._llm_slot_states[int(snum_t)] = ("red", f"Offline: {short_err}")
                         final_msg = f"LocalLLM error: {short_err}"
@@ -8034,7 +8223,8 @@ class DevSysAdminHubApp(tk.Tk):
                         self.activity_var.set(final_msg)
                         self.help_var.set(final_msg)
                     if (not ok_t) and (not self._start_hidden):
-                        messagebox.showerror("LocalLLM Server Error", str(msg_t), parent=self)
+                        if not self._maybe_offer_compatible_local_model(int(snum_t), str(msg_t)):
+                            messagebox.showerror("LocalLLM Server Error", str(msg_t), parent=self)
                     if ok_t and action_t == "started" and (not self._start_hidden):
                         self._probe_all_llm_slots(force=True)
                 elif kind == "thinking_progress":
@@ -8044,6 +8234,10 @@ class DevSysAdminHubApp(tk.Tk):
                     self._llm_slot_states[int(snum)] = (st_col, st_msg)
                     self._style_llm_toggle(int(snum))
                     self._sync_composer_llm_readiness()
+                    if st_col == "red" and (not self._start_hidden) and bk.is_model_load_memory_error(st_msg):
+                        self._maybe_offer_compatible_local_model(int(snum), str(st_msg))
+                    elif st_col == "green" and self._is_local_llm_slot(int(snum)):
+                        self._schedule_local_kv_prewarm(delay_ms=1200)
                     rkey = f"llm_{int(snum)}"
                     selected_nums = set(self.get_selected_llm_slots())
                     is_manual = not self._llm_auto_var.get()
@@ -8144,9 +8338,11 @@ def main() -> None:
         try:
             app.update_idletasks()
             tpl_ok = (bk.proj.TEMPLATES_ROOT / "_Common").is_dir()
+            hw_sm = pllm.detect_host_hardware(IDE_ROOT)
             info = (
                 f"SMOKE_OK frozen={_hp.is_frozen()} app_root={IDE_ROOT} "
-                f"tab_bar=False templates_ok={tpl_ok} sw_items={len(inst.CATALOG)}"
+                f"tab_bar=False templates_ok={tpl_ok} sw_items={len(inst.CATALOG)} "
+                f"gpus={len(hw_sm.get('gpus') or [])} primary_gpu={hw_sm.get('gpu_name', 'CPU')}({hw_sm.get('vram_total_gb', 0)}GB)"
             )
             if args.smoke_out:
                 Path(args.smoke_out).write_text(info + "\n", encoding="utf-8")
