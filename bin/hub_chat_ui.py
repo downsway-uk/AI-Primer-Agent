@@ -92,7 +92,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
         self._llm_ready: bool = True
         self._llm_wait_badge: str = ""
         self._llm_wait_hint: str = ""
-        self._default_hint: str = "Enter: send  \u00b7  Shift+Enter: new line  \u00b7  /clear  \u00b7  /exit"
+        self._default_hint: str = "Enter: new line  \u00b7  Click Send \u27a4 to submit  \u00b7  /clear  \u00b7  /exit"
         self._cancel_ev: threading.Event | None = None
         self._stream_q: queue.Queue = queue.Queue()
         self._drain_job: str | None = None
@@ -172,8 +172,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
         )
         self.input_box.pack(side="left", fill="both", expand=True, padx=(2, 4), pady=8)
         self.input_box._textbox.configure(insertbackground=FG_ACCENT, selectbackground="#264f78")
-        self.input_box._textbox.bind("<Return>", self._on_return_key)
-        self.input_box._textbox.bind("<KP_Enter>", self._on_return_key)
+        # Enter naturally inserts a newline for multi-line prompts; clicking 'Send ➤' is the ONLY way to send!
         self.hint_lbl = ctk.CTkLabel(
             self.composer_outer, text=self._default_hint,
             text_color=FG_MUTED, font=("Segoe UI", self._fs(11)), anchor="w",
@@ -402,11 +401,9 @@ class NativeChatUIFrame(ctk.CTkFrame):
                 code_box.configure(state="disabled")
                 code_box.pack(fill="x", padx=6, pady=(4, 6))
 
-    def _on_return_key(self, event: tk.Event) -> str | None:
-        if event.state & 0x0001:  # Shift+Enter -> newline
-            return None
-        self.send_message()
-        return "break"
+    def _on_return_key(self, event: tk.Event | None = None) -> str | None:
+        """Enter always inserts a newline; clicking the Send button is the only way to submit."""
+        return None
 
     def _on_action_btn(self) -> None:
         if self._busy:
@@ -622,7 +619,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
 
 
 class ClineComposerBar(ctk.CTkFrame):
-    """VS-Code/Cline-style dark multi-line composer (Enter=newline, Ctrl+Enter / ➤=send, 📎=attach files)."""
+    """VS-Code/Cline-style dark multi-line composer (Enter=newline, click ➤ Send=only way to submit, 📎=attach files)."""
 
     def __init__(
         self,
@@ -642,7 +639,7 @@ class ClineComposerBar(ctk.CTkFrame):
         self._llm_ready: bool = True
         self._llm_wait_badge: str = ""
         self._llm_wait_hint: str = ""
-        self._default_hint: str = "Enter: new line / list  \u00b7  Ctrl+Enter or \u27a4: send  \u00b7  \U0001f4ce: attach files"
+        self._default_hint: str = "Enter: new line / list  \u00b7  Click \u27a4 (Send) to submit  \u00b7  \U0001f4ce: attach files"
         try:
             self._dpi_scale: float = max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
         except Exception:
@@ -665,10 +662,11 @@ class ClineComposerBar(ctk.CTkFrame):
             border_width=1, border_color=BORDER_SUBTLE, font=("Segoe UI Emoji", self._fs(14)), command=self.pick_files,
         )
         self.attach_btn.pack(side="left", anchor="s", padx=(8, 4), pady=8)
+        ctk.CTkLabel(self.box, text="\u276f", text_color=FG_ACCENT, font=("Consolas", self._fs(16), "bold")).pack(side="left", anchor="n", padx=(2, 2), pady=10)
         self.send_btn = ctk.CTkButton(
-            self.box, text="\u27a4", width=self._sz(42), height=self._sz(34), corner_radius=8,
+            self.box, text="Send \u27a4", width=self._sz(96), height=self._sz(34), corner_radius=8,
             fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
-            font=("Segoe UI Symbol", self._fs(15), "bold"), command=self.submit,
+            font=("Segoe UI", self._fs(13), "bold"), command=self.submit,
         )
         self.send_btn.pack(side="right", anchor="s", padx=(4, 8), pady=8)
         self.input_box = ctk.CTkTextbox(
@@ -677,14 +675,23 @@ class ClineComposerBar(ctk.CTkFrame):
         )
         self.input_box.pack(side="left", fill="both", expand=True, padx=(4, 4), pady=6)
         self.input_box._textbox.configure(insertbackground=FG_ACCENT, selectbackground="#264f78")
-        # Enter naturally inserts a newline for multi-paragraph / bullet lists; Ctrl+Enter or ➤ submits!
-        self.input_box._textbox.bind("<Control-Return>", lambda _e: (self.submit(), "break")[1])
-        self.input_box._textbox.bind("<Control-KP_Enter>", lambda _e: (self.submit(), "break")[1])
+        # Enter ALWAYS inserts a newline for multi-line prompts; clicking 'Send ➤' is the ONLY way to submit!
+        self.input_box._textbox.bind("<Return>", self._on_return_key)
+        self.input_box._textbox.bind("<KP_Enter>", self._on_return_key)
         self.hint_lbl = ctk.CTkLabel(
-            self, text="Enter: new line / list  \u00b7  Ctrl+Enter or \u27a4: send  \u00b7  \U0001f4ce: attach files",
+            self, text=self._default_hint,
             text_color=FG_MUTED, font=("Segoe UI", self._fs(11)), anchor="w",
         )
         self.hint_lbl.pack(fill="x", padx=14, pady=(0, 5))
+
+    def _on_return_key(self, event: tk.Event | None = None) -> str:
+        """Always insert a newline on Enter (never submit; clicking 'Send ➤' is the only way to send)."""
+        try:
+            self.input_box._textbox.insert("insert", "\n")
+            self.input_box._textbox.see("insert")
+        except tk.TclError:
+            pass
+        return "break"
 
     def attach_files(self, paths: list[str] | tuple[str, ...]) -> list[str]:
         for raw in (paths or ()):
@@ -750,14 +757,14 @@ class ClineComposerBar(ctk.CTkFrame):
         try:
             if self._llm_ready:
                 self.send_btn.configure(
-                    state="normal", text="\u27a4", width=self._sz(42),
+                    state="normal", text="Send \u27a4", width=self._sz(96),
                     fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
                     border_width=0,
                 )
                 self.hint_lbl.configure(text=self._default_hint, text_color=FG_MUTED)
             else:
                 self.send_btn.configure(
-                    state="disabled", text="\u27a4", width=self._sz(42),
+                    state="disabled", text="Send \u27a4", width=self._sz(96),
                     fg_color=BG_BTN_DIS, hover_color=BG_BTN_DIS,
                     text_color=FG_BTN_DIS, text_color_disabled=FG_BTN_DIS,
                     border_width=1, border_color=BORDER_DIS,
@@ -792,6 +799,9 @@ class ClineComposerBar(ctk.CTkFrame):
 
     def focus_input(self) -> None:
         try:
+            top = self.winfo_toplevel()
+            if top.winfo_viewable():
+                top.focus_force()
             self.input_box._textbox.focus_set()
         except Exception:
             pass

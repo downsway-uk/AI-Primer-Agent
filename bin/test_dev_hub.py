@@ -1605,15 +1605,29 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert "Hello World!" in app.chat_ui_panel.messages[1]["content"]
             rendered = app.chat_ui_panel.get_transcript_text()
             assert "Say hello" in rendered and "thinking..." in rendered and "Hello World!" in rendered and "print('hi')" in rendered, rendered
-            # Press Enter with '/clear' -> clears history & cards
+            # Enter MUST insert a newline (never send); clicking the Send button is the ONLY way to submit in Chat UI & Cline UI!
             class _FakeEvt:
                 state = 0
+            assert app.chat_ui_panel._on_return_key(_FakeEvt()) is None
+            for seq in ("<Return>", "<KP_Enter>", "<Control-Return>", "<Control-KP_Enter>"):
+                assert not app.chat_ui_panel.input_box._textbox.bind(seq), f"Chat UI must not bind {seq} to send!"
+            for seq in ("<Control-Return>", "<Control-KP_Enter>"):
+                assert not app.cline_composer.input_box._textbox.bind(seq), f"Cline UI must not bind {seq} to send!"
+            # Verify ClineComposerBar Enter inserts a newline and does NOT submit, and embedded Cline blocks physical Enter submit
+            app.cline_composer.input_box.delete("1.0", "end")
+            app.cline_composer.input_box.insert("1.0", "Line 1")
+            assert app.cline_composer._on_return_key(_FakeEvt()) == "break"
+            assert "\n" in app.cline_composer.input_box.get("1.0", "end-1c")
+            app.cline_composer.input_box.delete("1.0", "end")
+            assert getattr(app.cline_embed, "_block_enter_submit", False) is True
+            assert "Enter: new line" in app.chat_ui_panel._default_hint and "Enter: new line" in app.cline_composer._default_hint
+            # Click Send with '/clear' -> clears history & cards
             app.chat_ui_panel.input_box.insert("1.0", "/clear")
-            assert app.chat_ui_panel._on_return_key(_FakeEvt()) == "break"
+            app.chat_ui_panel._on_action_btn()
             assert app.chat_ui_panel.messages == [] and "Conversation history cleared" in app.chat_ui_panel.get_transcript_text()
-            # Press Enter with '/exit' -> toggles cleanly back to Embedded Cline UI!
+            # Click Send with '/exit' -> toggles cleanly back to Embedded Cline UI!
             app.chat_ui_panel.input_box.insert("1.0", "/exit")
-            assert app.chat_ui_panel._on_return_key(_FakeEvt()) == "break"
+            app.chat_ui_panel._on_action_btn()
             assert app._simple_chat_active is False and app._simple_chat_slot is None
             assert cl_map[2].cget("text") == "Chat UI" and bool(app.console_split.winfo_manager()) and (not bool(app.chat_ui_panel.winfo_manager()))
             # Also verify backend stream_simple_chat_turn directly
@@ -2086,6 +2100,35 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             app._style_llm_toggle(_loc_s)
     app._update_thinking_progress({"phase": "warm_ready"})
     assert "Context ready" in app.thinking_progress_var.get()
+    # Verify prewarm_local_context() caps oversized startup prefixes (>1200 tokens) to a fast compact warm-up (never grinding 3+ mins)
+    import hub_auto_router as _ar_pw
+    pw_seen: list[dict] = []
+    class _PwMockH(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            pw_seen.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+            body = json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    pw_srv = ThreadingHTTPServer(("127.0.0.1", 0), _PwMockH)
+    threading.Thread(target=pw_srv.serve_forever, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="pw_fast_") as ptd:
+            pdir_pw = Path(ptd)
+            (pdir_pw / ".kv_prefix_cache.json").write_text(json.dumps({"plan": {"system": {"role": "system", "content": "X " * 8000}, "tools": []}}), encoding="utf-8")
+            pw_rtr = _ar_pw.AutoRouterServer(lambda: [], lambda: {})
+            ok_pw = pw_rtr.prewarm_local_context(
+                {"slot": 1, "tier": "Local", "base_url": f"http://127.0.0.1:{pw_srv.server_address[1]}/v1", "model": "qwen4"},
+                None, pdir_pw, mode="plan", max_tokens_budget=1200, timeout_sec=5.0,
+            )
+            assert ok_pw is True
+            t_pw = time.time() + 4.0
+            while time.time() < t_pw and not pw_seen:
+                time.sleep(0.05)
+            assert pw_seen and _ar_pw.estimate_payload_tokens(pw_seen[0]) <= 1200, pw_seen
+            pw_rtr.stop()
+    finally:
+        pw_srv.shutdown(); pw_srv.server_close()
     app._update_thinking_progress({"phase": "prefill", "pct": 42, "est_rem_s": 14, "tps": 160.2})
     assert "Reading context... 42%" in app.thinking_progress_var.get() and "160 tok/s" in app.thinking_progress_var.get()
     app._update_thinking_progress({"phase": "thinking", "pct": 42, "est_rem_s": 5})
@@ -2094,9 +2137,9 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
     assert str(app.thinking_progress_lbl.cget("bg")) == "#dbeafe"
     app._update_thinking_progress({"phase": "done"})
     assert app.thinking_progress_var.get() == "" and str(app.thinking_progress_lbl.cget("bg")) == hub.UI_BG
-    # Verify VS-Code-style dark multi-line Cline Composer Bar (Enter=newline, ➤=send, 📎=attach files)
+    # Verify VS-Code-style dark multi-line Cline Composer Bar (Enter=newline, Send ➤=only way to submit, 📎=attach files)
     assert hasattr(app, "cline_composer") and app.cline_composer is not None and bool(app.cline_composer.winfo_manager())
-    assert app.cline_composer.send_btn.cget("text") == "\u27a4"
+    assert "Send" in app.cline_composer.send_btn.cget("text") and "\u27a4" in app.cline_composer.send_btn.cget("text")
     with tempfile.TemporaryDirectory(prefix="cline_comp_") as ctd:
         att_f = Path(ctd) / "notes.txt"
         att_f.write_text("sample", encoding="utf-8")

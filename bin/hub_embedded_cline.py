@@ -43,8 +43,10 @@ SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
+WM_CHAR = 0x0102
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
+LLKHF_INJECTED = 0x0010
 WM_COMMAND = 0x0111
 CONHOST_CMD_PASTE = 0xFFF1
 CONHOST_CMD_COPY = 0xFFF2
@@ -418,6 +420,9 @@ class EmbeddedClineHost(tk.Frame):
         min_autoscale_width: int = 0,
         placeholder_text: str = "",
         enable_capture: bool = True,
+        block_enter_submit: bool = False,
+        on_attached: Callable[[], None] | None = None,
+        on_after_submit: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, bg="#1e1e1e")
         self._cmd_builder = command_builder
@@ -429,6 +434,9 @@ class EmbeddedClineHost(tk.Frame):
         self._headless = headless
         self._min_autoscale_width: int = max(0, int(min_autoscale_width or 0))
         self._enable_capture: bool = bool(enable_capture)
+        self._block_enter_submit: bool = bool(block_enter_submit)
+        self._on_attached = on_attached
+        self._on_after_submit = on_after_submit
         self._was_clipped: bool = False
         self._proc: subprocess.Popen | None = None
         self._child_hwnd: int = 0
@@ -739,14 +747,26 @@ class EmbeddedClineHost(tk.Frame):
                     if fg == int(self._child_hwnd):
                         kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                         vk = int(kb.vkCode)
+                        ctrl = bool(int(u.GetAsyncKeyState(VK_CONTROL)) & 0x8000)
+                        alt = bool(int(u.GetAsyncKeyState(VK_MENU)) & 0x8000)
+                        shift = bool(int(u.GetAsyncKeyState(VK_SHIFT)) & 0x8000)
                         if vk in (VK_C, VK_V):
-                            ctrl = bool(int(u.GetAsyncKeyState(VK_CONTROL)) & 0x8000)
-                            alt = bool(int(u.GetAsyncKeyState(VK_MENU)) & 0x8000)
-                            shift = bool(int(u.GetAsyncKeyState(VK_SHIFT)) & 0x8000)
                             if ctrl and (not alt) and (not shift):
                                 if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
                                     cmd_id = CONHOST_CMD_COPY if vk == VK_C else CONHOST_CMD_PASTE
                                     u.PostMessageW(self._child_hwnd, WM_COMMAND, cmd_id, 0)
+                                    return 1
+                                if w_param in (WM_KEYUP, WM_SYSKEYUP):
+                                    return 1
+                        elif self._block_enter_submit and vk == VK_RETURN and (int(kb.flags) & LLKHF_INJECTED) == 0:
+                            # Plain physical Enter in embedded Cline inserts newline (never submits); Send ➤ button submits!
+                            if (not ctrl) and (not alt) and (not shift):
+                                if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                                    u.PostMessageW(self._child_hwnd, WM_CHAR, 0x0A, 0)
+                                    try:
+                                        self.after(0, lambda: self._on_status("Enter inserts a new line — click 'Send ➤' below to submit your request."))
+                                    except Exception:
+                                        pass
                                     return 1
                                 if w_param in (WM_KEYUP, WM_SYSKEYUP):
                                     return 1
@@ -825,6 +845,11 @@ class EmbeddedClineHost(tk.Frame):
             pass
         self._start_sync_loop()
         self._on_status("Cline TUI embedded in Console (interactive).")
+        if callable(self._on_attached):
+            try:
+                self.after(260, self._on_attached)
+            except tk.TclError:
+                pass
 
     def _sync_overlay(self, force: bool = False) -> None:
         if not IS_WINDOWS or not self._is_embedded or not self._child_hwnd:
@@ -970,6 +995,11 @@ class EmbeddedClineHost(tk.Frame):
                         u.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001)
                         u.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0xC01C0001)
                         self.trigger_capture_session(reason="send_to_cline")
+                        if callable(self._on_after_submit):
+                            try:
+                                self.after(140, self._on_after_submit)
+                            except tk.TclError:
+                                pass
                     except Exception:
                         pass
 

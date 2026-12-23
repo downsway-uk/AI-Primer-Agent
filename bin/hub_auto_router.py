@@ -1996,8 +1996,10 @@ class AutoRouterServer:
         cache_dir: str | Path | None,
         *,
         mode: str = "plan",
+        max_tokens_budget: int = 1200,
+        timeout_sec: float = 18.0,
     ) -> bool:
-        """Speculatively pre-warm localhost LocalLLM's KV cache in the background (strictly Local/localhost only)."""
+        """Fast speculative LocalLLM warm-up (keeps model weights hot in ~1-5s; never grinds 3+ mins on startup)."""
         if not isinstance(slot, dict) or (slot.get("tier") or "Local") != "Local":
             return False
         base_url = str(slot.get("base_url") or "").strip().rstrip("/")
@@ -2010,10 +2012,12 @@ class AutoRouterServer:
         tools = snap.get("tools") if isinstance(snap, dict) else []
         msgs = rg.build_prewarm_openai_messages(messages_path, sys_msg)
         if not msgs:
-            return False
-        # Ensure payload ends cleanly with a user turn so llama-server prefills the full prefix and emits 1 token
-        if msgs[-1].get("role") != "user":
+            msgs = [{"role": "user", "content": "Ready."}]
+        elif msgs[-1].get("role") != "user":
             msgs.append({"role": "user", "content": "Ready."})
+
+        # Keep startup warm-up fast (<~5s): if full history/tools exceed budget, trim to compact model-hot warm-up
+        budget = max(256, int(max_tokens_budget or 1200))
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": msgs,
@@ -2024,9 +2028,29 @@ class AutoRouterServer:
         if tools:
             payload["tools"] = tools
         est_tok = estimate_payload_tokens(payload)
+        if est_tok > budget:
+            # Try compact system-only prefix first (without multi-turn history or large tool schemas)
+            sys_only = [m for m in msgs if m.get("role") == "system"][:1]
+            cand_msgs = sys_only + [{"role": "user", "content": "Ready."}]
+            cand_payload: dict[str, Any] = {
+                "model": model_id, "messages": cand_msgs, "max_tokens": 1, "stream": False, "cache_prompt": True,
+            }
+            if estimate_payload_tokens(cand_payload) <= budget:
+                payload = cand_payload
+            else:
+                # Lightweight ~24-token model-hot warm-up (keeps GPU/VRAM ready in ~1-3s instead of timing out at 180s)
+                payload = {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "Ready."}],
+                    "max_tokens": 1,
+                    "stream": False,
+                    "cache_prompt": True,
+                }
+            est_tok = estimate_payload_tokens(payload)
         slot_ctx = max(8192, int(bk._effective_slot_context(slot) or 32768))
         if est_tok > int(slot_ctx * 0.90):
             return False
+        eff_timeout = max(5.0, min(30.0, float(timeout_sec or 18.0)))
         self.cancel_prewarm()
         with self._warm_lock:
             my_gen = self._warm_gen
@@ -2049,7 +2073,7 @@ class AutoRouterServer:
                     conn = http.client.HTTPConnection(host, port, timeout=8.0)
                     conn.connect()
                     if conn.sock is not None:
-                        conn.sock.settimeout(180.0)
+                        conn.sock.settimeout(eff_timeout)
                     with self._warm_lock:
                         if my_gen != self._warm_gen:
                             _abort_http_conn(conn)

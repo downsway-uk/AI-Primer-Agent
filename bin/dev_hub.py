@@ -1397,6 +1397,9 @@ class DevSysAdminHubApp(tk.Tk):
             context_provider=self._get_cline_capture_context,
             headless=self._start_hidden,
             min_autoscale_width=self._cline_min_autoscale_w,
+            block_enter_submit=True,
+            on_attached=self._focus_cline_composer_safe,
+            on_after_submit=self._focus_cline_composer_safe,
         )
         self.workspace_embed = ecl.EmbeddedClineHost(
             self.console_split,
@@ -1490,8 +1493,6 @@ class DevSysAdminHubApp(tk.Tk):
         )
         self.chat_in = tk.Text(self._chat_in_frame, height=4, wrap="word", font=("Segoe UI", 10), bg="#ffffff", fg="#000000", insertbackground="#000000")
         self.chat_in.pack(side="left", fill="both", expand=True)
-        self.chat_in.bind("<Return>", self._on_chat_in_return)
-        self.chat_in.bind("<KP_Enter>", self._on_chat_in_return)
         self.chat_in.bind("<KeyRelease>", self._on_input_change)
         self.chat_in.bind("<<Paste>>", lambda _e: self.after(10, self._on_input_change))
         self.chat_in.bind("<<Cut>>", lambda _e: self.after(10, self._on_input_change))
@@ -1502,12 +1503,9 @@ class DevSysAdminHubApp(tk.Tk):
         self.console_paned.bind("<B1-Motion>", self._on_console_sash_drag)
         self.console_paned.bind("<ButtonRelease-1>", self._on_console_sash_release)
 
-    def _on_chat_in_return(self, event: tk.Event) -> str | None:
-        """Send on plain Enter (Shift+Enter inserts a newline)."""
-        if event.state & 0x0001:  # Shift held -> allow newline
-            return None
-        self._send_chat()
-        return "break"
+    def _on_chat_in_return(self, event: tk.Event | None = None) -> str | None:
+        """Enter always inserts a newline; clicking the Send button is the only way to submit."""
+        return None
 
     def _on_ctx_more_click(self, _event=None) -> None:
         if hasattr(self, "ctx_canvas"):
@@ -1755,6 +1753,16 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             return False
         return bool(ans[0])
+
+    def _focus_cline_composer_safe(self) -> None:
+        """Return keyboard focus cleanly to the multi-line Cline Composer Bar (Enter=newline, Send ➤=submit)."""
+        if self._start_hidden or getattr(self, "_closing", False) or getattr(self, "_simple_chat_active", False):
+            return
+        if getattr(self, "_console_active_inline", None) is not None:
+            return
+        comp = getattr(self, "cline_composer", None)
+        if comp is not None and comp.winfo_exists() and comp.winfo_manager():
+            comp.focus_input()
 
     def _submit_from_cline_composer(self, prompt_text: str, attached_files: list[str] | None = None) -> bool:
         """Send multi-line text + optional attached files cleanly from the dark Cline Composer Bar into Embedded Cline."""
@@ -6572,6 +6580,7 @@ class DevSysAdminHubApp(tk.Tk):
             self._sync_console_view_mode(launch_cline=True)
             self._sync_all_llm_chat_pills()
             self._update_send_state(set_activity=False)
+            self._focus_cline_composer_safe()
             if hasattr(self, "activity_var"):
                 self.activity_var.set("Switched back to Embedded Cline UI.")
             return False
