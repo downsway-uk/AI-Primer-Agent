@@ -1386,9 +1386,23 @@ def invalidate_slot_inference_cache(slot_num: int | None = None) -> None:
         _LIVE_INFERENCE_CACHE.pop(k, None)
 
 
+_TIMEOUT_LOAD_RE = re.compile(
+    r"(?i)(?:timed?\s*out|read\s+operation\s+timed\s+out|still\s+loading|warming\s+up|loading\s+model)"
+)
+_HARD_OOM_RE = re.compile(
+    r"(?i)(?:out of memory|not enough memory|insufficient memory|cuda.*oom|vulkan.*out of|"
+    r"vk::outofdevicememory|ggml_backend.*alloc|cannot allocate|bad_alloc|too large)"
+)
+
+
 def is_model_load_memory_error(msg: str) -> bool:
-    """Return True when an error indicates the model failed to load or exceeded available hardware memory."""
-    return bool(_MODEL_LOAD_MEM_RE.search(str(msg or "")))
+    """Return True when an error indicates a genuine model load / memory failure (never a slow-load timeout)."""
+    text = str(msg or "").strip()
+    if not text:
+        return False
+    if _TIMEOUT_LOAD_RE.search(text) and not _HARD_OOM_RE.search(text):
+        return False
+    return bool(_MODEL_LOAD_MEM_RE.search(text))
 
 
 def _probe_gemini_live(model: str, api_key: str, timeout: float = 10.0) -> tuple[bool, str]:
@@ -1861,6 +1875,10 @@ def probe_llm_slot(
                 _LIVE_CTX_CACHE[slot_num] = live_ctx
             else:
                 _LIVE_CTX_CACHE.pop(slot_num, None)
+        # If llama-server router reports the model is actively loading, stay Amber (never fail/OOM prematurely)
+        load_st = get_model_load_state(slot, model, api_key=key, timeout=1.5)
+        if str((load_st or {}).get("state") or "").strip().lower() == "loading":
+            return "amber", "Loading model..."
         cache_k = (int(slot_num or 0), base_url.rstrip("/").lower(), model.lower())
         cached = _LIVE_INFERENCE_CACHE.get(cache_k)
         now_t = time.monotonic()
@@ -1871,7 +1889,10 @@ def probe_llm_slot(
             )
         )
         if need_inf:
-            ok_inf, inf_msg = _probe_openai_inference(base_url, model, key, timeout=(35.0 if is_local else 12.0))
+            ok_inf, inf_msg = _probe_openai_inference(base_url, model, key, timeout=(180.0 if is_local else 15.0))
+            if not ok_inf and _TIMEOUT_LOAD_RE.search(str(inf_msg or "")) and not _HARD_OOM_RE.search(str(inf_msg or "")):
+                if sb._test_tcp(host, port, timeout=0.8):
+                    return "amber", "Loading model (warming up)..."
             _LIVE_INFERENCE_CACHE[cache_k] = (ok_inf, inf_msg, now_t)
             if not ok_inf:
                 return "red", f"Model failed to load: {inf_msg}"

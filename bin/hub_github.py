@@ -180,6 +180,7 @@ def _run_tool(cmd: list[str], cwd: Path | None = None, timeout: float = 15.0) ->
         res = subprocess.run(
             cmd,
             cwd=str(cwd) if cwd else None,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",

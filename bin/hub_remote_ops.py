@@ -269,10 +269,16 @@ def run_remote_command(
 
     try:
         with _hp.isolated_child_dll_dir():
-            proc = subprocess.run(
-                argv, input=stdin_payload, env=proc_env, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=max(2.0, float(timeout)), creationflags=_NO_WIN,
-            )
+            run_kw: dict[str, Any] = {
+                "env": proc_env, "capture_output": True, "text": True,
+                "encoding": "utf-8", "errors": "replace",
+                "timeout": max(2.0, float(timeout)), "creationflags": _NO_WIN,
+            }
+            if stdin_payload is not None:
+                run_kw["input"] = stdin_payload
+            else:
+                run_kw["stdin"] = subprocess.DEVNULL
+            proc = subprocess.run(argv, **run_kw)
         out = vault.redact_secrets((proc.stdout or "").strip())[:16000]
         err = vault.redact_secrets((proc.stderr or "").strip())[:4000]
         ok = proc.returncode == 0
@@ -351,7 +357,7 @@ def transfer_remote_file(
     try:
         with _hp.isolated_child_dll_dir():
             proc = subprocess.run(
-                argv, env=proc_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                argv, env=proc_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=max(5.0, float(timeout)), creationflags=_NO_WIN,
             )
         ok = proc.returncode == 0

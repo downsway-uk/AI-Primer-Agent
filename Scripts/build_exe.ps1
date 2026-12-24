@@ -278,7 +278,7 @@ $targets_to_build = @(
         Name    = "AI_Primer_Agent"
         Entry   = $entry_py
         Hidden  = $hidden_mods
-        Exclude = @()
+        Exclude = @("pyinstrument", "hub_test_profiler")
         Expect  = "frozen=True"
     }
 )

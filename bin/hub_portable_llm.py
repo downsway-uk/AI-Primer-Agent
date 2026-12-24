@@ -562,10 +562,15 @@ def pick_best_local_model(portable_root: Path | None = None) -> dict | None:
     avail_ram = float(hw.get("ram_avail_gb") or 8.0)
     vram_budget = (vram * 0.85) if vram >= 3.5 else 0.0
     ram_budget = max(3.0, min(tot_ram * 0.65, max(avail_ram, tot_ram * 0.50)))
-    # Prefer models that fit 100% in GPU VRAM first (fastest initial prefill on low/mid hardware), else hybrid/RAM budget.
+    # Prefer models that fit 100% in GPU VRAM first; if none fit pure VRAM on a >=6 GB GPU, pick the smallest hybrid spillover
     gpu_fitting = [p for p in ggufs if vram_budget > 0 and (_measure_model_total_bytes(p) / (1024 ** 3)) * HEADROOM_FACTOR <= vram_budget]
     any_fitting = [p for p in ggufs if (_measure_model_total_bytes(p) / (1024 ** 3)) * HEADROOM_FACTOR <= max(vram_budget, ram_budget)]
-    best = gpu_fitting[-1] if gpu_fitting else (any_fitting[-1] if any_fitting else ggufs[0])
+    if gpu_fitting:
+        best = gpu_fitting[-1]
+    elif any_fitting:
+        best = any_fitting[0] if vram >= 6.0 else any_fitting[-1]
+    else:
+        best = ggufs[0]
     sz = round(_measure_model_total_bytes(best) / (1024 ** 3), 2)
     rel_fn = str(best.relative_to(mdir)).replace("\\", "/")
     fit_note = "full GPU VRAM fit" if best in gpu_fitting else "host memory fit"
@@ -1563,6 +1568,7 @@ def _pip_install_via_av_safe_transport(vpy: str, package: str, timeout: int = 24
                     "--trusted-host", "127.0.0.1",
                     package,
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=timeout, creationflags=_NO_WIN,
             )
@@ -1570,6 +1576,7 @@ def _pip_install_via_av_safe_transport(vpy: str, package: str, timeout: int = 24
                 return res
     return subprocess.run(
         [vpy, "-m", "pip", "install", "--upgrade", "--quiet", "--disable-pip-version-check", "--timeout", "60", package],
+        stdin=subprocess.DEVNULL,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         timeout=timeout, creationflags=_NO_WIN,
     )
@@ -1654,6 +1661,7 @@ def install_portable_llm_bundle(
             log(f"  [*] Creating portable Python venv for DuckDuckGo MCP -> {venv}")
             res = subprocess.run(
                 [py_host, "-m", "venv", str(venv)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=120, creationflags=_NO_WIN,
             )
@@ -2005,8 +2013,9 @@ def _detect_llama_server_flags(exe: Path) -> set[str]:
                 [str(exe), "--help"],
                 cwd=str(exe.parent),
                 env=sub_env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, encoding="utf-8", errors="ignore",
-                timeout=10, creationflags=_NO_WIN,
+                timeout=15, creationflags=_NO_WIN,
             )
         txt = (res.stdout or "") + "\n" + (res.stderr or "")
         ok_probe = (res.returncode == 0 and len(txt) > 200)
@@ -2289,7 +2298,7 @@ def load_llama_model(
     model_id: str,
     *,
     portable_root: Path | None = None,
-    wait_sec: float = 120.0,
+    wait_sec: float = 240.0,
 ) -> tuple[bool, str]:
     """Explicitly load a model on a localhost llama-server router and wait until loaded (or return exact log error)."""
     mid = (model_id or "").strip()
@@ -2514,7 +2523,7 @@ def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
                 with _hp.isolated_child_dll_dir():
                     res = subprocess.run(
                         ["taskkill", "/PID", str(pid), "/T", "/F"],
-                        env=sub_env, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
+                        env=sub_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
                     )
                 if res.returncode == 0:
                     stopped = True
@@ -2542,7 +2551,7 @@ def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
             with _hp.isolated_child_dll_dir():
                 res2 = subprocess.run(
                     ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
-                    env=sub_env, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
+                    env=sub_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
                 )
             for ln in (res2.stdout or "").splitlines():
                 if ln.strip().isdigit():
@@ -2563,7 +2572,7 @@ def stop_portable_llm(portable_root: Path, port: int | None = None) -> bool:
             with _hp.isolated_child_dll_dir():
                 res3 = subprocess.run(
                     ["powershell.exe", "-NoProfile", "-Command", ps_port],
-                    env=sub_env, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
+                    env=sub_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, creationflags=_NO_WIN,
                 )
             for ln in (res3.stdout or "").splitlines():
                 if ln.strip().isdigit():
@@ -2660,7 +2669,7 @@ def ensure_portable_llm_running_on_startup(
     *,
     starter=None,
     running_checker=None,
-    wait_ready_sec: float = 90.0,
+    wait_ready_sec: float = 240.0,
     on_spawned: Callable[[], None] | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[str, str]:

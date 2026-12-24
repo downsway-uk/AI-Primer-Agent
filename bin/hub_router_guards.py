@@ -512,6 +512,118 @@ def prune_unused_local_tools(body: dict[str, Any], *, is_cloud: bool = False) ->
     return dict(body, tools=kept), removed
 
 
+_USER_INPUT_TAG_RE = re.compile(r"</?user_input(?:\s+[^>]*)?>", re.IGNORECASE)
+_LOCAL_FAST_CHAT_RE = re.compile(
+    r"^(?:hi+|hello+|hey+|yo|sup|hiya|howdy|morning|good\s+(?:morning|afternoon|evening)|"
+    r"thanks?(?:\s+you)?|thx|ty|cheers|ok(?:ay)?|cool|great|nice|awesome|perfect|got\s+it|understood|"
+    r"test(?:ing)?|ping|(?:hi|hello|hey)\s+there|how\s+are\s+you(?:\s+doing)?|"
+    r"are\s+you\s+(?:there|ready|online|working)|what\s+can\s+you\s+do|who\s+are\s+you|"
+    r"what\s+model\s+are\s+you|ready)[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+
+def _trim_schema_desc(text: str, max_len: int) -> str:
+    s = _WS_RE.sub(" ", str(text or "")).strip()
+    if len(s) <= max_len:
+        return s
+    dot = s.find(". ", 24, max_len)
+    if dot > 0:
+        return s[: dot + 1]
+    return s[: max_len - 1].rstrip() + "…"
+
+
+def compact_local_tool_schemas(body: dict[str, Any], *, is_cloud: bool = False) -> tuple[dict[str, Any], int]:
+    """Trim verbose multi-paragraph tool descriptions on Local/LAN slots while preserving 100% of names/params/enums/required."""
+    if is_cloud:
+        return body, 0
+    tools = body.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return body, 0
+    saved_chars = 0
+    out_tools: list[Any] = []
+    for item in tools:
+        if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
+            out_tools.append(item)
+            continue
+        fn = dict(item["function"])
+        desc = fn.get("description")
+        if isinstance(desc, str) and len(desc) > 180:
+            short = _trim_schema_desc(desc, 180)
+            saved_chars += max(0, len(desc) - len(short))
+            fn["description"] = short
+        params = fn.get("parameters")
+        if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+            new_props: dict[str, Any] = {}
+            changed_p = False
+            for pk, pv in params["properties"].items():
+                if isinstance(pv, dict) and isinstance(pv.get("description"), str) and len(pv["description"]) > 96:
+                    sp = _trim_schema_desc(pv["description"], 96)
+                    saved_chars += max(0, len(pv["description"]) - len(sp))
+                    new_props[pk] = dict(pv, description=sp)
+                    changed_p = True
+                else:
+                    new_props[pk] = pv
+            if changed_p:
+                fn["parameters"] = dict(params, properties=new_props)
+        out_tools.append(dict(item, function=fn))
+    if saved_chars <= 0:
+        return body, 0
+    return dict(body, tools=out_tools), saved_chars
+
+
+def compact_local_conversational_payload(body: dict[str, Any], *, is_local: bool = True) -> tuple[dict[str, Any], bool]:
+    """Fast-path pure greetings/check-ins on Local slots (~180 tok vs ~7,000 tok) so responses arrive in ~1-3s."""
+    if not is_local:
+        return body, False
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return body, False
+    if any(
+        isinstance(m, dict) and (m.get("role") == "tool" or bool(m.get("tool_calls")))
+        for m in msgs[-3:]
+    ):
+        return body, False
+    last_user_idx = -1
+    for i in range(len(msgs) - 1, -1, -1):
+        if isinstance(msgs[i], dict) and msgs[i].get("role") == "user":
+            last_user_idx = i
+            break
+    if last_user_idx < 0:
+        return body, False
+    raw_u = _content_to_text(msgs[last_user_idx].get("content"))
+    clean_u = _WS_RE.sub(" ", _USER_INPUT_TAG_RE.sub(" ", raw_u)).strip()
+    if not clean_u or len(clean_u) > 120 or not _LOCAL_FAST_CHAT_RE.match(clean_u):
+        return body, False
+    sys_len = sum(len(_content_to_text(m.get("content"))) for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer"))
+    tools_n = len(body.get("tools") or body.get("functions") or [])
+    if sys_len < 1200 and tools_n < 4:
+        return body, False
+    mode_now = detect_latest_session_mode(msgs) or "plan"
+    sys_short = (
+        f"You are Cline, an AI coding and IT assistant in AI Primer Agent (currently in {mode_now.upper()} mode). "
+        "Reply briefly, clearly, and helpfully to the user's greeting or check-in, and ask what task they would like to work on."
+    )
+    tail: list[dict[str, Any]] = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        r = str(m.get("role") or "")
+        if r not in ("user", "assistant") or m.get("tool_calls"):
+            continue
+        t = _WS_RE.sub(" ", _USER_INPUT_TAG_RE.sub(" ", _content_to_text(m.get("content")))).strip()
+        if t:
+            tail.append({"role": r, "content": t[:400]})
+    kept = tail[-4:] if tail else [{"role": "user", "content": clean_u}]
+    fast_body = {
+        k: v for k, v in body.items()
+        if k not in ("messages", "tools", "functions", "tool_choice")
+    }
+    fast_body["messages"] = [{"role": "system", "content": sys_short}] + kept
+    fast_body["chat_template_kwargs"] = {"enable_thinking": False}
+    return fast_body, True
+
+
 def detect_latest_session_mode(msgs: list[Any]) -> str:
     """Return latest 'act' or 'plan' mode found in <mode_notice> or <user_input mode='...'> markers."""
     mode = ""

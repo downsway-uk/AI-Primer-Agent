@@ -551,7 +551,7 @@ class DevSysAdminHubApp(tk.Tk):
             code, msg = pllm.ensure_portable_llm_running_on_startup(
                 slots_snap,
                 root,
-                wait_ready_sec=90.0,
+                wait_ready_sec=240.0,
                 on_spawned=lambda: setattr(self, "_started_portable_llm", True),
                 stop_event=self._closing_event,
             )
@@ -820,20 +820,19 @@ class DevSysAdminHubApp(tk.Tk):
             _ctk.ScalingTracker.update_loop_running = False
         except Exception:
             pass
-        for attr_ctk in ("chat_ui_panel", "cline_composer"):
-            panel = getattr(self, attr_ctk, None)
-            if panel is not None:
-                setattr(self, attr_ctk, None)
-                if hasattr(panel, "stop_stream"):
-                    try:
-                        panel.stop_stream()
-                    except Exception:
-                        pass
+        panel = getattr(self, "chat_ui_panel", None)
+        if panel is not None:
+            self.chat_ui_panel = None
+            if hasattr(panel, "stop_stream"):
                 try:
-                    if panel.winfo_exists():
-                        panel.destroy()
+                    panel.stop_stream()
                 except Exception:
                     pass
+            try:
+                if panel.winfo_exists():
+                    panel.destroy()
+            except Exception:
+                pass
         try:
             for aid in list(self.tk.call("after", "info") or ()):
                 try:
@@ -1397,9 +1396,7 @@ class DevSysAdminHubApp(tk.Tk):
             context_provider=self._get_cline_capture_context,
             headless=self._start_hidden,
             min_autoscale_width=self._cline_min_autoscale_w,
-            block_enter_submit=True,
-            on_attached=self._focus_cline_composer_safe,
-            on_after_submit=self._focus_cline_composer_safe,
+            enter_inserts_newline=True,
         )
         self.workspace_embed = ecl.EmbeddedClineHost(
             self.console_split,
@@ -1420,12 +1417,28 @@ class DevSysAdminHubApp(tk.Tk):
         self.console_split.bind("<Configure>", lambda _e: self._sync_split_overlays())
         self.console_split.bind("<B1-Motion>", lambda _e: self._sync_split_overlays())
         self.console_split.bind("<ButtonRelease-1>", lambda _e: self._sync_split_overlays())
-        self.cline_composer = chat_ui.ClineComposerBar(
-            self.resp_box,
-            on_send=self._submit_from_cline_composer,
-            on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
-            initial_dir_provider=lambda: (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else str(IDE_ROOT)),
-            on_layout_change=lambda: self.after(20, self._sync_split_overlays),
+
+        # Slim dark-surface bottom action bar directly below Embedded Cline matching Chat UI's rounded Send ➤ aesthetic
+        self._cline_footer_default_hint = "Enter: new line  \u00b7  Click Send \u27a4 or press Ctrl+Enter to submit"
+        self.cline_footer_bar = chat_ui.ctk.CTkFrame(
+            self.resp_box, fg_color=chat_ui.BG_SURFACE, corner_radius=0,
+            border_width=1, border_color=chat_ui.BORDER_SUBTLE,
+        )
+        self.cline_footer_hint_lbl = chat_ui.ctk.CTkLabel(
+            self.cline_footer_bar,
+            text=self._cline_footer_default_hint,
+            text_color=chat_ui.FG_MUTED, font=("Segoe UI", 11), anchor="w",
+        )
+        self.cline_footer_hint_lbl.pack(side="left", padx=(14, 10), pady=6)
+        self.cline_send_btn = chat_ui.ctk.CTkButton(
+            self.cline_footer_bar, text="Send \u27a4", width=self._px(96), height=self._px(36), corner_radius=8,
+            fg_color=chat_ui.BG_BTN_PRI, hover_color=chat_ui.BG_BTN_PRI_H, text_color=chat_ui.FG_WHITE,
+            font=("Segoe UI", 13, "bold"), command=self._send_embedded_cline_input,
+        )
+        self.cline_send_btn.pack(side="right", padx=(6, 12), pady=6)
+        self._bind_hover(
+            self.cline_send_btn,
+            "Submit your typed prompt in Cline (Enter adds a new line; click Send or press Ctrl+Enter to submit).",
         )
 
         # Native pure-Python CustomTkinter Chat UI panel (toggles instantaneously with Embedded Cline UI; zero Edge)
@@ -1753,54 +1766,6 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             return False
         return bool(ans[0])
-
-    def _focus_cline_composer_safe(self) -> None:
-        """Return keyboard focus cleanly to the multi-line Cline Composer Bar (Enter=newline, Send ➤=submit)."""
-        if self._start_hidden or getattr(self, "_closing", False) or getattr(self, "_simple_chat_active", False):
-            return
-        if getattr(self, "_console_active_inline", None) is not None:
-            return
-        comp = getattr(self, "cline_composer", None)
-        if comp is not None and comp.winfo_exists() and comp.winfo_manager():
-            comp.focus_input()
-
-    def _submit_from_cline_composer(self, prompt_text: str, attached_files: list[str] | None = None) -> bool:
-        """Send multi-line text + optional attached files cleanly from the dark Cline Composer Bar into Embedded Cline."""
-        clean_raw = (prompt_text or "").strip()
-        files = [str(p).strip() for p in (attached_files or []) if str(p).strip()]
-        if not clean_raw and not files:
-            return False
-        if not hasattr(self, "cline_embed") or self.cline_embed is None:
-            return False
-        is_multiline = ("\n" in clean_raw) or ("\r" in clean_raw)
-        if is_multiline:
-            # Preserve exact multi-paragraph / bullet-list formatting in a History prompt file (avoids conhost Enter split)
-            try:
-                hist_dir = self._active_context_archive_dir()
-                hist_dir.mkdir(parents=True, exist_ok=True)
-                pfile = hist_dir / f"user_prompt_{time.strftime('%Y%m%d_%H%M%S')}.md"
-                parts = [clean_raw]
-                if files:
-                    parts.append("\n## Attached Files\n" + "\n".join(f"- `{fp}`" for fp in files))
-                pfile.write_text("\n".join(parts) + "\n", encoding="utf-8", newline="\n")
-                first_ln = next((ln.strip() for ln in clean_raw.splitlines() if ln.strip()), "my request")[:110]
-                send_line = f'Please read and follow my full multi-line request in "{pfile}" ({first_ln})'
-                if files:
-                    send_line += " — also inspect the attached file(s) listed inside."
-                self._last_composer_prompt_file = str(pfile)
-            except Exception:
-                send_line = " ".join(clean_raw.split())
-                if files:
-                    send_line += " | Attached files: " + ", ".join(f'"{fp}"' for fp in files)
-        else:
-            send_line = clean_raw
-            if files:
-                f_list = ", ".join(f'"{fp}"' for fp in files)
-                send_line = (f"{send_line} — Please also inspect attached file(s): {f_list}") if send_line else f"Please inspect these attached file(s): {f_list}"
-        ok = self.cline_embed.send_prompt_text(send_line, auto_submit=True, settle_ms=120)
-        if ok and hasattr(self, "activity_var"):
-            self.activity_var.set(f"Sent prompt to Cline" + (f" (+ {len(files)} attached file(s))" if files else "") + ".")
-        return ok
 
     def _schedule_local_kv_prewarm(self, *, delay_ms: int = 1500, work_dir: str = "", conv_id: str | None = None) -> None:
         """Debounced speculative KV-cache pre-warm for LocalLLM on startup / Project open / Task switch."""
@@ -2302,11 +2267,51 @@ class DevSysAdminHubApp(tk.Tk):
             return False, "Loading...", "LLM server / model is loading \u2014 draft & attach files freely; Send unlocks once Ready."
         return False, "LLM Offline", "No LLM server / model is online \u2014 turn ON LocalLLM or enable an online LLM."
 
+    def _send_embedded_cline_input(self) -> bool:
+        """Submit the text currently typed in the Embedded Cline console (gated on LLM readiness)."""
+        ok_c, _badge_c, hint_c = self._evaluate_llm_readiness(slot_num=None)
+        if not ok_c:
+            if hasattr(self, "activity_var"):
+                self.activity_var.set(hint_c or "LLM is still loading — please wait before sending.")
+            return False
+        if hasattr(self, "cline_embed") and self.cline_embed is not None:
+            return bool(self.cline_embed.submit_current_input())
+        return False
+
     def _sync_composer_llm_readiness(self) -> None:
-        """Apply Option A Send-gating to both ClineComposerBar and NativeChatUIFrame while keeping drafting open."""
-        if hasattr(self, "cline_composer") and self.cline_composer is not None:
-            ok_c, badge_c, hint_c = self._evaluate_llm_readiness(slot_num=None)
-            self.cline_composer.set_llm_ready(ok_c, badge=badge_c, hint=hint_c)
+        """Apply Send-gating to Embedded Cline Send button and NativeChatUIFrame while keeping drafting open."""
+        if hasattr(self, "cline_send_btn") and self.cline_send_btn is not None:
+            try:
+                ok_c, _badge_c, hint_c = self._evaluate_llm_readiness(slot_num=None)
+                if ok_c:
+                    self.cline_send_btn.configure(
+                        state="normal", text="Send \u27a4",
+                        fg_color=chat_ui.BG_BTN_PRI, hover_color=chat_ui.BG_BTN_PRI_H,
+                        text_color=chat_ui.FG_WHITE, border_width=0,
+                    )
+                    if hasattr(self, "cline_footer_hint_lbl"):
+                        self.cline_footer_hint_lbl.configure(
+                            text=getattr(self, "_cline_footer_default_hint", "Enter: new line  \u00b7  Click Send \u27a4 or press Ctrl+Enter to submit"),
+                            text_color=chat_ui.FG_MUTED,
+                        )
+                    self._hover_tips[self.cline_send_btn] = (
+                        "Submit your typed prompt in Cline (Enter adds a new line; click Send or press Ctrl+Enter to submit)."
+                    )
+                else:
+                    self.cline_send_btn.configure(
+                        state="disabled", text="Send \u27a4",
+                        fg_color=chat_ui.BG_BTN_DIS, hover_color=chat_ui.BG_BTN_DIS,
+                        text_color=chat_ui.FG_BTN_DIS, text_color_disabled=chat_ui.FG_BTN_DIS,
+                        border_width=1, border_color=chat_ui.BORDER_DIS,
+                    )
+                    if hasattr(self, "cline_footer_hint_lbl"):
+                        self.cline_footer_hint_lbl.configure(
+                            text=(hint_c or "LLM is loading — Send unlocks automatically once Ready."),
+                            text_color=chat_ui.FG_MUTED,
+                        )
+                    self._hover_tips[self.cline_send_btn] = hint_c or "LLM is loading — Send unlocks once Ready."
+            except tk.TclError:
+                pass
         if hasattr(self, "chat_ui_panel") and self.chat_ui_panel is not None:
             chat_slot = self._simple_chat_slot or self.chat_ui_panel.active_slot_num
             ok_u, badge_u, hint_u = self._evaluate_llm_readiness(slot_num=chat_slot)
@@ -3411,8 +3416,8 @@ class DevSysAdminHubApp(tk.Tk):
                 pass
         if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
             self.split_ctrl_bar.pack_forget()
-        if hasattr(self, "cline_composer") and self.cline_composer.winfo_manager():
-            self.cline_composer.pack_forget()
+        if hasattr(self, "cline_footer_bar") and self.cline_footer_bar.winfo_manager():
+            self.cline_footer_bar.pack_forget()
         if hasattr(self, "console_split") and self.console_split.winfo_manager():
             self.console_split.pack_forget()
         self._sync_split_overlays()
@@ -3518,10 +3523,10 @@ class DevSysAdminHubApp(tk.Tk):
         use_embed = (self.agent_var.get() == "Cline") and (not self._console_show_transcript) and (not is_chat_ui)
         panes = self._pane_names() if hasattr(self, "console_paned") else []
         if is_chat_ui:
-            if hasattr(self, "cline_composer") and self.cline_composer is not None and self.cline_composer.winfo_manager():
-                self.cline_composer.pack_forget()
             if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
                 self.split_ctrl_bar.pack_forget()
+            if hasattr(self, "cline_footer_bar") and self.cline_footer_bar.winfo_manager():
+                self.cline_footer_bar.pack_forget()
             if hasattr(self, "console_split") and self.console_split.winfo_manager():
                 self.console_split.pack_forget()
             if self.chat_out.winfo_manager():
@@ -3552,9 +3557,9 @@ class DevSysAdminHubApp(tk.Tk):
             if hasattr(self, "inp_box") and str(self.inp_box) in panes:
                 self.console_paned.forget(self.inp_box)
             if hasattr(self, "split_ctrl_bar") and not self.split_ctrl_bar.winfo_manager():
-                self.split_ctrl_bar.pack(fill="x")
-            if hasattr(self, "cline_composer") and self.cline_composer is not None and not self.cline_composer.winfo_manager():
-                self.cline_composer.pack(side="bottom", fill="x")
+                self.split_ctrl_bar.pack(side="top", fill="x")
+            if hasattr(self, "cline_footer_bar") and not self.cline_footer_bar.winfo_manager():
+                self.cline_footer_bar.pack(side="bottom", fill="x")
             if hasattr(self, "console_split") and not self.console_split.winfo_manager():
                 self.console_split.pack(fill="both", expand=True)
             if launch_cline and not self._start_hidden:
@@ -3571,10 +3576,10 @@ class DevSysAdminHubApp(tk.Tk):
         else:
             if hasattr(self, "chat_ui_panel") and self.chat_ui_panel.winfo_manager():
                 self.chat_ui_panel.pack_forget()
-            if hasattr(self, "cline_composer") and self.cline_composer is not None and self.cline_composer.winfo_manager():
-                self.cline_composer.pack_forget()
             if hasattr(self, "split_ctrl_bar") and self.split_ctrl_bar.winfo_manager():
                 self.split_ctrl_bar.pack_forget()
+            if hasattr(self, "cline_footer_bar") and self.cline_footer_bar.winfo_manager():
+                self.cline_footer_bar.pack_forget()
             if hasattr(self, "console_split") and self.console_split.winfo_manager():
                 self.console_split.pack_forget()
             self._sync_split_overlays()
@@ -4024,7 +4029,7 @@ class DevSysAdminHubApp(tk.Tk):
         starter=None,
         stopper=None,
         running_checker=None,
-        wait_ready_sec: float = 120.0,
+        wait_ready_sec: float = 240.0,
         synchronous: bool = False,
     ) -> bool:
         """Start or stop the managed LocalLLM server directly from its Console Offline/Active toggle switch."""
@@ -4450,7 +4455,7 @@ class DevSysAdminHubApp(tk.Tk):
                                 msg_s = pllm.start_portable_llm(root, model_filename=m_fname, port=eff_port)
                                 self._started_portable_llm = True
                                 self._q.put(("act", f"LocalLLM restarted with {clean_model}: {msg_s}"))
-                            ok_ld, ld_msg = pllm.load_llama_model(eff_port, clean_model, portable_root=root, wait_sec=120.0)
+                            ok_ld, ld_msg = pllm.load_llama_model(eff_port, clean_model, portable_root=root, wait_sec=240.0)
                             self._q.put(("local_llm_toggle_done", (int(slot_num), "started", ok_ld, ld_msg)))
                         except Exception as ex_s:
                             self._q.put(("local_llm_toggle_done", (int(slot_num), "started", False, str(ex_s))))
@@ -4741,6 +4746,11 @@ class DevSysAdminHubApp(tk.Tk):
         if self._closing or self._start_hidden:
             return False
         if not self._is_local_llm_slot(int(slot_num)):
+            return False
+        if str(getattr(self, "_local_llm_toggle_busy", "") or "") in ("starting", "verifying"):
+            return False
+        cur_col, cur_msg = self._llm_slot_states.get(int(slot_num), ("", ""))
+        if cur_col == "green" or any(k in str(cur_msg or "").lower() for k in ("loading", "starting", "warming")):
             return False
         if not bk.is_model_load_memory_error(err_msg):
             return False
@@ -6580,7 +6590,6 @@ class DevSysAdminHubApp(tk.Tk):
             self._sync_console_view_mode(launch_cline=True)
             self._sync_all_llm_chat_pills()
             self._update_send_state(set_activity=False)
-            self._focus_cline_composer_safe()
             if hasattr(self, "activity_var"):
                 self.activity_var.set("Switched back to Embedded Cline UI.")
             return False
@@ -8076,7 +8085,8 @@ class DevSysAdminHubApp(tk.Tk):
                             self._sync_llm_chat_link(int(s["slot"]), s)
                         if self._llm_probe_pending and not self._start_hidden:
                             self._llm_probe_pending = False
-                            self._probe_all_llm_slots()
+                            delay_ms = 2000 if str(getattr(self, "_local_llm_toggle_busy", "") or "") == "verifying" else 200
+                            self.after(delay_ms, self._probe_all_llm_slots)
                         continue
                     came_online = any(
                         prev_states.get(sn, ("red", ""))[0] != "green" and st[0] == "green"
@@ -8135,7 +8145,8 @@ class DevSysAdminHubApp(tk.Tk):
                     self._sync_console_toolbar_visibility()
                     if self._llm_probe_pending and not self._start_hidden:
                         self._llm_probe_pending = False
-                        self._probe_all_llm_slots()
+                        delay_ms = 2000 if str(getattr(self, "_local_llm_toggle_busy", "") or "") == "verifying" else 200
+                        self.after(delay_ms, self._probe_all_llm_slots)
                 elif kind == "portable_llm_startup":
                     snum_s, code, msg = payload if (isinstance(payload, tuple) and len(payload) == 3) else (None, payload[0], payload[1])
                     self._audit_event("llm", "startup_local_llm", "ok" if code != "error" else "warn", {"state": code})
@@ -8348,10 +8359,13 @@ def main() -> None:
             app.update_idletasks()
             tpl_ok = (bk.proj.TEMPLATES_ROOT / "_Common").is_dir()
             hw_sm = pllm.detect_host_hardware(IDE_ROOT)
+            lexe = pllm.llama_server_exe(IDE_ROOT)
+            lflags = pllm._detect_llama_server_flags(lexe) if lexe.is_file() else set()
             info = (
                 f"SMOKE_OK frozen={_hp.is_frozen()} app_root={IDE_ROOT} "
                 f"tab_bar=False templates_ok={tpl_ok} sw_items={len(inst.CATALOG)} "
-                f"gpus={len(hw_sm.get('gpus') or [])} primary_gpu={hw_sm.get('gpu_name', 'CPU')}({hw_sm.get('vram_total_gb', 0)}GB)"
+                f"gpus={len(hw_sm.get('gpus') or [])} primary_gpu={hw_sm.get('gpu_name', 'CPU')}({hw_sm.get('vram_total_gb', 0)}GB) "
+                f"llama_flags={len(lflags)}"
             )
             if args.smoke_out:
                 Path(args.smoke_out).write_text(info + "\n", encoding="utf-8")

@@ -172,7 +172,7 @@ def probe_oi_workspace(
         if exe and include_version:
             try:
                 with _hp.isolated_child_dll_dir():
-                    vp = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4.0, creationflags=_NO_WIN)
+                    vp = subprocess.run([exe, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4.0, creationflags=_NO_WIN)
                 if vp.returncode == 0:
                     ver = (vp.stdout or vp.stderr or "").strip().splitlines()[0][:100]
             except Exception:
@@ -260,7 +260,7 @@ def talk_to_open_interpreter(
         try:
             with _hp.isolated_child_dll_dir():
                 proc = subprocess.run(
-                    [exe, "exec", eff_prompt], capture_output=True, text=True,
+                    [exe, "exec", eff_prompt], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     encoding="utf-8", errors="replace", timeout=max(5.0, float(timeout)), creationflags=_NO_WIN,
                 )
             out = vault.redact_secrets((proc.stdout or "").strip())[:16000]
@@ -314,7 +314,7 @@ def _deploy_oi_local(
     try:
         with _hp.isolated_child_dll_dir():
             proc = subprocess.run(
-                argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=max(15.0, float(timeout)), creationflags=_NO_WIN,
             )
         ok = proc.returncode == 0

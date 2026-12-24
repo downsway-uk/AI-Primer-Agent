@@ -46,7 +46,7 @@ def tighten_file_acl(path: Path) -> None:
             if principal:
                 subprocess.run(
                     ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:(F)"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, creationflags=_NO_WIN,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, creationflags=_NO_WIN,
                 )
         else:
             os.chmod(path, 0o600)

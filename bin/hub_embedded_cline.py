@@ -41,12 +41,12 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
+WM_QUIT = 0x0012
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_CHAR = 0x0102
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
-LLKHF_INJECTED = 0x0010
 WM_COMMAND = 0x0111
 CONHOST_CMD_PASTE = 0xFFF1
 CONHOST_CMD_COPY = 0xFFF2
@@ -116,6 +116,47 @@ class _RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_ulong),
+        ("pt", _POINT),
+    ]
+
+
+def decide_embedded_key_action(
+    vk: int,
+    w_param: int,
+    *,
+    ctrl: bool = False,
+    alt: bool = False,
+    shift: bool = False,
+    enter_inserts_newline: bool = False,
+) -> str | None:
+    """Pure decision helper for foreground embedded console keyboard routing (directly unit-testable)."""
+    is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
+    is_up = w_param in (WM_KEYUP, WM_SYSKEYUP)
+    if not (is_down or is_up):
+        return None
+    if vk in (VK_C, VK_V) and ctrl and (not alt) and (not shift):
+        if is_down:
+            return "copy" if vk == VK_C else "paste"
+        return "swallow"
+    if vk == VK_RETURN and enter_inserts_newline:
+        if (not ctrl) and (not alt) and (not shift):
+            return "newline" if is_down else "swallow"
+        if ctrl and (not alt):
+            return "submit" if is_down else "swallow"
+    return None
+
+
 def _u32():
     u = ctypes.windll.user32
     if not getattr(u, "_hub_typed", False):
@@ -152,6 +193,14 @@ def _u32():
         u.UnhookWindowsHookEx.restype = ctypes.c_bool
         u.CallNextHookEx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t]
         u.CallNextHookEx.restype = ctypes.c_ssize_t
+        u.GetMessageW.argtypes = [ctypes.POINTER(_MSG), ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+        u.GetMessageW.restype = ctypes.c_int
+        u.TranslateMessage.argtypes = [ctypes.POINTER(_MSG)]
+        u.TranslateMessage.restype = ctypes.c_bool
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(_MSG)]
+        u.DispatchMessageW.restype = ctypes.c_ssize_t
+        u.PostThreadMessageW.argtypes = [ctypes.c_ulong, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+        u.PostThreadMessageW.restype = ctypes.c_bool
         if hasattr(u, "SetWindowLongPtrW"):
             u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
             u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
@@ -420,9 +469,7 @@ class EmbeddedClineHost(tk.Frame):
         min_autoscale_width: int = 0,
         placeholder_text: str = "",
         enable_capture: bool = True,
-        block_enter_submit: bool = False,
-        on_attached: Callable[[], None] | None = None,
-        on_after_submit: Callable[[], None] | None = None,
+        enter_inserts_newline: bool = False,
     ) -> None:
         super().__init__(parent, bg="#1e1e1e")
         self._cmd_builder = command_builder
@@ -434,9 +481,7 @@ class EmbeddedClineHost(tk.Frame):
         self._headless = headless
         self._min_autoscale_width: int = max(0, int(min_autoscale_width or 0))
         self._enable_capture: bool = bool(enable_capture)
-        self._block_enter_submit: bool = bool(block_enter_submit)
-        self._on_attached = on_attached
-        self._on_after_submit = on_after_submit
+        self._enter_inserts_newline: bool = bool(enter_inserts_newline)
         self._was_clipped: bool = False
         self._proc: subprocess.Popen | None = None
         self._child_hwnd: int = 0
@@ -458,6 +503,9 @@ class EmbeddedClineHost(tk.Frame):
         self._capture_lock = threading.Lock()
         self._kbd_hook_handle: int = 0
         self._kbd_hook_proc: Any = None
+        self._kbd_hook_thread: threading.Thread | None = None
+        self._kbd_hook_tid: int = 0
+        self._pending_capture_reason: str = ""
         self.status_var = tk.StringVar(value="Embedded Cline Console (ready)")
 
         self.host_frame = tk.Frame(self, bg="#111111", takefocus=1)
@@ -722,7 +770,12 @@ class EmbeddedClineHost(tk.Frame):
                 return
             self._sync_overlay()
             if self._enable_capture:
-                self._poll_enter_key()
+                pend = self._pending_capture_reason
+                if pend:
+                    self._pending_capture_reason = ""
+                    self.trigger_capture_session(reason=pend)
+                if not self._enter_inserts_newline:
+                    self._poll_enter_key()
             try:
                 self._sync_job = self.after(80, _tick)
             except tk.TclError:
@@ -734,62 +787,113 @@ class EmbeddedClineHost(tk.Frame):
             pass
 
     def _install_clipboard_key_hook(self) -> None:
-        """Install foreground-only WH_KEYBOARD_LL hook so Ctrl+C copies (never kills Cline) and Ctrl+V pastes."""
-        if not IS_WINDOWS or self._headless or self._kbd_hook_handle:
+        """Install foreground-only WH_KEYBOARD_LL hook on its own dedicated Win32 message thread (immune to Tk stalls)."""
+        if not IS_WINDOWS or self._headless or self._kbd_hook_handle or (self._kbd_hook_thread is not None and self._kbd_hook_thread.is_alive()):
             return
         u = _u32()
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        k32.GetModuleHandleW.restype = ctypes.c_void_p
+        k32.GetCurrentThreadId.argtypes = []
+        k32.GetCurrentThreadId.restype = ctypes.c_ulong
         HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_ssize_t)
+        ready_ev = threading.Event()
 
-        def _proc(n_code: int, w_param: int, l_param: int) -> int:
-            if n_code == 0 and self._is_embedded and self._child_hwnd:
-                try:
-                    fg = int(u.GetForegroundWindow() or 0)
-                    if fg == int(self._child_hwnd):
-                        kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-                        vk = int(kb.vkCode)
-                        ctrl = bool(int(u.GetAsyncKeyState(VK_CONTROL)) & 0x8000)
-                        alt = bool(int(u.GetAsyncKeyState(VK_MENU)) & 0x8000)
-                        shift = bool(int(u.GetAsyncKeyState(VK_SHIFT)) & 0x8000)
-                        if vk in (VK_C, VK_V):
-                            if ctrl and (not alt) and (not shift):
-                                if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                                    cmd_id = CONHOST_CMD_COPY if vk == VK_C else CONHOST_CMD_PASTE
-                                    u.PostMessageW(self._child_hwnd, WM_COMMAND, cmd_id, 0)
-                                    return 1
-                                if w_param in (WM_KEYUP, WM_SYSKEYUP):
-                                    return 1
-                        elif self._block_enter_submit and vk == VK_RETURN and (int(kb.flags) & LLKHF_INJECTED) == 0:
-                            # Plain physical Enter in embedded Cline inserts newline (never submits); Send ➤ button submits!
-                            if (not ctrl) and (not alt) and (not shift):
-                                if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                                    u.PostMessageW(self._child_hwnd, WM_CHAR, 0x0A, 0)
-                                    try:
-                                        self.after(0, lambda: self._on_status("Enter inserts a new line — click 'Send ➤' below to submit your request."))
-                                    except Exception:
-                                        pass
-                                    return 1
-                                if w_param in (WM_KEYUP, WM_SYSKEYUP):
-                                    return 1
-                except Exception:
-                    pass
-            return int(u.CallNextHookEx(self._kbd_hook_handle, n_code, w_param, l_param))
+        def _hook_worker() -> None:
+            tid = int(k32.GetCurrentThreadId() or 0)
+            self._kbd_hook_tid = tid
+            hook_h = [0]
 
-        try:
-            self._kbd_hook_proc = HOOKPROC(_proc)
-            h_hook = u.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_hook_proc, None, 0)
-            self._kbd_hook_handle = int(h_hook or 0)
-        except Exception:
-            self._kbd_hook_handle = 0
-            self._kbd_hook_proc = None
+            def _proc(n_code: int, w_param: int, l_param: int) -> int:
+                if n_code == 0 and self._is_embedded and self._child_hwnd:
+                    try:
+                        fg = int(u.GetForegroundWindow() or 0)
+                        if fg == int(self._child_hwnd):
+                            kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                            act = decide_embedded_key_action(
+                                int(kb.vkCode),
+                                int(w_param),
+                                ctrl=bool(int(u.GetAsyncKeyState(VK_CONTROL)) & 0x8000),
+                                alt=bool(int(u.GetAsyncKeyState(VK_MENU)) & 0x8000),
+                                shift=bool(int(u.GetAsyncKeyState(VK_SHIFT)) & 0x8000),
+                                enter_inserts_newline=bool(self._enter_inserts_newline),
+                            )
+                            if act == "copy":
+                                u.PostMessageW(self._child_hwnd, WM_COMMAND, CONHOST_CMD_COPY, 0)
+                                return 1
+                            if act == "paste":
+                                u.PostMessageW(self._child_hwnd, WM_COMMAND, CONHOST_CMD_PASTE, 0)
+                                return 1
+                            if act == "newline":
+                                u.PostMessageW(self._child_hwnd, WM_CHAR, 0x0A, 0x00000001)
+                                return 1
+                            if act == "submit":
+                                u.PostMessageW(self._child_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001)
+                                u.PostMessageW(self._child_hwnd, WM_KEYUP, VK_RETURN, 0xC01C0001)
+                                self._pending_capture_reason = "ctrl_enter"
+                                return 1
+                            if act == "swallow":
+                                return 1
+                    except Exception:
+                        pass
+                return int(u.CallNextHookEx(hook_h[0], n_code, w_param, l_param))
 
-    def _uninstall_clipboard_key_hook(self) -> None:
-        if IS_WINDOWS and self._kbd_hook_handle:
+            cb_ref = HOOKPROC(_proc)
+            self._kbd_hook_proc = cb_ref
+            hmod = k32.GetModuleHandleW(None)
+            h_val = u.SetWindowsHookExW(WH_KEYBOARD_LL, cb_ref, hmod, 0)
+            if not h_val:
+                h_val = u.SetWindowsHookExW(WH_KEYBOARD_LL, cb_ref, None, 0)
+            hook_h[0] = int(h_val or 0)
+            self._kbd_hook_handle = hook_h[0]
+            ready_ev.set()
+            if not hook_h[0]:
+                self._kbd_hook_tid = 0
+                return
+            msg = _MSG()
             try:
-                _u32().UnhookWindowsHookEx(ctypes.c_void_p(self._kbd_hook_handle))
+                while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    u.TranslateMessage(ctypes.byref(msg))
+                    u.DispatchMessageW(ctypes.byref(msg))
             except Exception:
                 pass
+            finally:
+                try:
+                    u.UnhookWindowsHookEx(ctypes.c_void_p(hook_h[0]))
+                except Exception:
+                    pass
+                self._kbd_hook_handle = 0
+                self._kbd_hook_tid = 0
+                self._kbd_hook_proc = None
+
+        th = threading.Thread(target=_hook_worker, name="cline-kbd-hook", daemon=True)
+        self._kbd_hook_thread = th
+        th.start()
+        ready_ev.wait(timeout=1.0)
+
+    def _uninstall_clipboard_key_hook(self) -> None:
+        if IS_WINDOWS:
+            tid = int(getattr(self, "_kbd_hook_tid", 0) or 0)
+            th = getattr(self, "_kbd_hook_thread", None)
+            if tid:
+                try:
+                    _u32().PostThreadMessageW(tid, WM_QUIT, 0, 0)
+                except Exception:
+                    pass
+            if th is not None and th.is_alive():
+                try:
+                    th.join(timeout=0.5)
+                except Exception:
+                    pass
+            if self._kbd_hook_handle:
+                try:
+                    _u32().UnhookWindowsHookEx(ctypes.c_void_p(self._kbd_hook_handle))
+                except Exception:
+                    pass
         self._kbd_hook_handle = 0
+        self._kbd_hook_tid = 0
         self._kbd_hook_proc = None
+        self._kbd_hook_thread = None
 
     def copy_selection(self) -> bool:
         """Send native Edit -> Copy to the embedded Cline console (never kills Cline)."""
@@ -845,11 +949,6 @@ class EmbeddedClineHost(tk.Frame):
             pass
         self._start_sync_loop()
         self._on_status("Cline TUI embedded in Console (interactive).")
-        if callable(self._on_attached):
-            try:
-                self.after(260, self._on_attached)
-            except tk.TclError:
-                pass
 
     def _sync_overlay(self, force: bool = False) -> None:
         if not IS_WINDOWS or not self._is_embedded or not self._child_hwnd:
@@ -914,6 +1013,37 @@ class EmbeddedClineHost(tk.Frame):
     def focus_child(self) -> None:
         if IS_WINDOWS and self._child_hwnd and _u32().IsWindow(self._child_hwnd):
             _u32().SetForegroundWindow(self._child_hwnd)
+
+    def set_enter_inserts_newline(self, enabled: bool) -> None:
+        """Toggle whether plain Enter inserts a newline (0x0A) inside the embedded Cline TUI."""
+        self._enter_inserts_newline = bool(enabled)
+
+    def submit_current_input(self) -> bool:
+        """Submit the text currently typed in the embedded Cline prompt by posting Return (\\r) directly to conhost."""
+        if self._headless:
+            return True
+        if not IS_WINDOWS:
+            fd = getattr(self, "_posix_master_fd", None)
+            if fd is not None:
+                try:
+                    os.write(int(fd), b"\r")
+                    return True
+                except OSError:
+                    return False
+            return False
+        if not self._is_embedded or not self._child_hwnd:
+            return False
+        u = _u32()
+        if not u.IsWindow(self._child_hwnd):
+            return False
+        try:
+            u.SetForegroundWindow(self._child_hwnd)
+            u.PostMessageW(self._child_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001)
+            u.PostMessageW(self._child_hwnd, WM_KEYUP, VK_RETURN, 0xC01C0001)
+            self.trigger_capture_session(reason="send_btn")
+            return True
+        except Exception:
+            return False
 
     def send_toggle_mode_key(self) -> bool:
         """Send Tab to the embedded Cline TUI console window to toggle Plan/Act mode live without restarting."""
@@ -995,11 +1125,6 @@ class EmbeddedClineHost(tk.Frame):
                         u.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001)
                         u.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0xC01C0001)
                         self.trigger_capture_session(reason="send_to_cline")
-                        if callable(self._on_after_submit):
-                            try:
-                                self.after(140, self._on_after_submit)
-                            except tk.TclError:
-                                pass
                     except Exception:
                         pass
 
@@ -1302,11 +1427,14 @@ class EmbeddedClineHost(tk.Frame):
         if self._proc is not None:
             kill_pids.add(int(self._proc.pid))
         if IS_WINDOWS and kill_pids:
-            for kpid in sorted(kill_pids):
+            for root_p in list(kill_pids):
+                for dp in _find_descendant_pids(root_p):
+                    kill_pids.add(dp)
+            for kpid in sorted(kill_pids, reverse=True):
                 try:
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(kpid)],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except Exception:

@@ -492,7 +492,7 @@ def _llm_complete_text(llm_cfg: dict[str, Any], api_key: str, sys_msg: str, user
                     r = subprocess.run(
                         [str(cexe), "-sSL", "--fail", "--ssl-no-revoke", "--max-time", str(int(max(5, timeout))),
                          "-H", "Content-Type: application/json", "-d", payload.decode("utf-8"), url],
-                        capture_output=True, timeout=int(timeout) + 4, creationflags=_NO_WIN,
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=int(timeout) + 4, creationflags=_NO_WIN,
                     )
                     if r.returncode == 0:
                         doc = json.loads((r.stdout or b"{}").decode("utf-8", errors="replace"))

@@ -1343,6 +1343,77 @@ def test_10_auto_router_ollama_schema_and_thinking_filter() -> str:
     return f"Auto-Router proxy, HTTP/1.1 SSE transport suite ({tp}/{tt}), AutoSelect switch confirm, LocalLLM router & LAN lock verified"
 
 
+def _verify_live_cline_newline_and_stop(app: hub.DevSysAdminHubApp, ecl_mod) -> None:
+    """Spawn real conhost.exe + cline.exe in a temp folder, verify WM_CHAR 0x0A inserts a newline & stop() leaves 0 orphans."""
+    cline_bin = IDE_ROOT / "Software" / "Cline" / "node_modules" / "@cline" / "cli-windows-x64" / "bin" / "cline.exe"
+    pyw_exe = Path(sys.executable).with_name("pythonw.exe")
+    if not (cline_bin.is_file() and pyw_exe.is_file()):
+        return
+    live_td = tempfile.mkdtemp(prefix="t11_cline_nl_")
+    live_host = ecl_mod.EmbeddedClineHost(
+        app, command_builder=lambda _c, _i: [str(cline_bin)], headless=False, enter_inserts_newline=True,
+    )
+    try:
+        before_hs = ecl_mod._list_console_hwnds()
+        si_l = subprocess.STARTUPINFO()
+        si_l.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si_l.wShowWindow = 0
+        live_host._proc = subprocess.Popen(
+            [r"C:\Windows\System32\conhost.exe", str(cline_bin)],
+            cwd=live_td,
+            env=hp.clean_subprocess_env({"CLINE_DIR": str(hp.ensure_portable_cline_home())}),
+            startupinfo=si_l,
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        hwnd_l = 0
+        for _ in range(50):
+            hwnd_l = ecl_mod._find_window_for_pids({int(live_host._proc.pid)})
+            if not hwnd_l:
+                diff_h = ecl_mod._list_console_hwnds() - before_hs
+                if diff_h:
+                    hwnd_l = next(iter(diff_h))
+            if hwnd_l:
+                break
+            time.sleep(0.08)
+        assert hwnd_l != 0, "Failed to locate live conhost.exe window for Cline newline test"
+        live_host._child_hwnd = hwnd_l
+        time.sleep(2.4)
+        u_l = ecl_mod._u32()
+        for ch_l in "ALPHA1":
+            u_l.PostMessageW(hwnd_l, ecl_mod.WM_CHAR, ord(ch_l), 0x00000001)
+            time.sleep(0.03)
+        time.sleep(0.2)
+        u_l.PostMessageW(hwnd_l, ecl_mod.WM_CHAR, 0x0A, 0x00000001)
+        time.sleep(0.2)
+        for ch_l in "BETA2":
+            u_l.PostMessageW(hwnd_l, ecl_mod.WM_CHAR, ord(ch_l), 0x00000001)
+            time.sleep(0.03)
+        time.sleep(0.4)
+        cap_out = Path(live_td) / "screen.txt"
+        subprocess.run(
+            [
+                str(pyw_exe), "-c",
+                f"import sys; sys.path.insert(0, {str(BIN_DIR)!r}); import hub_embedded_cline as e; "
+                f"from pathlib import Path; Path({str(cap_out)!r}).write_text(e.capture_console_screen_text({int(live_host._proc.pid)}, {hwnd_l}), encoding='utf-8')",
+            ],
+            stdin=subprocess.DEVNULL, timeout=5,
+        )
+        scr_lines = [ln.strip() for ln in (cap_out.read_text(encoding="utf-8", errors="ignore").splitlines() if cap_out.is_file() else []) if ln.strip()]
+        idx_a = next((i for i, ln in enumerate(scr_lines) if "ALPHA1" in ln), -1)
+        idx_b = next((i for i, ln in enumerate(scr_lines) if "BETA2" in ln), -1)
+        assert idx_a >= 0 and idx_b > idx_a, f"Cline did not insert newline between ALPHA1 and BETA2: {scr_lines[-12:]}"
+        root_pid_l = int(live_host._proc.pid)
+        live_host.stop()
+        time.sleep(0.3)
+        assert not ecl_mod._find_descendant_pids(root_pid_l), "Orphaned cline.exe child process remained after stop()"
+    finally:
+        import shutil as _shutil
+        live_host.stop()
+        live_host.destroy()
+        _shutil.rmtree(live_td, ignore_errors=True)
+
+
+
 def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminHubApp) -> str:
     assert app.title() == "AI Primer Agent", app.title()
     assert app.nb is None and not hasattr(app, "enhancements_tab")
@@ -1605,22 +1676,16 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert "Hello World!" in app.chat_ui_panel.messages[1]["content"]
             rendered = app.chat_ui_panel.get_transcript_text()
             assert "Say hello" in rendered and "thinking..." in rendered and "Hello World!" in rendered and "print('hi')" in rendered, rendered
-            # Enter MUST insert a newline (never send); clicking the Send button is the ONLY way to submit in Chat UI & Cline UI!
+            # Enter MUST insert a newline (never send) in Chat UI; clicking the Send button is the ONLY way to submit in Chat UI!
             class _FakeEvt:
                 state = 0
             assert app.chat_ui_panel._on_return_key(_FakeEvt()) is None
             for seq in ("<Return>", "<KP_Enter>", "<Control-Return>", "<Control-KP_Enter>"):
                 assert not app.chat_ui_panel.input_box._textbox.bind(seq), f"Chat UI must not bind {seq} to send!"
-            for seq in ("<Control-Return>", "<Control-KP_Enter>"):
-                assert not app.cline_composer.input_box._textbox.bind(seq), f"Cline UI must not bind {seq} to send!"
-            # Verify ClineComposerBar Enter inserts a newline and does NOT submit, and embedded Cline blocks physical Enter submit
-            app.cline_composer.input_box.delete("1.0", "end")
-            app.cline_composer.input_box.insert("1.0", "Line 1")
-            assert app.cline_composer._on_return_key(_FakeEvt()) == "break"
-            assert "\n" in app.cline_composer.input_box.get("1.0", "end-1c")
-            app.cline_composer.input_box.delete("1.0", "end")
-            assert getattr(app.cline_embed, "_block_enter_submit", False) is True
-            assert "Enter: new line" in app.chat_ui_panel._default_hint and "Enter: new line" in app.cline_composer._default_hint
+            assert "Enter: new line" in app.chat_ui_panel._default_hint
+            # Embedded Cline UI must NOT mount an extra composer bar underneath and must allow native Enter input
+            assert not hasattr(app, "cline_composer"), "Cline UI must remain clean without an extra composer box underneath!"
+            assert not getattr(app.cline_embed, "_block_enter_submit", False)
             # Click Send with '/clear' -> clears history & cards
             app.chat_ui_panel.input_box.insert("1.0", "/clear")
             app.chat_ui_panel._on_action_btn()
@@ -1764,16 +1829,19 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         assert app._parse_optional_ctx_choice("Auto (Recommended)") == 0 and app._parse_optional_ctx_choice("65536") == 65536
         assert app._parse_optional_load_mode("Fast Hybrid (no-mmap)") == "none" and app._parse_optional_load_mode("Auto (Recommended)") == "auto"
         app._close_console_inline_panel()
-        # Verify real live inference verification before Active/Green + OOM detection + centered dialog positioning!
+        # Verify real live inference verification before Active/Green + OOM detection (timeouts NEVER trigger OOM!)
         assert bk.is_model_load_memory_error("HTTP 500: failed to load model - out of memory") is True
         assert bk.is_model_load_memory_error("Model will not load") is True
         assert bk.is_model_load_memory_error("Ready") is False
-        probe_hits = {"post": 0, "fail": True}
+        assert bk.is_model_load_memory_error("Model failed to load: timed out") is False
+        assert bk.is_model_load_memory_error("Model failed to load: The read operation timed out") is False
+        assert bk.is_model_load_memory_error("Loading model (warming up)...") is False
+        probe_hits = {"post": 0, "fail": True, "status": "loading"}
         class _ProbeVerifyH(BaseHTTPRequestHandler):
             def log_message(self, *a): pass
             def do_GET(self):
                 if self.path.startswith("/v1/models"):
-                    b = json.dumps({"data": [{"id": "test-gguf", "status": {"value": "loaded"}}]}).encode()
+                    b = json.dumps({"data": [{"id": "test-gguf", "status": {"value": probe_hits["status"]}}]}).encode()
                     self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
                 else:
                     self.send_response(404); self.end_headers()
@@ -1793,6 +1861,11 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             pv_slot = {"slot": 99, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{pvp}/v1", "model": "test-gguf", "enabled": 1}
             with tempfile.TemporaryDirectory(prefix="pv_cdata_") as pv_td:
                 bk.invalidate_slot_inference_cache(99)
+                # While router reports status=loading -> MUST stay Amber 'Loading model...' (0 POSTs, never Red/OOM!)
+                c_ld, m_ld = bk.probe_llm_slot(pv_slot, False, data_dir=Path(pv_td))
+                assert c_ld == "amber" and "loading" in m_ld.lower() and probe_hits["post"] == 0, (c_ld, m_ld, probe_hits)
+                # Once loaded but returning genuine OOM HTTP 500 -> Red + OOM detected
+                probe_hits["status"] = "loaded"
                 c_fail, m_fail = bk.probe_llm_slot(pv_slot, False, data_dir=Path(pv_td))
                 assert c_fail == "red" and "failed to load" in m_fail.lower(), (c_fail, m_fail)
                 assert bk.is_model_load_memory_error(m_fail) is True
@@ -1807,6 +1880,61 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         finally:
             pv_srv.shutdown(); pv_srv.server_close()
             bk.invalidate_slot_inference_cache(99)
+        # Verify bottom Embedded Cline Send bar (zero duplicate text box) + always-visible 'Send' label + dedicated hook thread!
+        import hub_embedded_cline as _ecl_t
+        assert hasattr(app, "cline_footer_bar") and bool(app.cline_footer_bar.winfo_manager())
+        assert app.cline_footer_bar.pack_info().get("side") == "bottom", app.cline_footer_bar.pack_info()
+        assert not any(w.winfo_class() in ("Text", "Entry", "TEntry") for w in app.cline_footer_bar.winfo_children())
+        assert hasattr(app, "cline_send_btn") and app.cline_send_btn.master is app.cline_footer_bar and bool(app.cline_send_btn.winfo_manager())
+        assert app.cline_embed._enter_inserts_newline is True and app.workspace_embed._enter_inserts_newline is False
+        assert app.cline_embed.submit_current_input() is True
+        assert isinstance(app.cline_send_btn, hub.chat_ui.ctk.CTkButton)
+        assert app.cline_send_btn.cget("corner_radius") == 8
+        app._local_llm_toggle_busy = "verifying"
+        app._sync_composer_llm_readiness()
+        assert str(app.cline_send_btn.cget("state")) == "disabled"
+        assert str(app.cline_send_btn.cget("text")) == "Send \u27a4"
+        assert app.cline_send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+        assert "loading" in str(app.cline_footer_hint_lbl.cget("text")).lower() or "starting" in str(app.cline_footer_hint_lbl.cget("text")).lower()
+        app._local_llm_toggle_busy = ""
+        app._llm_slot_states[1] = ("green", "Ready")
+        app._sync_composer_llm_readiness()
+        assert str(app.cline_send_btn.cget("state")) == "normal" and str(app.cline_send_btn.cget("text")) == "Send \u27a4"
+        assert app.cline_send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
+        assert app.toggle_simple_chat_ui(1) is True and (not bool(app.cline_footer_bar.winfo_manager()))
+        assert app.toggle_simple_chat_ui(None) is False and bool(app.cline_footer_bar.winfo_manager())
+        # Pure key-routing matrix (Enter=newline in Cline only, Ctrl+Enter=submit, Shift+Enter passthrough, Ctrl+C/V copy/paste)
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=True) == "newline"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, enter_inserts_newline=True) == "swallow"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True) == "submit"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, shift=True, enter_inserts_newline=True) is None
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=False) is None
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_C, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True) == "copy"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_V, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True) == "paste"
+        if sys.platform == "win32":
+            import ctypes as _ct_hk
+            main_tid = int(_ct_hk.windll.kernel32.GetCurrentThreadId())
+            hk_host = _ecl_t.EmbeddedClineHost(app, command_builder=lambda _c, _i: None, headless=False, enter_inserts_newline=True)
+            try:
+                hk_host._install_clipboard_key_hook()
+                assert hk_host._kbd_hook_handle != 0 and hk_host._kbd_hook_tid not in (0, main_tid)
+                hk_host._uninstall_clipboard_key_hook()
+                assert hk_host._kbd_hook_handle == 0 and hk_host._kbd_hook_tid == 0
+            finally:
+                hk_host._uninstall_clipboard_key_hook()
+                hk_host.destroy()
+            _verify_live_cline_newline_and_stop(app, _ecl_t)
+        # Verify zero runtime production modules import pyinstrument or hub_test_profiler (zero EXE/user bloat)
+        import hub_test_profiler as _htp
+        for pyf in BIN_DIR.glob("*.py"):
+            if pyf.name in ("test_dev_hub.py", "hub_test_profiler.py"):
+                continue
+            src_txt = pyf.read_text(encoding="utf-8", errors="ignore")
+            assert "import pyinstrument" not in src_txt and "hub_test_profiler" not in src_txt, f"Runtime module {pyf.name} must not import test profiler!"
+        with _htp.ProfileSession("self_check", budget_ms=2000.0) as _ps_chk:
+            _ = sum(range(1000))
+        _ps_chk.assert_within_budget()
+        assert _ps_chk.backend in ("pyinstrument", "cprofile")
         # Verify centered dialog geometry helper positions a dialog cleanly within screen bounds & over parent
         import hub_chat_ui as _hcui_t
         assert hub.messagebox is _hcui_t.centered_messagebox
@@ -2137,73 +2265,114 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
     assert str(app.thinking_progress_lbl.cget("bg")) == "#dbeafe"
     app._update_thinking_progress({"phase": "done"})
     assert app.thinking_progress_var.get() == "" and str(app.thinking_progress_lbl.cget("bg")) == hub.UI_BG
-    # Verify VS-Code-style dark multi-line Cline Composer Bar (Enter=newline, Send ➤=only way to submit, 📎=attach files)
-    assert hasattr(app, "cline_composer") and app.cline_composer is not None and bool(app.cline_composer.winfo_manager())
-    assert "Send" in app.cline_composer.send_btn.cget("text") and "\u27a4" in app.cline_composer.send_btn.cget("text")
-    with tempfile.TemporaryDirectory(prefix="cline_comp_") as ctd:
-        att_f = Path(ctd) / "notes.txt"
-        att_f.write_text("sample", encoding="utf-8")
-        orig_tdir = app.topic_dir_var.get()
-        try:
-            app.topic_dir_var.set(ctd)
-            app.cline_composer.attach_files([str(att_f)])
-            assert app.cline_composer.attached_files == [str(att_f)]
-            # Verify Option A LLM readiness gating on both Cline UI & Chat UI: Blue/enabled when ready, single muted gray/disabled when loading, warming, or offline
-            _orig_st = dict(app._llm_slot_states)
-            _orig_sl = list(app._llm_slots)
-            _orig_cs = app._simple_chat_slot
-            try:
-                app._llm_slots = [
-                    {"slot": 1, "name": "LocalLLM", "tier": "local", "model": "qwen.gguf", "enabled": 1},
-                    {"slot": 2, "name": "Cloud", "tier": "cloud", "model": "gemini-2.5", "enabled": 1},
-                ]
-                app._simple_chat_slot = 1
-                # Even when Cloud Slot 2 is green, primary LocalLLM Slot 1 loading keeps Cline & Chat Send muted/disabled!
-                app._llm_slot_states = {1: ("gray", "Starting LocalLLM..."), 2: ("green", "Ready")}
-                app._sync_composer_llm_readiness()
-                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
-                assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
-                app.cline_composer.input_box.insert("1.0", "Draft kept while loading")
-                assert app.cline_composer.submit() is False and "Draft kept while loading" in app.cline_composer.input_box.get("1.0", "end")
-                app.chat_ui_panel.input_box.delete("1.0", "end")
-                app.chat_ui_panel.input_box.insert("1.0", "Chat draft kept")
-                assert app.chat_ui_panel.send_message() is False and "Chat draft kept" in app.chat_ui_panel.input_box.get("1.0", "end")
-                # Context warming also keeps Cline Send muted/disabled until warm_ready/done
-                app._llm_slot_states = {1: ("green", "Ready (local)"), 2: ("green", "Ready")}
-                app._update_thinking_progress({"phase": "warming", "pct": 40, "est_rem_s": 5})
-                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
-                app._update_thinking_progress({"phase": "warm_ready"})
-                assert str(app.cline_composer.send_btn.cget("state")) == "normal" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
-                assert str(app.chat_ui_panel.action_btn.cget("state")) == "normal" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
-                # All offline OR amber 'Model unavailable' -> muted disabled color on both Cline & Chat UI
-                app._llm_slot_states = {1: ("red", "Offline (stopped)"), 2: ("amber", "Model unavailable: missing Gemini API key")}
-                app._sync_composer_llm_readiness()
-                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
-                assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
-                # Application exit initiated (_closing=True) immediately disables both Send buttons even when LLMs are green
-                app._llm_slot_states = {1: ("green", "Ready (local)"), 2: ("green", "Ready")}
-                app._closing = True
-                app._sync_composer_llm_readiness()
-                assert str(app.cline_composer.send_btn.cget("state")) == "disabled" and app.cline_composer.send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
-                assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
-                app._closing = False
-                app._update_thinking_progress({"phase": "done"})
-                app.chat_ui_panel.input_box.delete("1.0", "end")
-                app.cline_composer.input_box.delete("1.0", "end")
-            finally:
-                app._llm_slots = _orig_sl
-                app._llm_slot_states = _orig_st
-                app._simple_chat_slot = _orig_cs
-                app._update_thinking_progress({"phase": "done"})
-                app._sync_composer_llm_readiness()
-            app.cline_composer.input_box.insert("1.0", "Paragraph 1:\n- Item A\n- Item B")
-            assert app.cline_composer.submit() is True
-            assert app.cline_composer.attached_files == [] and app.cline_composer.input_box.get("1.0", "end").strip() == ""
-            pfile = Path(getattr(app, "_last_composer_prompt_file", ""))
-            assert pfile.is_file() and "- Item A" in pfile.read_text(encoding="utf-8") and str(att_f) in pfile.read_text(encoding="utf-8")
-        finally:
-            app.topic_dir_var.set(orig_tdir)
-    return "2-tab Core UI, Cline-first, Show Thinking (10pt dark navy), Plan/Act, Active Workspace (ws+LLM, no folders) & Cline Logs verified"
+    # Verify clean full-height Embedded Cline UI (no extra ClineComposerBar) + NativeChatUIFrame readiness Send-gating
+    assert not hasattr(app, "cline_composer")
+    _orig_st, _orig_sl, _orig_cs = dict(app._llm_slot_states), list(app._llm_slots), app._simple_chat_slot
+    try:
+        app._llm_slots = [
+            {"slot": 1, "name": "LocalLLM", "tier": "local", "model": "qwen.gguf", "enabled": 1},
+            {"slot": 2, "name": "Cloud", "tier": "cloud", "model": "gemini-2.5", "enabled": 1},
+        ]
+        app._simple_chat_slot = 1
+        app._llm_slot_states = {1: ("gray", "Starting LocalLLM..."), 2: ("green", "Ready")}
+        app._sync_composer_llm_readiness()
+        assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+        app.chat_ui_panel.input_box.delete("1.0", "end")
+        app.chat_ui_panel.input_box.insert("1.0", "Chat draft kept")
+        assert app.chat_ui_panel.send_message() is False and "Chat draft kept" in app.chat_ui_panel.input_box.get("1.0", "end")
+        app._llm_slot_states = {1: ("green", "Ready (local)"), 2: ("green", "Ready")}
+        app._update_thinking_progress({"phase": "warm_ready"})
+        assert str(app.chat_ui_panel.action_btn.cget("state")) == "normal" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
+        app._llm_slot_states = {1: ("red", "Offline (stopped)"), 2: ("amber", "Model unavailable: missing Gemini API key")}
+        app._sync_composer_llm_readiness()
+        assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+        app._llm_slot_states = {1: ("green", "Ready (local)"), 2: ("green", "Ready")}
+        app._closing = True
+        app._sync_composer_llm_readiness()
+        assert str(app.chat_ui_panel.action_btn.cget("state")) == "disabled" and app.chat_ui_panel.action_btn.cget("fg_color") == hub.chat_ui.BG_BTN_DIS
+        app._closing = False
+        app._update_thinking_progress({"phase": "done"})
+        app.chat_ui_panel.input_box.delete("1.0", "end")
+    finally:
+        app._llm_slots, app._llm_slot_states, app._simple_chat_slot = _orig_sl, _orig_st, _orig_cs
+        app._update_thinking_progress({"phase": "done"})
+        app._sync_composer_llm_readiness()
+
+    # End-to-end user-input simulation through AutoRouterServer (Turn 1 greeting + Turn 2 coding + frozen flag check)
+    import http.server
+    import inspect
+    import hub_auto_router as _ar
+    import hub_portable_llm as _pllm
+    assert "stdin=subprocess.DEVNULL" in inspect.getsource(_pllm._detect_llama_server_flags)
+    _seen_reqs: list[dict] = []
+
+    class _SimLocalHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(json.dumps({"data": [{"id": "local-fast-qwen", "status": {"value": "loaded"}}]}).encode("utf-8"))
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or "0")
+            _seen_reqs.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            c1 = {"id": "c1", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "Ready to help!"}, "finish_reason": None}]}
+            c2 = {"id": "c1", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+
+        def log_message(self, *args):
+            pass
+
+    sim_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SimLocalHandler)
+    sim_port = int(sim_srv.server_address[1])
+    threading.Thread(target=sim_srv.serve_forever, daemon=True).start()
+    sim_slot = {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{sim_port}/v1", "model": "local-fast-qwen", "enabled": 1, "context_window": 32768}
+    sim_rtr = _ar.AutoRouterServer(slots_provider=lambda: [sim_slot], states_provider=lambda: {1: ("green", "Ready")})
+    try:
+        rtr_url = sim_rtr.start()
+        big_sys = "You are Cline. " + ("Detailed workspace rules and conventions. " * 380)
+        verbose_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": f"tool_{i}",
+                    "description": f"Tool {i} handles workspace work. " + ("Very long multi-paragraph documentation prose and usage examples. " * 12),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string", "description": "Absolute target path. " + ("Extra redundant guidance text. " * 6)}},
+                        "required": ["path"],
+                    },
+                },
+            }
+            for i in range(7)
+        ]
+        # Turn 1: Typical greeting ("hi") -> fast local path (<350 tok, 0 tools, cache_prompt=True, <2.0s)
+        t_g0 = time.perf_counter()
+        g_payload = {
+            "model": "auto-router", "stream": True,
+            "messages": [{"role": "system", "content": big_sys}, {"role": "user", "content": "<user_input mode=\"plan\">hi</user_input>"}],
+            "tools": verbose_tools,
+        }
+        with urllib.request.urlopen(urllib.request.Request(f"{rtr_url}/chat/completions", data=json.dumps(g_payload).encode("utf-8"), headers={"Content-Type": "application/json"}), timeout=5.0) as r1:
+            txt1 = r1.read().decode("utf-8", errors="ignore")
+        assert (time.perf_counter() - t_g0) < 2.0 and "Ready to help!" in txt1 and len(_seen_reqs) == 1
+        assert not _seen_reqs[0].get("tools") and _seen_reqs[0].get("cache_prompt") is True
+        assert _ar.estimate_payload_tokens(_seen_reqs[0]) < 350
+        # Turn 2: Actionable coding prompt -> keeps all 7 tools/schemas intact while trimming verbose prose >40%
+        a_payload = {
+            "model": "auto-router", "stream": True,
+            "messages": [{"role": "system", "content": big_sys}, {"role": "user", "content": "<user_input mode=\"plan\">Inspect bin/dev_hub.py and check startup latency</user_input>"}],
+            "tools": verbose_tools,
+        }
+        with urllib.request.urlopen(urllib.request.Request(f"{rtr_url}/chat/completions", data=json.dumps(a_payload).encode("utf-8"), headers={"Content-Type": "application/json"}), timeout=5.0) as r2:
+            txt2 = r2.read().decode("utf-8", errors="ignore")
+        assert "Ready to help!" in txt2 and len(_seen_reqs) == 2 and _seen_reqs[1].get("cache_prompt") is True
+        fwd_tools = _seen_reqs[1].get("tools") or []
+        assert len(fwd_tools) == 7 and all(t["function"]["parameters"]["required"] == ["path"] for t in fwd_tools)
+        assert len(json.dumps(fwd_tools)) < int(len(json.dumps(verbose_tools)) * 0.60)
+    finally:
+        sim_rtr.stop()
+        sim_srv.shutdown(); sim_srv.server_close()
+    return "2-tab Core UI, clean Cline UI, Show Thinking, Plan/Act, fast LocalLLM Turn-1/Turn-2 & Cline Logs verified"
 
 
 def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHubApp) -> str:
@@ -2264,12 +2433,12 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             app._refresh_context_strip()
             assert app._ctx_row_rebuilds == rb0, f"In-place refresh rebuilt rows: {rb0} -> {app._ctx_row_rebuilds}"
 
-            # Project Explorer header (max 3 words, no 'Setup'), no 'Project Structure' pane, uniform buttons & fast open (<2.5s)
-            _t_pe0 = time.perf_counter()
-            sf = app.show_console_setup_form()
-            app.update_idletasks()
-            _pe_ms = (time.perf_counter() - _t_pe0) * 1000.0
-            assert _pe_ms < 2500.0, f"Project Explorer open regression: took {_pe_ms:.0f} ms (expected <2500 ms; check for blocking DNS/subprocess calls)"
+            # Project Explorer header (max 3 words, no 'Setup'), no 'Project Structure' pane, uniform buttons & profiled fast open (<2.5s)
+            import hub_test_profiler as _htp_pe
+            with _htp_pe.ProfileSession("Project Explorer open", budget_ms=2500.0) as _pe_prof:
+                sf = app.show_console_setup_form()
+                app.update_idletasks()
+            _pe_prof.assert_within_budget()
             hdr_txt = str(sf.explorer_hdr_lbl.cget("text"))
             assert hdr_txt == "Project Explorer" and "setup" not in hdr_txt.lower() and len(hdr_txt.split()) <= 3
             assert sf._left_pane.winfo_class() != "TLabelframe"
@@ -3180,7 +3349,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AI Primer Agent Automated Test Suite")
     parser.add_argument("--tier", choices=("all", "unit", "integration", "system"), default="all")
     parser.add_argument("--offline-only", action="store_true")
+    parser.add_argument("--profile", action="store_true", help="Profile test suite execution (pyinstrument/cProfile) and save Logs\\test_profile.html")
     args = parser.parse_args()
+    suite_prof = None
+    if args.profile:
+        import hub_test_profiler as _htp_main
+        suite_prof = _htp_main.ProfileSession(f"test_dev_hub(tier={args.tier})", enabled=True)
+        suite_prof.__enter__()
 
     unit_tests = [
         ("TEST-01", "unit", test_01_syntax_zero_pro_imports_and_archive),
@@ -3256,6 +3431,13 @@ def main() -> int:
     if tk_errors and failed == 0:
         print(f"  [FAIL] TK-CALLBACK-GATE: {len(tk_errors)} unhandled Tkinter callback error(s): {tk_errors[:3]}")
         failed += 1
+    if suite_prof is not None:
+        suite_prof.__exit__(None, None, None)
+        rep_p = suite_prof.write_html(IDE_ROOT / "Logs" / "test_profile.html")
+        print(f"\n=== Execution Profile ({suite_prof.backend}, {suite_prof.elapsed_ms:.0f} ms) ===")
+        print(suite_prof.summary_text(18))
+        if rep_p is not None:
+            print(f"  HTML profile report saved: {rep_p}")
     print(f"=== SUMMARY: {passed}/{passed + failed} passed ({failed} failed) ===")
     return 0 if failed == 0 else 1
 

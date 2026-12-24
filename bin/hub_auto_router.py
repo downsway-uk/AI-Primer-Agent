@@ -1654,13 +1654,16 @@ class AutoRouterServer:
         is_cold_load: bool,
         allow_early_sse: bool,
         t_req_start: float,
+        base_url: str = "",
+        is_cloud_slot: bool = False,
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, bool]:
-        """Run blocking upstream open on a worker while flushing SSE keepalives so Cline never times out during model load."""
+        """Run blocking upstream open on a worker while flushing SSE keepalives & live prefill progress."""
         if not (want_stream and (is_cold_load or allow_early_sse or sse_headers_sent)):
             conn, resp = open_fn()
             return conn, resp, sse_headers_sent
         box: dict[str, Any] = {}
         done_ev = threading.Event()
+        req_wall_start = time.time()
 
         def _worker() -> None:
             try:
@@ -1692,12 +1695,24 @@ class AutoRouterServer:
                 handler.wfile.write(b": loading model\n\n" if is_cold_load else b": keepalive\n\n")
                 handler.wfile.flush()
                 last_ka = now
+            el_now = max(0.0, now - t_req_start)
             if is_cold_load and (now - last_ui >= 0.5):
                 last_ui = now
                 self._emit_thinking({
                     "phase": "loading", "model": model_id, "slot": snum,
-                    "server": slot_name, "elapsed_s": max(0.0, now - t_req_start),
+                    "server": slot_name, "elapsed_s": el_now,
                 })
+            elif (not is_cold_load) and (not is_cloud_slot) and el_now >= 1.5 and (now - last_ui >= 0.75):
+                last_ui = now
+                pf = _read_local_prefill_progress(base_url, req_wall_start) if base_url else None
+                if pf is not None:
+                    self._emit_thinking({
+                        "phase": "prefill", "model": model_id, "slot": snum,
+                        "pct": pf["pct"], "n_tokens": pf["n_tokens"],
+                        "tps": pf["tps"], "est_rem_s": pf["est_rem_s"], "elapsed_s": el_now,
+                    })
+                else:
+                    self._emit_thinking({"phase": "prefill", "model": model_id, "slot": snum, "pct": 0, "elapsed_s": el_now})
         if "err" in box:
             raise box["err"]
         conn, resp = box["res"]
@@ -2403,19 +2418,24 @@ class AutoRouterServer:
                 sig_snapshot = dict(self._thought_signatures)
                 sticky_oll_ctx = int(self._ollama_ctx.get((snum, model_id)) or 0) if bk.is_ollama_slot(slot) else 0
             req_body = dict(body)
+            is_local_tier = (slot.get("tier") or "Local") == "Local"
+            fast_local_chat = False
             if not is_cloud_slot:
-                req_body, _pruned_t = rg.prune_unused_local_tools(req_body, is_cloud=False)
-                # Snapshot exact (system, pruned_tools) prefix per mode so future startups pre-warm a 100% KV hit
-                _arch_d = self._get_archive_dir()
-                if _arch_d is not None and isinstance(req_body.get("messages"), list) and req_body["messages"]:
-                    _sys0 = req_body["messages"][0]
-                    if isinstance(_sys0, dict) and _sys0.get("role") in ("system", "developer"):
-                        _m_snap = rg.detect_latest_session_mode(req_body["messages"]) or "plan"
-                        rg.save_kv_prefix_snapshot(
-                            _arch_d, _m_snap, _sys0, req_body.get("tools") or [],
-                            redact_fn=bk.vault.redact_secrets,
-                        )
-                req_body, _cinfo_pro = self._maybe_proactive_compact_for_slot(req_body, slot, is_cloud_slot=False)
+                req_body, fast_local_chat = rg.compact_local_conversational_payload(req_body, is_local=is_local_tier)
+                if not fast_local_chat:
+                    req_body, _pruned_t = rg.prune_unused_local_tools(req_body, is_cloud=False)
+                    req_body, _saved_tc = rg.compact_local_tool_schemas(req_body, is_cloud=False)
+                    # Snapshot exact (system, compacted_tools) prefix per mode for diagnostics / KV cache alignment
+                    _arch_d = self._get_archive_dir()
+                    if _arch_d is not None and isinstance(req_body.get("messages"), list) and req_body["messages"]:
+                        _sys0 = req_body["messages"][0]
+                        if isinstance(_sys0, dict) and _sys0.get("role") in ("system", "developer"):
+                            _m_snap = rg.detect_latest_session_mode(req_body["messages"]) or "plan"
+                            rg.save_kv_prefix_snapshot(
+                                _arch_d, _m_snap, _sys0, req_body.get("tools") or [],
+                                redact_fn=bk.vault.redact_secrets,
+                            )
+                    req_body, _cinfo_pro = self._maybe_proactive_compact_for_slot(req_body, slot, is_cloud_slot=False)
             if stay_compacted:
                 stay_ctx = int(bk._effective_slot_context(slot) or 32768)
                 with self._lock:
@@ -2436,6 +2456,9 @@ class AutoRouterServer:
             fwd_body = sanitize_payload_for_provider(req_body, prov, base_url, thought_sig_cache=sig_snapshot)
             fwd_body["model"] = model_id
             use_ollama_native = bool(sticky_oll_ctx > 0 and bk.is_ollama_slot(slot))
+            # Enable llama-server Slot-0 KV prefix caching on localhost OpenAI requests so Turn 2+ skips prefill
+            if (not is_cloud_slot) and (not use_ollama_native) and bk.is_localhost_url(base_url):
+                fwd_body["cache_prompt"] = True
             ema_key = f"{snum}:{model_id}"
             est_think = self._get_est_think_sec(ema_key)
             t_req_start = time.monotonic()
@@ -2520,6 +2543,7 @@ class AutoRouterServer:
                     handler, open_fn, want_stream=want_stream, sse_headers_sent=sse_headers_sent,
                     snum=snum, model_id=model_id, slot_name=slot_name, is_cold_load=is_cold_load,
                     allow_early_sse=allow_early_sse, t_req_start=t_req_start,
+                    base_url=base_url, is_cloud_slot=is_cloud_slot,
                 )
                 status = int(resp.status)
                 # Ollama OOM / HTTP 500 fallback when expanded num_ctx was too large for the remote host:

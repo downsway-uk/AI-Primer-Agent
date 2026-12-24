@@ -765,7 +765,25 @@ def set_autostart(item: dict, enable: bool, portable_root: Path) -> bool:
             ctx = int(man.get("ctx_size") or pllm.DEFAULT_CTX_SIZE)
             alias = man.get("active_alias") or mpath.stem
             dev_args = " ".join(pllm.build_llama_device_args(str(man.get("gpu_device") or ""), pllm.detect_all_gpus(portable_root)))
-            cmd = f'"{exe}" --host 127.0.0.1 --port {port} -m "{mpath}" --alias "{alias}" --ctx-size {ctx} --parallel 1 --jinja {dev_args}'
+            sup = pllm._detect_llama_server_flags(exe)
+            if "--models-preset" in sup:
+                preset_p, _ = pllm.write_models_preset_ini(
+                    portable_root, active_alias=alias, ctx_size=ctx, sup_flags=sup,
+                    gpu_device=str(man.get("gpu_device") or ""),
+                )
+                cmd = f'"{exe}" --host 127.0.0.1 --port {port} --models-preset "{preset_p}" --models-max 1 --models-autoload'
+            else:
+                opt = []
+                if "--flash-attn" in sup:
+                    opt.append("-fa on")
+                if "--cache-type-k" in sup and "--cache-type-v" in sup:
+                    opt.append("-ctk q8_0 -ctv q8_0")
+                if "--fit" in sup:
+                    opt.append("--fit on")
+                if "--no-reasoning-preserve" in sup:
+                    opt.append("--no-reasoning-preserve")
+                opt_s = (" " + " ".join(opt)) if opt else ""
+                cmd = f'"{exe}" --host 127.0.0.1 --port {port} -m "{mpath}" --alias "{alias}" --ctx-size {ctx} --parallel 1 --jinja{opt_s} {dev_args}'
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, run_key) as k:
                 winreg.SetValueEx(k, val_name, 0, winreg.REG_SZ, cmd)
             return True
