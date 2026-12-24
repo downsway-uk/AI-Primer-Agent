@@ -1338,11 +1338,11 @@ def list_llm_servers(db_path: Path | None = None, active_only: bool = False) -> 
 
 
 def load_llm_slots(db_path: Path | None = None, seed_defaults: bool = True) -> list[dict]:
-    """Load the 3 configured LLM slots from SQLite llms table (zero API keys stored)."""
+    """Load configured LLM slots from SQLite llms table (seeds defaults ONLY when the table is completely empty)."""
     init_db(db_path)
     with _connect(db_path) as con:
         rows = [dict(r) for r in con.execute("SELECT * FROM llms ORDER BY slot ASC").fetchall()]
-        if len(rows) < len(DEFAULT_LLM_SLOTS) and seed_defaults:
+        if not rows and seed_defaults:
             ub, uf, now_iso = get_audit_context()
             for d in DEFAULT_LLM_SLOTS:
                 con.execute(
@@ -1360,6 +1360,14 @@ def load_llm_slots(db_path: Path | None = None, seed_defaults: bool = True) -> l
                 )
             rows = [dict(r) for r in con.execute("SELECT * FROM llms ORDER BY slot ASC").fetchall()]
     return rows
+
+
+def delete_llm_slots_above(max_slot: int = 1, db_path: Path | None = None) -> int:
+    """Remove any unconfigured/extra LLM slots numbered above max_slot (used by First-Run Setup to keep only LLM 1)."""
+    init_db(db_path)
+    with _connect(db_path) as con:
+        cur = con.execute("DELETE FROM llms WHERE slot > ?", (int(max_slot),))
+        return int(cur.rowcount or 0)
 
 
 def save_llm_slot(

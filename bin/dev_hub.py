@@ -4286,6 +4286,14 @@ class DevSysAdminHubApp(tk.Tk):
                 state="normal" if (is_local or not is_off) else "disabled",
                 command=lambda n=snum: self._toggle_llm_slot(n, from_console=True),
             )
+        existing_snums = {int(s["slot"]) for s in self._llm_slots}
+        next_free = next((n for n in (1, 2, 3) if n not in existing_snums), None)
+        if next_free is not None:
+            en_sub.add_separator()
+            en_sub.add_command(
+                label=f"+ Add LLM {next_free}...",
+                command=lambda n=next_free: self._change_console_llm_slot(n),
+            )
         self.llm_menu.add_cascade(label="Enable / Disable Models", menu=en_sub)
         self._update_llm_choice_caption()
 
@@ -4418,7 +4426,10 @@ class DevSysAdminHubApp(tk.Tk):
             int(slot_num), sname, clean_tier, prov, clean_url, clean_model,
             save_ctx, int(slot.get("max_tokens") or 16384), True, db_path=self._db_path,
         )
-        self._llm_slots = [saved if int(x["slot"]) == int(slot_num) else x for x in self._llm_slots]
+        if any(int(x["slot"]) == int(slot_num) for x in self._llm_slots):
+            self._llm_slots = [saved if int(x["slot"]) == int(slot_num) else x for x in self._llm_slots]
+        else:
+            self._llm_slots = sorted([*self._llm_slots, saved], key=lambda x: int(x["slot"]))
         self._console_hidden_llm_slots.discard(int(slot_num))
         root = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
         is_pllm = pllm.is_portable_llm_slot(saved, root)

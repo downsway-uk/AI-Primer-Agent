@@ -701,6 +701,109 @@ def stage_core_suite_files(
     return {"target_dir": str(dst), "exe_path": str(exe_dst), "db_path": str(db_path)}
 
 
+def save_step3_access_config(
+    target_dir: Path,
+    project_type: str,
+    config: dict[str, str],
+    log: Callable[[str], None] | None = None,
+) -> dict:
+    """Persist Step 3 Administrator / Developer access settings (metadata in hub.db, all secrets strictly in DPAPI vault)."""
+    import json as _json
+    import hub_db as hdb
+    import hub_vault as hv
+
+    root = Path(target_dir).resolve()
+    data_dir = root / "Data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "hub.db"
+    vault_path = data_dir / "vault.dpapi"
+    hdb.init_db(db_path=db_path)
+
+    pt = str(project_type or "IT Services").strip() or "IT Services"
+    cfg = {k: str(v or "").strip() for k, v in (config or {}).items()}
+    saved_meta: dict[str, object] = {"project_type": pt}
+    secrets_saved: list[str] = []
+
+    if pt == "WordPress & Websites":
+        url = cfg.get("site_url") or "http://localhost/"
+        src_dir = cfg.get("source_folder") or str(root)
+        wp_user, wp_pw = cfg.get("wp_admin_user") or "", cfg.get("wp_admin_password") or ""
+        nm_val = cfg.get("novamira_endpoint") or ""
+        db_hp = cfg.get("db_host_port") or "127.0.0.1:3306"
+        db_name, db_user, db_pw = cfg.get("db_name") or "", cfg.get("db_user") or "root", cfg.get("db_password") or ""
+
+        parsed_u = urllib.parse.urlparse(url if "://" in url else f"http://{url}")
+        web_host = parsed_u.hostname or "127.0.0.1"
+        web_port = int(parsed_u.port or (443 if parsed_u.scheme == "https" else 80))
+        db_parts = db_hp.rsplit(":", 1)
+        db_host = db_parts[0].strip() or "127.0.0.1"
+        db_port = int(db_parts[1].strip()) if (len(db_parts) == 2 and db_parts[1].strip().isdigit()) else 3306
+
+        if wp_user or wp_pw:
+            hv.save_target_credential(web_host, web_port, "wordpress_admin", wp_user or "admin", wp_pw, vault_path=vault_path)
+            if wp_pw:
+                secrets_saved.append("wp_admin_password")
+        if db_user or db_pw:
+            hv.save_target_credential(db_host, db_port, "mysql", db_user or "root", db_pw, vault_path=vault_path)
+            if db_pw:
+                secrets_saved.append("db_password")
+        nm_is_url = nm_val.lower().startswith(("http://", "https://"))
+        if nm_val and not nm_is_url:
+            hv.save_api_key("novamira_token", nm_val, vault_path=vault_path)
+            secrets_saved.append("novamira_token")
+
+        saved_meta.update({
+            "site_url": url, "source_folder": src_dir,
+            "wp_admin_user": wp_user, "has_wp_password": bool(wp_pw),
+            "novamira_url": (nm_val if nm_is_url else ""), "has_novamira_token": bool(nm_val and not nm_is_url),
+            "db_host": db_host, "db_port": db_port, "db_name": db_name, "db_user": db_user, "has_db_password": bool(db_pw),
+        })
+        try:
+            ws_rows = [t for t in hdb.list_targets(db_path=db_path) if t.get("target_type") == "computer"]
+            ws_id = int(ws_rows[0]["id"]) if ws_rows else None
+            if ws_id is not None:
+                hdb.upsert_child_service(ws_id, "Web Server", target_type="url", protocol=(parsed_u.scheme or "http"), service_app="WordPress", uri_or_path=url, port=web_port, db_path=db_path)
+                hdb.upsert_child_service(ws_id, "LAMP / Database", target_type="service", protocol="mysql", service_app="MariaDB/MySQL", uri_or_path=f"{db_host}:{db_port}/{db_name}".rstrip("/"), port=db_port, db_path=db_path)
+                if src_dir:
+                    hdb.upsert_child_service(ws_id, "Website Source Folder", target_type="folder", protocol="local", service_app="Website Source", uri_or_path=src_dir, db_path=db_path)
+        except Exception:
+            pass
+    elif pt == "IT Services":
+        host = cfg.get("it_host") or "127.0.0.1"
+        proto_lbl = cfg.get("it_protocol") or "Localhost"
+        proto, def_p = {"Localhost": ("local", 0), "WinRM / PowerShell (:5985)": ("winrm", 5985), "OpenSSH (:22)": ("ssh", 22), "RDP (:3389)": ("rdp", 3389)}.get(proto_lbl, ("ssh", 22))
+        port = int(cfg.get("it_port") or def_p) if str(cfg.get("it_port") or "").isdigit() else def_p
+        user, pw = cfg.get("it_admin_user") or "", cfg.get("it_admin_password") or ""
+        if (user or pw) and host:
+            hv.save_target_credential(host, port, proto, user, pw, vault_path=vault_path)
+            if pw:
+                secrets_saved.append("it_admin_password")
+        saved_meta.update({"host": host, "protocol": proto, "port": port, "admin_user": user, "has_admin_password": bool(pw)})
+        if host not in ("", "127.0.0.1", "localhost"):
+            try:
+                hdb.upsert_target(name=f"Target ({host})", host=host, protocol=proto, port=port, target_type="computer", db_path=db_path)
+            except Exception:
+                pass
+    else:
+        src_dir = cfg.get("dev_source_folder") or str(root)
+        ide = cfg.get("dev_ide") or "Embedded Cline / CLI"
+        dev_url, dev_tok = cfg.get("dev_endpoint") or "", cfg.get("dev_token") or ""
+        if dev_tok:
+            hv.save_api_key("project_dev_token", dev_tok, vault_path=vault_path)
+            secrets_saved.append("project_dev_token")
+        saved_meta.update({"source_folder": src_dir, "preferred_ide": ide, "dev_endpoint": dev_url, "has_dev_token": bool(dev_tok)})
+        try:
+            hdb.set_project_properties(str(root), preferred_ide=ide, db_path=db_path)
+        except Exception:
+            pass
+
+    hdb.set_kv("project_access_config_json", _json.dumps(saved_meta, indent=2), db_path=db_path)
+    if log:
+        sec_note = f" ({len(secrets_saved)} credential(s) encrypted in DPAPI)" if secrets_saved else ""
+        log(f"  [PASS] Saved Step 3 access configuration for {pt}{sec_note}.")
+    return {"ok": True, "meta": saved_meta, "secrets_saved": secrets_saved}
+
+
 def finalize_default_root_project(
     target_dir: Path,
     log: Callable[[str], None],
@@ -946,6 +1049,7 @@ class SetupWizardApp(tk.Tk):
         self._step2_complete: bool = False
         self._step2_configured_slot: dict | None = None
         self._step2_configured_key: str = ""
+        self._step3_complete: bool = False
         self.project_type_var = tk.StringVar(value=hi_init)
         # Single unified Target Project Folder: ALL software, Data\hub.db, and AI_Primer_Agent.exe install here (never into Downloads)
         self.project_dir_var = tk.StringVar(value=initial_project_dir or eff_app_dir)
@@ -977,13 +1081,35 @@ class SetupWizardApp(tk.Tk):
         self.cloud_model_var = tk.StringVar(value="gemini-2.5-flash")
         self.llm_verify_var = tk.StringVar(value="")
 
+        # Step 3 (Administrator / Developer Access — shown when Project Type != 'All Services')
+        self.s3_wp_url_var = tk.StringVar(value="http://localhost/")
+        self.s3_wp_src_var = tk.StringVar(value=initial_project_dir or eff_app_dir)
+        self.s3_wp_user_var = tk.StringVar(value="")
+        self.s3_wp_pw_var = tk.StringVar(value="")
+        self.s3_wp_nm_var = tk.StringVar(value="")
+        self.s3_wp_db_hp_var = tk.StringVar(value="127.0.0.1:3306")
+        self.s3_wp_db_name_var = tk.StringVar(value="")
+        self.s3_wp_db_user_var = tk.StringVar(value="root")
+        self.s3_wp_db_pw_var = tk.StringVar(value="")
+        self.s3_it_host_var = tk.StringVar(value="127.0.0.1")
+        self.s3_it_proto_var = tk.StringVar(value="Localhost")
+        self.s3_it_port_var = tk.StringVar(value="0")
+        self.s3_it_user_var = tk.StringVar(value="")
+        self.s3_it_pw_var = tk.StringVar(value="")
+        self.s3_dev_src_var = tk.StringVar(value=initial_project_dir or eff_app_dir)
+        self.s3_dev_ide_var = tk.StringVar(value="Embedded Cline / CLI")
+        self.s3_dev_url_var = tk.StringVar(value="")
+        self.s3_dev_tok_var = tk.StringVar(value="")
+        self.step3_status_var = tk.StringVar(value="Complete Steps 1 & 2 to configure optional access details.")
+
         self._build_ui()
         self.apply_project_type(self.project_type_var.get(), subcategories=self._init_subcategories)
         self._refresh_installed_states()
         self._refresh_dir_tip()
         self._sync_llm_mode_ui()
+        self._sync_step3_ui()
         self._sync_step_gating()
-        self.project_dir_var.trace_add("write", lambda *_a: (self._refresh_software_for_project_selection(), self._refresh_dir_tip(), self._sync_step_gating()))
+        self.project_dir_var.trace_add("write", lambda *_a: (self._refresh_software_for_project_selection(), self._refresh_dir_tip(), self._sync_step3_defaults(), self._sync_step_gating()))
         for _s2v in (self.custom_url_var, self.existing_model_var, self.existing_local_llm_dir_var, self.existing_local_llm_model_var, self.local_model_var, self.cloud_prov_var, self.cloud_key_var, self.cloud_model_var):
             _s2v.trace_add("write", lambda *_a: self._invalidate_step2())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1173,6 +1299,9 @@ class SetupWizardApp(tk.Tk):
         self.llm_verify_lbl = tk.Label(s2_act, textvariable=self.llm_verify_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w")
         self.llm_verify_lbl.pack(side="left", fill="x", expand=True)
 
+        # Step 3: Simple Administrator / Developer Access (hidden when 'All Services' is selected)
+        self._build_step3_ui(body, _proj_ui.PREFERRED_IDES)
+
         # Progress + compact log
         self._prog_f = ttk.Frame(self)
         self._prog_f.pack(fill="x", padx=10, pady=(0, 4))
@@ -1181,7 +1310,7 @@ class SetupWizardApp(tk.Tk):
         ttk.Label(self._prog_f, textvariable=self.status_var, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 0))
 
         self.log_box = scrolledtext.ScrolledText(
-            self, height=5, bg=UI_CARD_BG, fg="#000000", font=("Consolas", 8), state="disabled", wrap="word",
+            self, height=3, bg=UI_CARD_BG, fg="#000000", font=("Consolas", 8), state="disabled", wrap="word",
         )
         self.log_box.pack(fill="x", padx=10, pady=(0, 4))
 
@@ -1198,20 +1327,111 @@ class SetupWizardApp(tk.Tk):
         self.launch_btn.pack(side="left")
         self._make_btn(self._btns_f, "Close", self._on_close, width=10).pack(side="right")
 
+    def _build_step3_ui(self, body: ttk.Frame, preferred_ides: tuple[str, ...]) -> None:
+        """Build compact, Project-Type-specific Step 3 panel for Administrator / Developer Access."""
+        s3 = ttk.LabelFrame(body, text="  Step 3 — Administrator / Developer Access (Complete Steps 1 & 2 first)  ", style="SetupStep.TLabelframe", padding=(8, 4))
+        s3.pack(fill="x", pady=(0, 4))
+        self._step3_frame = s3
+        f9b = ("Segoe UI", 9, "bold")
+
+        def _grid_frame() -> ttk.Frame:
+            fr = ttk.Frame(s3)
+            fr.columnconfigure(1, weight=1)
+            fr.columnconfigure(3, weight=1)
+            return fr
+
+        def _pair(parent: ttk.Frame, r: int, c: int, v1: tk.StringVar, v2: tk.StringVar, s2: str = "") -> None:
+            fr = ttk.Frame(parent)
+            fr.grid(row=r, column=c, sticky="ew", padx=((0, 10) if c == 1 else (0, 0)), pady=2)
+            ttk.Entry(fr, textvariable=v1, width=13).pack(side="left", fill="x", expand=True, padx=(0, 4))
+            ttk.Entry(fr, textvariable=v2, show=s2, width=13).pack(side="left", fill="x", expand=True)
+
+        # 3a. WordPress & Websites (3 simple rows: Web Server + Source Folder, WP Admin + Novamira, LAMP/DB)
+        wp = _grid_frame()
+        self._s3_wp_f = wp
+        ttk.Label(wp, text="Site URL / Host:Port:", font=f9b).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(wp, textvariable=self.s3_wp_url_var).grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=2)
+        ttk.Label(wp, text="Website Source Folder:", font=f9b).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=2)
+        r0 = ttk.Frame(wp)
+        r0.grid(row=0, column=3, sticky="ew", pady=2)
+        ttk.Entry(r0, textvariable=self.s3_wp_src_var).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._make_btn(r0, "Browse...", lambda: self._browse_step3_dir(self.s3_wp_src_var, "Select Website Source Folder"), width=9).pack(side="right")
+        ttk.Label(wp, text="WP Admin User / Pass:", font=f9b).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        _pair(wp, 1, 1, self.s3_wp_user_var, self.s3_wp_pw_var, "*")
+        ttk.Label(wp, text="Novamira URL / Token:", font=f9b).grid(row=1, column=2, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(wp, textvariable=self.s3_wp_nm_var).grid(row=1, column=3, sticky="ew", pady=2)
+        ttk.Label(wp, text="DB Host:Port / Name:", font=f9b).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
+        _pair(wp, 2, 1, self.s3_wp_db_hp_var, self.s3_wp_db_name_var)
+        ttk.Label(wp, text="DB User / Pass (DPAPI):", font=f9b).grid(row=2, column=2, sticky="w", padx=(0, 6), pady=2)
+        _pair(wp, 2, 3, self.s3_wp_db_user_var, self.s3_wp_db_pw_var, "*")
+
+        self._build_step3_it_and_dev_panes(s3, _grid_frame, f9b, preferred_ides)
+
+        s3_act = ttk.Frame(s3)
+        s3_act.pack(fill="x", pady=(4, 0))
+        self._step3_act_bar = s3_act
+        self.step3_save_btn = self._make_btn(s3_act, "3. Save Access Config", self._apply_step3_access, width=22, state="disabled")
+        self.step3_save_btn.pack(side="left", padx=(0, 6))
+        self.step3_detect_btn = self._make_btn(s3_act, "Auto-Detect", self._redetect_step3_defaults, width=12, state="disabled")
+        self.step3_detect_btn.pack(side="left", padx=(0, 6))
+        self.step3_skip_btn = self._make_btn(s3_act, "Skip for Now", self._skip_step3, width=13, state="disabled")
+        self.step3_skip_btn.pack(side="left", padx=(0, 10))
+        tk.Label(s3_act, textvariable=self.step3_status_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+
+    def _build_step3_it_and_dev_panes(self, s3: ttk.LabelFrame, grid_frame, f9b: tuple, preferred_ides: tuple[str, ...]) -> None:
+        # 3b. IT Services (2 simple rows: Target Host/Protocol/Port + Admin Credentials)
+        it = grid_frame()
+        self._s3_it_f = it
+        ttk.Label(it, text="Target Host / IP:", font=f9b).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(it, textvariable=self.s3_it_host_var).grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=2)
+        ttk.Label(it, text="Protocol / Port:", font=f9b).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=2)
+        ipr = ttk.Frame(it)
+        ipr.grid(row=0, column=3, sticky="ew", pady=2)
+        self._s3_it_proto_cb = ttk.Combobox(ipr, textvariable=self.s3_it_proto_var, state="readonly", values=("Localhost", "WinRM / PowerShell (:5985)", "OpenSSH (:22)", "RDP (:3389)"))
+        self._s3_it_proto_cb.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._s3_it_proto_cb.bind("<<ComboboxSelected>>", lambda _e: self.s3_it_port_var.set({"Localhost": "0", "WinRM / PowerShell (:5985)": "5985", "OpenSSH (:22)": "22", "RDP (:3389)": "3389"}.get(self.s3_it_proto_var.get(), "22")))
+        ttk.Entry(ipr, textvariable=self.s3_it_port_var, width=7).pack(side="right")
+        ttk.Label(it, text="Admin Username:", font=f9b).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(it, textvariable=self.s3_it_user_var).grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=2)
+        ttk.Label(it, text="Admin Password (DPAPI):", font=f9b).grid(row=1, column=2, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(it, textvariable=self.s3_it_pw_var, show="*").grid(row=1, column=3, sticky="ew", pady=2)
+
+        # 3c. Software Application / Custom Project Type (2 simple rows)
+        dv = grid_frame()
+        self._s3_dev_f = dv
+        ttk.Label(dv, text="Source Code Folder:", font=f9b).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        dr0 = ttk.Frame(dv)
+        dr0.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=2)
+        ttk.Entry(dr0, textvariable=self.s3_dev_src_var).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._make_btn(dr0, "Browse...", lambda: self._browse_step3_dir(self.s3_dev_src_var, "Select Source Code Folder"), width=9).pack(side="right")
+        ttk.Label(dv, text="Code Editor / IDE:", font=f9b).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=2)
+        self._s3_dev_ide_cb = ttk.Combobox(dv, textvariable=self.s3_dev_ide_var, state="readonly", values=list(preferred_ides))
+        self._s3_dev_ide_cb.grid(row=0, column=3, sticky="ew", pady=2)
+        ttk.Label(dv, text="Dev Server / DB URL:", font=f9b).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(dv, textvariable=self.s3_dev_url_var).grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=2)
+        ttk.Label(dv, text="Dev Token / Pass (DPAPI):", font=f9b).grid(row=1, column=2, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(dv, textvariable=self.s3_dev_tok_var, show="*").grid(row=1, column=3, sticky="ew", pady=2)
+
     def _apply_fit_minsize(self) -> None:
         """Compute & apply minimum window size large enough to display all controls cleanly without clipping."""
         self.update_idletasks()
         max_body_w = self._scroll_body.winfo_reqwidth()
         max_body_h = self._scroll_body.winfo_reqheight()
         orig_mode = self.llm_mode_var.get()
-        for m in ("existing", "existing_local_llm", "local_llm", "cloud"):
-            self.llm_mode_var.set(m)
-            self._sync_llm_mode_ui()
-            self.update_idletasks()
-            max_body_w = max(max_body_w, self._scroll_body.winfo_reqwidth())
-            max_body_h = max(max_body_h, self._scroll_body.winfo_reqheight())
+        orig_pt = self.project_type_var.get()
+        for pt_probe in ("WordPress & Websites", "IT Services", "Software Application", orig_pt):
+            self.project_type_var.set(pt_probe)
+            self._sync_step3_ui()
+            for m in ("existing", "existing_local_llm", "local_llm", "cloud"):
+                self.llm_mode_var.set(m)
+                self._sync_llm_mode_ui()
+                self.update_idletasks()
+                max_body_w = max(max_body_w, self._scroll_body.winfo_reqwidth())
+                max_body_h = max(max_body_h, self._scroll_body.winfo_reqheight())
+        self.project_type_var.set(orig_pt)
         self.llm_mode_var.set(orig_mode)
         self._sync_llm_mode_ui()
+        self._sync_step3_ui()
         self.update_idletasks()
 
         chrome_h = (
@@ -1220,10 +1440,10 @@ class SetupWizardApp(tk.Tk):
             + self.log_box.winfo_reqheight()
             + self._disc_lbl.winfo_reqheight()
             + self._btns_f.winfo_reqheight()
-            + 56
+            + 30
         )
-        needed_w = max(1060, max_body_w + 48)
-        needed_h = max(780, max_body_h + chrome_h)
+        needed_w = max(1060, max_body_w + 36)
+        needed_h = max(760, max_body_h + chrome_h)
         try:
             scr_w = max(800, int(self.winfo_screenwidth() or 1920) - 40)
             scr_h = max(640, int(self.winfo_screenheight() or 1080) - 70)
@@ -1250,6 +1470,7 @@ class SetupWizardApp(tk.Tk):
             self._step2_complete = False
             self._step2_configured_slot = None
             self._step2_configured_key = ""
+            self._step3_complete = False
             self._sync_step_gating()
 
     def _set_subtree_enabled(self, parent: tk.Misc, enabled: bool) -> None:
@@ -1265,6 +1486,8 @@ class SetupWizardApp(tk.Tk):
                     ro = ch in (
                         getattr(self, "existing_local_llm_model_cb", None),
                         getattr(self, "local_model_cb", None),
+                        getattr(self, "_s3_it_proto_cb", None),
+                        getattr(self, "_s3_dev_ide_cb", None),
                     ) or (str(ch.cget("textvariable")) == str(self.cloud_prov_var))
                     ch.configure(state=("readonly" if (enabled and ro) else ("normal" if enabled else "disabled")))
                 else:
@@ -1272,12 +1495,139 @@ class SetupWizardApp(tk.Tk):
             except tk.TclError:
                 pass
 
+    def _step3_required(self) -> bool:
+        """Step 3 captures service access configuration unless 'All Services' is selected."""
+        return self.project_type_var.get().strip() != ALL_SERVICES_PROJECT_TYPE
+
+    def _browse_step3_dir(self, var: tk.StringVar, title: str) -> None:
+        chosen = filedialog.askdirectory(title=title, initialdir=var.get() or self.project_dir_var.get() or str(default_install_dir()))
+        if chosen:
+            var.set(chosen)
+            if var is self.s3_wp_src_var:
+                self._sync_step3_defaults(source_override=chosen)
+
+    def _redetect_step3_defaults(self) -> None:
+        pt = self.project_type_var.get().strip()
+        src_ov = self.s3_wp_src_var.get().strip() if pt == "WordPress & Websites" else ""
+        self._sync_step3_defaults(source_override=src_ov)
+
+    def _sync_step3_defaults(self, source_override: str = "") -> dict[str, object]:
+        """Auto-populate Step 3 fields by reading Apache/Nginx/XAMPP/MySQL/PHP/WordPress/Project configs (read-only)."""
+        import hub_access_discovery as had
+
+        pdir_str = self.project_dir_var.get().strip()
+        if not pdir_str:
+            return {}
+        pt = self.project_type_var.get().strip() or "IT Services"
+        if pt == ALL_SERVICES_PROJECT_TYPE:
+            return {}
+        det = had.discover_step3_access_defaults(
+            pdir_str, pt, include_system=self._detect_system_sw, source_folder_override=source_override,
+        )
+        if pt == "WordPress & Websites":
+            if det.get("site_url"):
+                self.s3_wp_url_var.set(str(det["site_url"]))
+            if det.get("source_folder"):
+                self.s3_wp_src_var.set(str(det["source_folder"]))
+            if det.get("db_host_port"):
+                self.s3_wp_db_hp_var.set(str(det["db_host_port"]))
+            self.s3_wp_db_name_var.set(str(det.get("db_name") or ""))
+            if det.get("db_user"):
+                self.s3_wp_db_user_var.set(str(det["db_user"]))
+            self.s3_wp_db_pw_var.set(str(det.get("db_password") or ""))
+            if det.get("novamira_endpoint"):
+                self.s3_wp_nm_var.set(str(det["novamira_endpoint"]))
+        elif pt == "IT Services":
+            if det.get("it_host"):
+                self.s3_it_host_var.set(str(det["it_host"]))
+            if det.get("it_protocol"):
+                self.s3_it_proto_var.set(str(det["it_protocol"]))
+            if det.get("it_port") is not None:
+                self.s3_it_port_var.set(str(det["it_port"]))
+            if det.get("it_admin_user"):
+                self.s3_it_user_var.set(str(det["it_admin_user"]))
+        else:
+            if det.get("dev_source_folder"):
+                self.s3_dev_src_var.set(str(det["dev_source_folder"]))
+            if det.get("dev_ide"):
+                self.s3_dev_ide_var.set(str(det["dev_ide"]))
+            if det.get("dev_endpoint"):
+                self.s3_dev_url_var.set(str(det["dev_endpoint"]))
+        srcs = [str(x) for x in (det.get("sources") or []) if str(x).strip()]
+        self._step3_detected_sources = srcs
+        if srcs and not self._step3_complete:
+            self.step3_status_var.set(f"Auto-detected from {', '.join(srcs[:4])}")
+        return det
+
+    def _sync_step3_ui(self) -> None:
+        """Show Step 3 for specific Project Types (matching active type's fields); hide it for 'All Services'."""
+        if not hasattr(self, "_step3_frame"):
+            return
+        for pane in (self._s3_wp_f, self._s3_it_f, self._s3_dev_f):
+            pane.pack_forget()
+        if not self._step3_required():
+            self._step3_frame.pack_forget()
+            return
+        if not self._step3_frame.winfo_manager():
+            self._step3_frame.pack(fill="x", pady=(0, 4))
+        pt = self.project_type_var.get().strip()
+        active = self._s3_wp_f if pt == "WordPress & Websites" else (self._s3_it_f if pt == "IT Services" else self._s3_dev_f)
+        active.pack(fill="x", before=self._step3_act_bar)
+
+    def _collect_step3_config(self) -> dict[str, str]:
+        pt = self.project_type_var.get().strip()
+        if pt == "WordPress & Websites":
+            return {
+                "site_url": self.s3_wp_url_var.get(), "source_folder": self.s3_wp_src_var.get(),
+                "wp_admin_user": self.s3_wp_user_var.get(), "wp_admin_password": self.s3_wp_pw_var.get(),
+                "novamira_endpoint": self.s3_wp_nm_var.get(),
+                "db_host_port": self.s3_wp_db_hp_var.get(), "db_name": self.s3_wp_db_name_var.get(),
+                "db_user": self.s3_wp_db_user_var.get(), "db_password": self.s3_wp_db_pw_var.get(),
+            }
+        if pt == "IT Services":
+            return {
+                "it_host": self.s3_it_host_var.get(), "it_protocol": self.s3_it_proto_var.get(),
+                "it_port": self.s3_it_port_var.get(), "it_admin_user": self.s3_it_user_var.get(),
+                "it_admin_password": self.s3_it_pw_var.get(),
+            }
+        return {
+            "dev_source_folder": self.s3_dev_src_var.get(), "dev_ide": self.s3_dev_ide_var.get(),
+            "dev_endpoint": self.s3_dev_url_var.get(), "dev_token": self.s3_dev_tok_var.get(),
+        }
+
+    def _apply_step3_access(self) -> None:
+        if self._busy or not (self._is_step1_complete() and self._step2_complete):
+            return
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir()))
+        pt = self.project_type_var.get().strip() or "IT Services"
+        try:
+            res = save_step3_access_config(tdir, pt, self._collect_step3_config(), log=self._append_log)
+            sec_cnt = len(res.get("secrets_saved") or [])
+            sec_txt = f" ({sec_cnt} encrypted in DPAPI)" if sec_cnt else ""
+            self._step3_complete = True
+            self.step3_status_var.set(f"\u2713 Saved {pt} access config{sec_txt}. Ready to Launch!")
+            self.status_var.set("Steps 1, 2 & 3 complete! Click 'Launch AI Primer Agent'.")
+            self._sync_step_gating()
+        except Exception as exc:
+            self.step3_status_var.set(f"Save failed: {exc}")
+            self._append_log(f"[WARN] Step 3 access config error: {exc}")
+
+    def _skip_step3(self) -> None:
+        if self._busy or not (self._is_step1_complete() and self._step2_complete):
+            return
+        self._step3_complete = True
+        self.step3_status_var.set("Skipped — you can configure access details anytime in Project Explorer.")
+        self.status_var.set("Ready to launch! Click 'Launch AI Primer Agent'.")
+        self._sync_step_gating()
+
     def _sync_step_gating(self) -> None:
-        """Enforce progressive wizard flow: Step 2 unlocks only after Step 1; Launch unlocks only after Step 1 + Step 2."""
+        """Enforce progressive wizard flow: Step 1 -> Step 2 -> Step 3 (unless All Services) -> Launch."""
         if not hasattr(self, "_step2_frame"):
             return
         s1_done = self._is_step1_complete()
         s2_done = bool(s1_done and self._step2_complete)
+        s3_req = self._step3_required()
+        s3_done = (not s3_req) or bool(s2_done and self._step3_complete)
         try:
             self._step2_frame.configure(
                 text=(
@@ -1291,8 +1641,29 @@ class SetupWizardApp(tk.Tk):
                 self.llm_verify_var.set("Complete Step 1 first to unlock AI model configuration.")
             elif not self._step2_complete and self.llm_verify_var.get().startswith("Complete Step 1"):
                 self.llm_verify_var.set("Configure your AI model and click '2. Configure / Deploy AI Model'.")
+            if hasattr(self, "_step3_frame") and s3_req:
+                pt = self.project_type_var.get().strip() or "Project"
+                self._step3_frame.configure(
+                    text=(
+                        f"  Step 3 — {pt}: Administrator / Developer Access (Ready \u2713)  " if s3_done
+                        else (f"  Step 3 — {pt}: Administrator / Developer Access (Optional — Save or Skip)  " if s2_done
+                              else "  Step 3 — Administrator / Developer Access (Complete Steps 1 & 2 first)  ")
+                    ),
+                )
+                self._set_subtree_enabled(self._step3_frame, s2_done and (not self._busy))
+                det_srcs = getattr(self, "_step3_detected_sources", [])
+                if not s2_done:
+                    if det_srcs:
+                        self.step3_status_var.set(f"Auto-detected ({', '.join(det_srcs[:3])}) — finish Steps 1 & 2 to save.")
+                    else:
+                        self.step3_status_var.set("Complete Steps 1 & 2 to configure optional access details.")
+                elif not self._step3_complete:
+                    if det_srcs:
+                        self.step3_status_var.set(f"Auto-detected from {', '.join(det_srcs[:4])} — review & Save or Skip.")
+                    elif self.step3_status_var.get().startswith("Complete Steps"):
+                        self.step3_status_var.set("Enter access details & click '3. Save Access Config', or 'Skip for Now'.")
             if hasattr(self, "launch_btn"):
-                self.launch_btn.configure(state=("normal" if (s1_done and s2_done and not self._busy) else "disabled"))
+                self.launch_btn.configure(state=("normal" if (s1_done and s2_done and s3_done and not self._busy) else "disabled"))
         except tk.TclError:
             pass
 
@@ -1362,8 +1733,9 @@ class SetupWizardApp(tk.Tk):
         self._step2_configured_slot = dict(slot_cfg)
         self._step2_configured_key = str(api_key or "")
         self._step2_complete = True
-        self.llm_verify_var.set(f"\u2713 Ready: {slot_cfg['name']} ({slot_cfg['model']}) — click Launch AI Primer Agent.")
-        self.status_var.set("Step 1 & Step 2 complete — ready to launch AI Primer Agent.")
+        next_hint = "complete or skip Step 3 below." if self._step3_required() else "click Launch AI Primer Agent."
+        self.llm_verify_var.set(f"\u2713 Ready: {slot_cfg['name']} ({slot_cfg['model']}) — {next_hint}")
+        self.status_var.set(f"Step 1 & Step 2 complete — {next_hint}")
         self.progress.configure(value=100)
         self._sync_step_gating()
         return True
@@ -1775,7 +2147,12 @@ class SetupWizardApp(tk.Tk):
         if self.project_type_var.get() != hi_pt:
             self.project_type_var.set(hi_pt)
         self._render_project_subcategories(selected=(norm_subs if norm_subs else None))
-        return self._refresh_software_for_project_selection()
+        plan = self._refresh_software_for_project_selection()
+        self._step3_complete = False
+        self._sync_step3_defaults()
+        self._sync_step3_ui()
+        self._sync_step_gating()
+        return plan
 
     def apply_preset(self, preset_name: str) -> None:
         chosen = set(SETUP_PRESETS.get(preset_name, SETUP_PRESETS["core"]))

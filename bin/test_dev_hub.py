@@ -3467,10 +3467,88 @@ def test_15_cli_smoke_test_gate() -> str:
             _wiz_sz._sync_step_gating()
             assert str(_wiz_sz.step2_apply_btn.cget("state")) == "normal"
             assert str(_wiz_sz.launch_btn.cget("state")) == "disabled"
-            # Completing Step 2 via dedicated button unlocks 'Launch AI Primer Agent' & leaves SimulatedDownloads untouched!
+            # Step 3 visibility & progressive gating: hidden when 'All Services' is selected, shown for specific Project Types!
+            _wiz_sz.apply_project_type("All Services")
+            assert not _wiz_sz._step3_frame.winfo_manager(), "Step 3 must be hidden when 'All Services' is selected!"
             assert _wiz_sz._apply_step2_llm() is True
             assert _wiz_sz._step2_complete is True
-            assert str(_wiz_sz.launch_btn.cget("state")) == "normal"
+            assert str(_wiz_sz.launch_btn.cget("state")) == "normal", "Launch must unlock right after Step 2 for All Services!"
+            # Switching to a specific Project Type (WordPress & Websites) shows Step 3 & requires Save or Skip before Launch!
+            _wiz_sz.apply_project_type("WordPress & Websites")
+            assert bool(_wiz_sz._step3_frame.winfo_manager()) and bool(_wiz_sz._s3_wp_f.winfo_manager())
+            assert not _wiz_sz._s3_it_f.winfo_manager() and not _wiz_sz._s3_dev_f.winfo_manager()
+            assert str(_wiz_sz.step3_save_btn.cget("state")) == "normal" and str(_wiz_sz.step3_skip_btn.cget("state")) == "normal"
+            assert str(_wiz_sz.launch_btn.cget("state")) == "disabled", "Launch must wait for Step 3 Save or Skip!"
+            # Fill WordPress access config (Web Server URL, Source Folder, WP Admin, Novamira token, LAMP DB) & save
+            wp_src_sim = app_ptr_root / "WebSites"
+            wp_src_sim.mkdir(parents=True, exist_ok=True)
+            _wiz_sz.s3_wp_url_var.set("http://localhost:8088/")
+            _wiz_sz.s3_wp_src_var.set(str(wp_src_sim))
+            _wiz_sz.s3_wp_user_var.set("wp_admin_demo")
+            _wiz_sz.s3_wp_pw_var.set("WpSecret#991")
+            _wiz_sz.s3_wp_nm_var.set("nm_tok_secret_42")
+            _wiz_sz.s3_wp_db_hp_var.set("127.0.0.1:3306")
+            _wiz_sz.s3_wp_db_name_var.set("client_wp_db")
+            _wiz_sz.s3_wp_db_user_var.set("root")
+            _wiz_sz.s3_wp_db_pw_var.set("DbSecret#772")
+            _wiz_sz._apply_step3_access()
+            assert _wiz_sz._step3_complete is True and str(_wiz_sz.launch_btn.cget("state")) == "normal"
+            # Verify metadata in hub.db, ALL secrets encrypted in DPAPI vault, and ZERO plaintext secret leaks in hub.db!
+            import hub_db as _hdb_s3, hub_vault as _hv_s3
+            s3_db_path = app_ptr_root / "Data" / "hub.db"
+            s3_vault_path = app_ptr_root / "Data" / "vault.dpapi"
+            s3_meta = json.loads(_hdb_s3.get_kv("project_access_config_json", db_path=s3_db_path) or "{}")
+            assert s3_meta.get("site_url") == "http://localhost:8088/" and s3_meta.get("db_name") == "client_wp_db"
+            assert s3_meta.get("has_wp_password") is True and s3_meta.get("has_db_password") is True and s3_meta.get("has_novamira_token") is True
+            db_bytes = s3_db_path.read_bytes()
+            for leak in (b"WpSecret#991", b"DbSecret#772", b"nm_tok_secret_42"):
+                assert leak not in db_bytes, f"Plaintext secret leaked into hub.db: {leak!r}"
+            assert _hv_s3.get_target_credential("localhost", 8088, "wordpress_admin", vault_path=s3_vault_path).get("password") == "WpSecret#991"
+            assert _hv_s3.get_target_credential("127.0.0.1", 3306, "mysql", vault_path=s3_vault_path).get("password") == "DbSecret#772"
+            assert _hv_s3.get_api_key("novamira_token", vault_path=s3_vault_path) == "nm_tok_secret_42"
+            # Verify automatic Step 3 discovery from Apache/XAMPP (httpd.conf, my.ini, php.ini, wp-config.php, Novamira) & Nginx!
+            import hub_access_discovery as _had
+            mock_xampp_proj = tmp / "AutoDetectXamppProj"
+            (mock_xampp_proj / "xampp" / "apache" / "conf").mkdir(parents=True, exist_ok=True)
+            (mock_xampp_proj / "xampp" / "mysql" / "bin").mkdir(parents=True, exist_ok=True)
+            (mock_xampp_proj / "xampp" / "php").mkdir(parents=True, exist_ok=True)
+            mock_ht = mock_xampp_proj / "xampp" / "htdocs"
+            (mock_ht / "myblog" / "wp-content" / "plugins" / "novamira").mkdir(parents=True, exist_ok=True)
+            (mock_xampp_proj / "xampp" / "apache" / "conf" / "httpd.conf").write_text(
+                f'Listen 8001\nServerName localhost:8001\nDocumentRoot "{mock_ht.as_posix()}"\n', encoding="utf-8",
+            )
+            (mock_xampp_proj / "xampp" / "mysql" / "bin" / "my.ini").write_text("[mysqld]\nport=3307\n", encoding="utf-8")
+            (mock_xampp_proj / "xampp" / "php" / "php.ini").write_text("mysqli.default_user = wp_php_user\n", encoding="utf-8")
+            (mock_ht / "myblog" / "wp-config.php").write_text(
+                "<?php\ndefine('DB_NAME', 'auto_wp_db');\ndefine('DB_USER', 'wp_auto_user');\ndefine('DB_PASSWORD', 'WpAuto#123');\ndefine('DB_HOST', 'localhost');\n",
+                encoding="utf-8",
+            )
+            det_x = _had.discover_step3_access_defaults(mock_xampp_proj, "WordPress & Websites", include_system=False)
+            assert det_x["site_url"] == "http://localhost:8001/myblog/", det_x
+            assert Path(str(det_x["source_folder"])).resolve() == mock_ht.resolve(), det_x
+            assert det_x["db_host_port"] == "127.0.0.1:3307" and det_x["db_name"] == "auto_wp_db" and det_x["db_user"] == "wp_auto_user", det_x
+            assert det_x["db_password"] == "WpAuto#123" and det_x["novamira_endpoint"] == "http://localhost:8001/myblog/wp-json/novamira/v1", det_x
+            # Also verify Nginx config auto-discovery
+            mock_ngx = tmp / "AutoDetectNginxProj"
+            (mock_ngx / "nginx" / "conf").mkdir(parents=True, exist_ok=True)
+            ngx_www = mock_ngx / "www"
+            ngx_www.mkdir(parents=True, exist_ok=True)
+            (mock_ngx / "nginx" / "conf" / "nginx.conf").write_text(
+                f"server {{\n    listen 8085;\n    server_name demo.local;\n    root {ngx_www.as_posix()};\n}}\n", encoding="utf-8",
+            )
+            det_n = _had.discover_step3_access_defaults(mock_ngx, "WordPress & Websites", include_system=False)
+            assert det_n["site_url"] == "http://demo.local:8085/" and Path(str(det_n["source_folder"])).resolve() == ngx_www.resolve(), det_n
+            # Verify ONLY LLM 1 is saved/listed after First-Run Setup (NO LLM 2, NO LLM 3!)
+            slots_after_setup = _hdb_s3.load_llm_slots(db_path=s3_db_path, seed_defaults=True)
+            assert [int(s["slot"]) for s in slots_after_setup] == [1], f"Expected ONLY LLM 1 after First-Run Setup, got: {slots_after_setup}"
+            # Verify IT Services & Software Application swap panes cleanly and 'Skip for Now' unlocks Launch
+            _wiz_sz.apply_project_type("IT Services")
+            assert bool(_wiz_sz._s3_it_f.winfo_manager()) and not _wiz_sz._s3_wp_f.winfo_manager()
+            _wiz_sz.apply_project_type("Software Application")
+            assert bool(_wiz_sz._s3_dev_f.winfo_manager()) and not _wiz_sz._s3_it_f.winfo_manager()
+            assert str(_wiz_sz.launch_btn.cget("state")) == "disabled"
+            _wiz_sz._skip_step3()
+            assert _wiz_sz._step3_complete is True and str(_wiz_sz.launch_btn.cget("state")) == "normal"
             assert (app_ptr_root / "Data" / "hub.db").is_file() and (app_ptr_root / "Templates").is_dir()
             assert not (dl_sim / "Software").exists() and not (dl_sim / "Data").exists(), "Download folder must stay clean!"
         finally:

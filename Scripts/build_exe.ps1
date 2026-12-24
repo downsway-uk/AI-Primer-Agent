@@ -233,6 +233,7 @@ $hidden_mods = @(
     "hub_router_guards",
     "hub_skills",
     "hub_setup_ui",
+    "hub_access_discovery",
     "hub_template_engine",
     "hub_vault",
     "hub_web_search",

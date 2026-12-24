@@ -287,6 +287,8 @@ def configure_primary_llm_slot(
         enabled=True,
         db_path=db_path,
     )
+    # First-Run Setup configures LLM 1 only; ensure unconfigured LLM 2 / LLM 3 placeholders are not listed on first run
+    hdb.delete_llm_slots_above(1, db_path=db_path)
     if (api_key or "").strip():
         vault.save_api_key("llm_slot_1", api_key.strip(), vault_path=vault_path)
         vault.save_api_key(prov, api_key.strip(), vault_path=vault_path)
