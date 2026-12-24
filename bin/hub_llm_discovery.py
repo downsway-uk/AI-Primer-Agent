@@ -297,34 +297,74 @@ def initialize_default_root_project(
     target_dir: str | Path,
     *,
     llm_slots: list[dict[str, Any]] | None = None,
+    project_type: str = "IT Services",
+    project_dir: str | Path | None = None,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+    custom_project_types: list[str] | tuple[str, ...] | None = None,
+    detected_tools: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Initialize <target_dir> itself as the default active Project with Software/Data/LocalLLM auto-ignored."""
+    """Initialize the chosen Target Project Folder (defaulting to <target_dir>) with Project Type & Focus Areas."""
     import hub_db as hdb
     import hub_projects as proj
     import hub_skills as hsk
 
     root = Path(target_dir).resolve()
+    proj_root = Path(project_dir).resolve() if (project_dir and str(project_dir).strip()) else root
+    proj_root.mkdir(parents=True, exist_ok=True)
+    raw_pt_in = str(project_type or "IT Services").strip() or "IT Services"
+    is_all_services = (raw_pt_in.lower() == "all services")
+    if is_all_services:
+        hi_ptype = "IT Services"
+        extra_pts = [p for p in proj.HIGH_LEVEL_PROJECT_TYPES if p != hi_ptype]
+        norm_subs = [
+            s for p in proj.HIGH_LEVEL_PROJECT_TYPES
+            for s in list((proj.PROJECT_TAXONOMY.get(p) or {}).keys())[:1]
+        ]
+    else:
+        hi_ptype, norm_subs = proj.normalize_project_type_and_subcategories(raw_pt_in, subcategories)
+        extra_pts = []
     data_dir = root / "Data"
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "hub.db"
     hdb.init_db(db_path=db_path)
 
+    for ct in (custom_project_types or ()):
+        clean_ct = str(ct or "").strip()
+        if clean_ct and clean_ct not in proj.HIGH_LEVEL_PROJECT_TYPES and clean_ct.lower() != "all services":
+            try:
+                hdb.add_custom_project_type(clean_ct, db_path=db_path)
+            except Exception:
+                pass
+    if hi_ptype not in proj.HIGH_LEVEL_PROJECT_TYPES:
+        try:
+            hdb.add_custom_project_type(hi_ptype, db_path=db_path)
+        except Exception:
+            pass
+
     slots = list(llm_slots) if llm_slots is not None else hdb.load_llm_slots(db_path=db_path, seed_defaults=False)
-    pname = root.name.strip() or "AI Primer Agent"
+    pname = proj_root.name.strip() or "AI Primer Agent"
+    extra_ign = list(APP_ROOT_RUNTIME_IGNORES) if proj_root == root else []
     info = proj.create_project(
-        str(root),
-        "IT Services",
+        str(proj_root),
+        hi_ptype,
         project_name=pname,
-        description=f"Default AI Primer Agent workspace ({root}).",
+        description=f"Initial {'All Services (IT Services, Software Application, WordPress & Websites)' if is_all_services else hi_ptype} project ({proj_root}).",
         llm_slots=slots,
-        extra_ignores=list(APP_ROOT_RUNTIME_IGNORES),
+        extra_ignores=extra_ign,
+        extra_platforms=extra_pts,
     )
     try:
-        hsk.supplement_project_connectors(root, ["IT Services"], [], portable_root=root, enable_mcps=False)
+        hsk.supplement_project_connectors(proj_root, [hi_ptype] + extra_pts, [], portable_root=root, enable_mcps=False)
     except Exception:
         pass
     try:
-        hdb.sync_project_from_disk(str(root), db_path=db_path)
+        hdb.sync_project_from_disk(str(proj_root), db_path=db_path)
+        if norm_subs:
+            hdb.set_project_properties(str(proj_root), subcategories=norm_subs, db_path=db_path)
+        if detected_tools:
+            clean_dt = {str(k): v for k, v in detected_tools.items() if str(k).strip() and v}
+            if clean_dt:
+                hdb.set_kv("detected_tools_json", json.dumps(clean_dt, indent=2), db_path=db_path)
     except Exception:
         pass
     state_p = data_dir / "state.json"
@@ -334,9 +374,10 @@ def initialize_default_root_project(
             st_doc = json.loads(state_p.read_text(encoding="utf-8", errors="ignore"))
         except Exception:
             st_doc = {}
-    st_doc["last_project_dir"] = str(root)
+    st_doc["last_project_dir"] = str(proj_root)
+    st_doc["last_topic"] = hi_ptype
     recents = [str(x) for x in (st_doc.get("recent_projects") or []) if str(x).strip()]
-    recents = [str(root)] + [r for r in recents if r.lower() != str(root).lower()]
+    recents = [str(proj_root)] + [r for r in recents if r.lower() != str(proj_root).lower()]
     st_doc["recent_projects"] = recents[:10]
     state_p.write_text(json.dumps(st_doc, indent=2), encoding="utf-8")
     return info

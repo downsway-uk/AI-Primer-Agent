@@ -67,8 +67,35 @@ SETUP_PRESETS: dict[str, tuple[str, ...]] = {
     "full": SETUP_COMPONENT_ORDER,
 }
 
+# High-level Project Types (identical to Project Explorer's taxonomy + 'All Services' full-suite option)
+ALL_SERVICES_PROJECT_TYPE = "All Services"
+
+SETUP_PROJECT_TYPES: tuple[str, ...] = (
+    "IT Services",
+    "Software Application",
+    "WordPress & Websites",
+    ALL_SERVICES_PROJECT_TYPE,
+)
+
+
+def list_setup_project_types(custom_types: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Return Project Type choices for First-Run Setup (Project Explorer types + 'All Services' + custom types)."""
+    import hub_projects as proj
+
+    out = list(proj.HIGH_LEVEL_PROJECT_TYPES)
+    if ALL_SERVICES_PROJECT_TYPE not in out:
+        out.append(ALL_SERVICES_PROJECT_TYPE)
+    for ct in (custom_types or ()):
+        s = str(ct or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+PROJECT_TYPE_CORE_COMPONENTS: tuple[str, ...] = ("thonny", "nodejs", "git", "github_cli", "cline")
+
 SETUP_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
-    ("Core Runtimes & AI Engine (Required for Console & Cline)", [
+    ("Core Software (Required for Console & Cline)", [
         ("cline", "Cline CLI (Embedded AI coding agent)", "~85 MB"),
         ("git", "Git / Git Bash (Portable version control)", "~55 MB"),
         ("github_cli", "GitHub CLI (gh) — GitHub repo sync & audit", "~13 MB"),
@@ -76,7 +103,7 @@ SETUP_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("nodejs", "Node.js LTS (Required by Cline & MCP tools)", "~32 MB"),
         ("thonny", "Python 3 + Thonny (Portable venv/pip runtime)", "~55 MB"),
     ]),
-    ("Optional Platform & Debugging Packs", [
+    ("3rd-Party Software (Auto-Selected by Project Type & Focus Areas)", [
         ("chrome_devtools_mcp", "Chrome DevTools MCP (Headless Web/DOM inspection)", "~25 MB"),
         ("excel_cli", "Excel CLI (Excel VBA workbook automation)", "~45 MB"),
         ("mcp_debugger", "MCP Debugger (Python / JS / C# / C++ / Java)", "~25 MB"),
@@ -86,6 +113,100 @@ SETUP_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("xdebug_mcp", "Xdebug MCP (Live PHP / WordPress debugging :9003)", "~12 MB"),
     ]),
 ]
+
+
+def components_for_project_type(
+    project_type: str,
+    *,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+    include_local_llm: bool = False,
+    has_system_ssh: bool | None = None,
+) -> list[str]:
+    """Return ordered required Core + 3rd-Party component IDs from Project Explorer's Project Type & Focus Areas taxonomy."""
+    import hub_projects as proj
+
+    raw_pt = str(project_type or "IT Services").strip() or "IT Services"
+    selected: set[str] = set(PROJECT_TYPE_CORE_COMPONENTS)
+    if include_local_llm:
+        selected.add("portable_llm")
+
+    sys_ssh = (
+        bool(has_system_ssh)
+        if has_system_ssh is not None
+        else (IS_WINDOWS and Path(r"C:\Windows\System32\OpenSSH\ssh.exe").is_file())
+    )
+
+    if raw_pt.lower() == ALL_SERVICES_PROJECT_TYPE.lower():
+        chosen_types = [
+            t for t in (subcategories or proj.HIGH_LEVEL_PROJECT_TYPES)
+            if str(t).strip() in proj.PROJECT_TAXONOMY
+        ] or list(proj.HIGH_LEVEL_PROJECT_TYPES)
+        tools_low: set[str] = set()
+        mcps_low: set[str] = set()
+        for pt_i in chosen_types:
+            all_subs_i = list((proj.PROJECT_TAXONOMY.get(pt_i) or {}).keys())
+            b_i = proj.resolve_subcategory_bundle(pt_i, all_subs_i)
+            tools_low.update(str(t).strip().lower() for t in (b_i.get("tools") or ()))
+            mcps_low.update(str(m).strip().lower() for m in (b_i.get("mcps") or ()))
+        hi_pt = ALL_SERVICES_PROJECT_TYPE
+    else:
+        hi_pt, norm_subs = proj.normalize_project_type_and_subcategories(raw_pt, subcategories)
+        bundle = proj.resolve_subcategory_bundle(hi_pt, norm_subs)
+        tools_low = {str(t).strip().lower() for t in (bundle.get("tools") or ())}
+        mcps_low = {str(m).strip().lower() for m in (bundle.get("mcps") or ())}
+
+    if any("xampp" in t for t in tools_low):
+        selected.add("xampp")
+    if any("wp-cli" in t for t in tools_low):
+        selected.add("wp_cli")
+    if any("excelcli" in t or "excel cli" in t for t in tools_low):
+        selected.add("excel_cli")
+    if "xdebug" in mcps_low:
+        selected.add("xdebug_mcp")
+    if "chrome-devtools" in mcps_low:
+        selected.add("chrome_devtools_mcp")
+    if "mcp-debugger" in mcps_low:
+        selected.add("mcp_debugger")
+    if (hi_pt in ("IT Services", ALL_SERVICES_PROJECT_TYPE) or any("ssh" in t for t in tools_low)) and (not sys_ssh):
+        selected.add("openssh")
+    return resolve_install_plan(selected)
+
+
+def describe_project_type_requirements(
+    project_type: str,
+    *,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+    include_local_llm: bool = False,
+    has_system_ssh: bool | None = None,
+) -> str:
+    """Return a concise plain-English summary of Core + 3rd-Party software selected for Project Type & Focus Areas."""
+    import hub_projects as proj
+
+    hi_pt, norm_subs = proj.normalize_project_type_and_subcategories(project_type or "IT Services", subcategories)
+    ids = components_for_project_type(
+        hi_pt, subcategories=norm_subs, include_local_llm=include_local_llm, has_system_ssh=has_system_ssh,
+    )
+    short_names = {
+        "cline": "Cline",
+        "git": "Git",
+        "github_cli": "GitHub CLI",
+        "portable_llm": "LocalLLM",
+        "nodejs": "Node.js",
+        "thonny": "Python",
+        "chrome_devtools_mcp": "Chrome DevTools MCP",
+        "excel_cli": "Excel CLI",
+        "mcp_debugger": "MCP Debugger",
+        "openssh": "OpenSSH",
+        "wp_cli": "WP-CLI",
+        "xampp": "XAMPP",
+        "xdebug_mcp": "Xdebug MCP",
+    }
+    core_set = set(PROJECT_TYPE_CORE_COMPONENTS) | {"portable_llm"}
+    core_lbls = [short_names.get(c, c) for c in ids if c in core_set]
+    third_lbls = [short_names.get(c, c) for c in ids if c not in core_set]
+    third_s = ", ".join(third_lbls) if third_lbls else "None extra needed (uses built-in OS tools)"
+    sub_s = f" [{', '.join(norm_subs[:2])}{'...' if len(norm_subs) > 2 else ''}]" if norm_subs else ""
+    return f"Auto-selected for {hi_pt}{sub_s} — Core: {', '.join(core_lbls)}  |  3rd-Party: {third_s}"
 
 _LAUNCH_BAT = (
     "@echo off\r\n"
@@ -118,8 +239,13 @@ def needs_first_run_setup(app_root: Path | None = None) -> bool:
     by_id = {str(it["id"]): it for it in inst.CATALOG}
     for req_id in ("thonny", "nodejs", "cline"):
         item = by_id.get(req_id)
-        if item and not is_component_installed_portable(item, root):
-            return True
+        if not item:
+            continue
+        if is_component_installed_portable(item, root):
+            continue
+        if req_id == "nodejs" and shutil.which("node"):
+            continue
+        return True
     db_path = root / "Data" / "hub.db"
     if not db_path.is_file():
         return True
@@ -131,15 +257,20 @@ def needs_first_run_setup(app_root: Path | None = None) -> bool:
     return len(usable) == 0
 
 
-def resolve_install_plan(selected_ids: list[str] | tuple[str, ...] | set[str]) -> list[str]:
-    """Expand required dependencies and return selected component IDs in strict install order."""
+def resolve_install_plan(
+    selected_ids: list[str] | tuple[str, ...] | set[str],
+    *,
+    skip_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Expand required dependencies (respecting skip_ids for already-installed tools) in strict install order."""
+    skip_set = {str(x).strip() for x in (skip_ids or ()) if str(x).strip()}
     wanted = {str(x).strip() for x in (selected_ids or []) if str(x).strip()}
     changed = True
     while changed:
         changed = False
         for cid in list(wanted):
             for dep in SETUP_DEPS.get(cid, ()):
-                if dep not in wanted:
+                if dep not in wanted and dep not in skip_set:
                     wanted.add(dep)
                     changed = True
     return [cid for cid in SETUP_COMPONENT_ORDER if cid in wanted]
@@ -169,6 +300,264 @@ def is_component_installed_portable(item: dict, target_dir: Path) -> bool:
         if (root / "Software" / alt).is_file() or (root / alt).is_file():
             return True
     return False
+
+_APP_ISOLATED_IDS = frozenset({"cline", "thonny", "mcp_debugger", "chrome_devtools_mcp", "xdebug_mcp"})
+
+_SHORT_SW_NAMES: dict[str, str] = {
+    "cline": "Cline CLI",
+    "git": "Git",
+    "github_cli": "GitHub CLI (gh)",
+    "portable_llm": "LocalLLM",
+    "nodejs": "Node.js",
+    "thonny": "Python 3 + Thonny",
+    "chrome_devtools_mcp": "Chrome DevTools MCP",
+    "excel_cli": "Excel CLI",
+    "mcp_debugger": "MCP Debugger",
+    "openssh": "OpenSSH",
+    "wp_cli": "WP-CLI",
+    "xampp": "XAMPP (Apache/PHP/MariaDB)",
+    "xdebug_mcp": "Xdebug MCP",
+}
+
+
+def _find_in_project_roots(cid: str, item: dict, project_roots: list[Path]) -> str:
+    """Check if a component already exists inside the chosen Target Project Folder (or immediate parent)."""
+    for pr in project_roots:
+        if not pr.is_dir():
+            continue
+        if cid == "xampp":
+            for rel in (
+                r"xampp\apache\bin\httpd.exe",
+                r"xampp\php\php.exe",
+                r"xampp\xampp-control.exe",
+                r"Software\XAMPP\xampp-control.exe",
+                r"Software\XAMPP\php\php.exe",
+            ):
+                p = pr / rel
+                if p.is_file():
+                    return str(pr / "xampp") if (pr / "xampp").is_dir() else str(p.parent)
+        elif cid == "wp_cli":
+            for rel in (
+                r"xampp\wp-cli\wp.bat",
+                r"xampp\wp-cli\wp-cli.phar",
+                r"wp-cli\wp.bat",
+                r"wp-cli\wp-cli.phar",
+                r"wp.bat",
+                r"wp-cli.phar",
+                r"Software\WP-CLI\wp.bat",
+            ):
+                p = pr / rel
+                if p.is_file():
+                    return str(p)
+        elif cid == "excel_cli":
+            for rel in (r"ExcelCLI\excelcli.exe", r"Software\ExcelCLI\excelcli.exe", r"excelcli.exe"):
+                p = pr / rel
+                if p.is_file():
+                    return str(p)
+        elif cid == "portable_llm":
+            import hub_portable_llm as pllm
+            info = pllm.inspect_existing_local_llm_dir(pr)
+            if info.get("ok"):
+                return str(info.get("resolved_dir") or pr)
+        else:
+            rel = item.get("portable_rel")
+            if rel:
+                for p in (pr / "Software" / rel, pr / rel):
+                    if p.is_file():
+                        return str(p)
+            for alt in item.get("alt_portable_rels", []):
+                for p in (pr / "Software" / alt, pr / alt):
+                    if p.is_file():
+                        return str(p)
+    return ""
+
+
+def _find_on_system(cid: str, item: dict) -> str:
+    """Check if a shareable tool is already installed on the workstation PATH or standard install locations."""
+    if cid in _APP_ISOLATED_IDS or cid == "portable_llm":
+        return ""
+    if cid == "xampp":
+        for cand_root in (Path(r"C:\xampp"), Path(r"D:\xampp"), Path(r"C:\laragon"), Path(r"C:\wamp64")):
+            if cand_root.is_dir() and any(
+                (cand_root / r).is_file()
+                for r in (r"apache\bin\httpd.exe", r"php\php.exe", r"xampp-control.exe", r"laragon.exe", r"wampmanager.exe")
+            ):
+                return str(cand_root)
+        php_w = shutil.which("php")
+        if php_w:
+            pp = Path(php_w).resolve()
+            if pp.parent.name.lower() == "php" and (pp.parent.parent / "apache").is_dir():
+                return str(pp.parent.parent)
+            return str(pp)
+        httpd_w = shutil.which("httpd")
+        return str(Path(httpd_w).resolve()) if httpd_w else ""
+    if cid == "wp_cli":
+        wp_w = shutil.which("wp") or shutil.which("wp.bat")
+        if wp_w:
+            return str(Path(wp_w).resolve())
+        for cand in (Path(r"C:\xampp\wp-cli\wp.bat"), Path(r"C:\wp-cli\wp.bat")):
+            if cand.is_file():
+                return str(cand)
+        return ""
+    if cid == "git":
+        w = shutil.which("git")
+        if w:
+            return str(Path(w).resolve())
+        for cand in (Path(r"C:\Program Files\Git\cmd\git.exe"), Path(r"C:\Program Files (x86)\Git\cmd\git.exe")):
+            if cand.is_file():
+                return str(cand)
+        return ""
+    if cid == "github_cli":
+        w = shutil.which("gh")
+        if w:
+            return str(Path(w).resolve())
+        cand = Path(r"C:\Program Files\GitHub CLI\gh.exe")
+        return str(cand) if cand.is_file() else ""
+    if cid == "nodejs":
+        w = shutil.which("node")
+        if w:
+            return str(Path(w).resolve())
+        cand = Path(r"C:\Program Files\nodejs\node.exe")
+        return str(cand) if cand.is_file() else ""
+    if cid == "openssh":
+        for ep in item.get("extra_paths", []):
+            p = Path(os.path.expandvars(ep))
+            if p.is_file():
+                return str(p)
+        w = shutil.which("ssh")
+        return str(Path(w).resolve()) if w else ""
+    if cid == "excel_cli":
+        w = shutil.which("excelcli")
+        return str(Path(w).resolve()) if w else ""
+    return ""
+
+
+def _is_installed_in_software_dir(item: dict, target_dir: Path) -> bool:
+    """Return True if component is installed inside AI Primer Agent's own <target_dir>\\Software\\ (or <target_dir>\\LocalLLM)."""
+    root = Path(target_dir)
+    iid = str(item.get("id") or "")
+    if iid == "portable_llm":
+        import hub_portable_llm as pllm
+        return pllm.llama_server_exe(root).is_file()
+    if iid == "thonny":
+        return (root / "Software" / "Thonny" / "python.exe").is_file() or (root / "Thonny" / "python.exe").is_file()
+    rel = item.get("portable_rel")
+    if rel and (root / "Software" / rel).is_file():
+        return True
+    for alt in item.get("alt_portable_rels", []):
+        if (root / "Software" / alt).is_file():
+            return True
+    return False
+
+
+def detect_existing_software(
+    app_root: Path,
+    project_dir: str | Path | None = None,
+    *,
+    include_system: bool = True,
+) -> dict[str, dict]:
+    """Detect already-installed software across Portable (<Target>\\Software), Project Folder tools, and Workstation System."""
+    import hub_installer as inst
+
+    root = Path(app_root).resolve()
+    proj_roots: list[Path] = []
+    for cand_raw in (project_dir, root):
+        if cand_raw and str(cand_raw).strip():
+            try:
+                pr = Path(cand_raw).expanduser().resolve()
+                if pr.is_dir() and pr not in proj_roots:
+                    proj_roots.append(pr)
+                    if pr.parent.is_dir() and pr.parent != pr and pr.parent not in proj_roots:
+                        if (pr.parent / "xampp").is_dir() or (pr.parent / "LocalLLM").is_dir():
+                            proj_roots.append(pr.parent)
+            except OSError:
+                pass
+
+    out: dict[str, dict] = {}
+    for item in inst.CATALOG:
+        cid = str(item.get("id") or "").strip()
+        if not cid or cid not in SETUP_COMPONENT_ORDER:
+            continue
+        name = _SHORT_SW_NAMES.get(cid, str(item.get("name") or cid))
+        if cid != "openssh" and root.is_dir() and _is_installed_in_software_dir(item, root):
+            out[cid] = {"installed": True, "scope": "portable", "badge": "Installed", "path": str(root / ("LocalLLM" if cid == "portable_llm" else "Software")), "name": name}
+            continue
+        if proj_roots and cid not in _APP_ISOLATED_IDS:
+            p_hit = _find_in_project_roots(cid, item, proj_roots)
+            if p_hit:
+                out[cid] = {"installed": True, "scope": "project", "badge": "Found (Project)", "path": p_hit, "name": name}
+                continue
+        if include_system:
+            s_hit = _find_on_system(cid, item)
+            if s_hit:
+                out[cid] = {"installed": True, "scope": "system", "badge": "Found (System)", "path": s_hit, "name": name}
+                continue
+        out[cid] = {"installed": False, "scope": "missing", "badge": "Pending", "path": "", "name": name}
+    return out
+
+
+def build_install_confirmation_summary(
+    selected_ids: list[str] | tuple[str, ...],
+    existing_map: dict[str, dict],
+    *,
+    project_type: str = "IT Services",
+    project_dir: str | Path | None = None,
+    required_ids: list[str] | tuple[str, ...] | None = None,
+    update_available_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    """Build a clear pre-install confirmation summary: preserved existing tools, available updates & missing installs."""
+    existing_ids = {cid for cid, info in (existing_map or {}).items() if info.get("installed")}
+    upd_ids = {
+        str(c).strip() for c in (update_available_ids or ())
+        if str(c).strip() in existing_ids and (existing_map.get(str(c).strip()) or {}).get("scope") == "portable"
+    }
+    # Only genuinely missing selected items (+ portable items with available updates) enter the install plan
+    missing_selected = [cid for cid in (selected_ids or ()) if cid not in existing_ids]
+    plan = resolve_install_plan(list(missing_selected) + list(upd_ids), skip_ids=(existing_ids - upd_ids))
+    req_set = set(required_ids or ()) | set(selected_ids or ()) | set(plan)
+    reusing: list[dict] = []
+    to_install: list[dict] = []
+    to_update: list[dict] = []
+    for cid in SETUP_COMPONENT_ORDER:
+        info = (existing_map or {}).get(cid) or {"installed": False, "scope": "missing", "badge": "Pending", "path": "", "name": _SHORT_SW_NAMES.get(cid, cid)}
+        if cid in upd_ids and cid in plan:
+            to_update.append({"id": cid, "name": info["name"], "path": info.get("path", "")})
+        elif cid in plan and not info.get("installed"):
+            to_install.append({"id": cid, "name": info["name"]})
+        elif cid in req_set and info.get("installed"):
+            reusing.append({"id": cid, "name": info["name"], "scope": info["scope"], "path": info["path"], "badge": info["badge"]})
+
+    lines: list[str] = [f"Project Type: {project_type}"]
+    if project_dir:
+        lines.append(f"Target Project Folder: {project_dir}")
+    lines.append("")
+    if reusing:
+        lines.append("Already Installed — Preserved Untouched (will NOT be overwritten):")
+        for r in reusing:
+            p_note = f"  [{r['path']}]" if r.get("path") else ""
+            lines.append(f"  \u2713 {r['name']} ({r['badge']}){p_note}")
+        lines.append("")
+    if to_update:
+        lines.append("Updates Available (will update portable tools only):")
+        for u in to_update:
+            lines.append(f"  \u21bb {u['name']}")
+        lines.append("")
+    if to_install:
+        dest_note = f"into {project_dir}\\Software\\" if project_dir else "isolated inside AI Primer Agent"
+        lines.append(f"Missing Software to Install ({dest_note}):")
+        for it in to_install:
+            lines.append(f"  + {it['name']}")
+        lines.append("")
+    elif not to_update:
+        lines.append("All required software is already installed & up to date — only core config/templates will be staged.")
+        lines.append("")
+    lines.append("Existing files in your Target Project Folder (.clinerules, .gitignore, wp-config.php, configs, source code) will NOT be overwritten.")
+    return {
+        "plan": plan, "reusing": reusing, "to_install": to_install, "to_update": to_update, "conflicts": [],
+        "title": "Confirm First-Run Software Setup", "message": "\n".join(lines),
+    }
+
+
 
 
 def _copy_tree_non_destructive(src: Path, dst: Path, *, overwrite: bool = True) -> int:
@@ -318,17 +707,34 @@ def finalize_default_root_project(
     *,
     llm1_cfg: dict | None = None,
     api_key: str = "",
+    project_type: str = "IT Services",
+    project_dir: str | Path | None = None,
+    subcategories: list[str] | tuple[str, ...] | None = None,
+    custom_project_types: list[str] | tuple[str, ...] | None = None,
+    detected_tools: dict[str, object] | None = None,
 ) -> dict:
-    """Save optional LLM 1 and initialize <target_dir> itself as the default Project (ignoring runtime folders)."""
+    """Save optional LLM 1 and initialize the chosen Target Project Folder (defaulting to <target_dir>)."""
     import hub_llm_discovery as ldisc
+    import hub_projects as proj
 
     dst = Path(target_dir).resolve()
+    hi_ptype, norm_subs = proj.normalize_project_type_and_subcategories(project_type or "IT Services", subcategories)
+    eff_pdir = Path(project_dir).resolve() if (project_dir and str(project_dir).strip()) else dst
     saved_slot = None
     if llm1_cfg and str(llm1_cfg.get("model") or "").strip():
         saved_slot = ldisc.configure_primary_llm_slot(dst, llm1_cfg, api_key=api_key)
         log(f"  [PASS] Configured LLM 1: {saved_slot['name']} ({saved_slot['model']})")
-    pinfo = ldisc.initialize_default_root_project(dst, llm_slots=[saved_slot] if saved_slot else None)
-    log(f"  [PASS] Default Project ready at {dst} (Software/, Data/, LocalLLM/ auto-ignored).")
+    pinfo = ldisc.initialize_default_root_project(
+        dst,
+        llm_slots=[saved_slot] if saved_slot else None,
+        project_type=hi_ptype,
+        project_dir=eff_pdir,
+        subcategories=norm_subs,
+        custom_project_types=custom_project_types,
+        detected_tools=detected_tools,
+    )
+    ign_note = " (Software/, Data/, LocalLLM/ auto-ignored)" if eff_pdir == dst else ""
+    log(f"  [PASS] Initial {hi_ptype} Project ready at {eff_pdir}{ign_note}.")
     return {"llm1": saved_slot, "project": pinfo}
 
 
@@ -365,12 +771,21 @@ def run_setup_install(
     installer_fn: Callable[[dict, Path, Callable[[str], None]], bool] | None = None,
     on_item_state: Callable[[str, str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    project_dir: str | Path | None = None,
+    protect_existing: bool = True,
+    update_available_ids: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict:
-    """Execute full online portable installation in dependency order with resume & per-item fault isolation."""
+    """Execute portable installation in dependency order; NEVER overwrites already-installed software unless an update is available."""
     import hub_installer as inst
 
     dst = Path(target_dir).resolve()
-    plan = resolve_install_plan(selected_ids)
+    existing_map = detect_existing_software(dst, project_dir=project_dir, include_system=protect_existing) if protect_existing else {}
+    upd_ids = {
+        str(c).strip() for c in (update_available_ids or ())
+        if (existing_map.get(str(c).strip()) or {}).get("scope") == "portable"
+    }
+    skip_deps = {cid for cid, info in existing_map.items() if info.get("installed") and cid not in upd_ids}
+    plan = resolve_install_plan(selected_ids, skip_ids=skip_deps)
     by_id = {str(it["id"]): it for it in inst.CATALOG}
     do_install = installer_fn or (lambda item, root, cb: inst.install_item(item, "portable", root, cb))
 
@@ -389,11 +804,18 @@ def run_setup_install(
         item = by_id.get(cid)
         if not item:
             continue
-        if is_component_installed_portable(item, dst):
+        ex_info = existing_map.get(cid) or {}
+        if is_component_installed_portable(item, dst) and cid not in upd_ids:
             skipped.append(cid)
-            log(f"  [{idx}/{len(plan)}] {item['name']}: already installed (skipped).")
+            log(f"  [{idx}/{len(plan)}] {item['name']}: already installed & up to date (skipped).")
             if on_item_state:
                 on_item_state(cid, "Installed")
+            continue
+        if protect_existing and ex_info.get("installed") and cid not in upd_ids:
+            skipped.append(cid)
+            log(f"  [{idx}/{len(plan)}] {item['name']}: already configured ({ex_info.get('badge')}: {ex_info.get('path')}) — preserved untouched.")
+            if on_item_state:
+                on_item_state(cid, str(ex_info.get("badge") or "Installed"))
             continue
         if on_item_state:
             on_item_state(cid, "Downloading...")
@@ -451,9 +873,17 @@ SETUP_COMPLETE_IN_PLACE_RC = 100
 
 
 class SetupWizardApp(tk.Tk):
-    """Built-in First-Run Setup Wizard inside AI_Primer_Agent.exe (Core Components + Auto-Detect / Deploy LLM 1)."""
+    """Built-in First-Run Setup Wizard inside AI_Primer_Agent.exe (Project Type + Target Project Folder + Auto Software + LLM 1)."""
 
-    def __init__(self, *, initial_dir: str = "", start_hidden: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        initial_dir: str = "",
+        initial_project_type: str = "IT Services",
+        initial_project_dir: str = "",
+        detect_system_software: bool = True,
+        start_hidden: bool = False,
+    ) -> None:
         super().__init__()
         self._start_hidden = bool(start_hidden)
         self._closing = False
@@ -498,11 +928,35 @@ class SetupWizardApp(tk.Tk):
         except tk.TclError:
             pass
 
-        self.dir_var = tk.StringVar(value=initial_dir or str(default_install_dir()))
+        import hub_projects as _proj_init
+        eff_app_dir = initial_dir or str(default_install_dir())
+        self._custom_project_types: list[str] = []
+        try:
+            db_cand = Path(eff_app_dir) / "Data" / "hub.db"
+            if db_cand.is_file():
+                import hub_db as _hdb_init
+                self._custom_project_types = _hdb_init.get_custom_project_types(db_path=db_cand)
+        except Exception:
+            self._custom_project_types = []
+        hi_init, subs_init = _proj_init.normalize_project_type_and_subcategories(initial_project_type or "IT Services", [])
+        self._init_subcategories: list[str] = list(subs_init)
+        self._proj_subcat_vars: dict[str, tk.BooleanVar] = {}
+        self._existing_sw: dict[str, dict] = {}
+        self._detect_system_sw: bool = bool(detect_system_software)
+        self._step2_complete: bool = False
+        self._step2_configured_slot: dict | None = None
+        self._step2_configured_key: str = ""
+        self.project_type_var = tk.StringVar(value=hi_init)
+        # Single unified Target Project Folder: ALL software, Data\hub.db, and AI_Primer_Agent.exe install here (never into Downloads)
+        self.project_dir_var = tk.StringVar(value=initial_project_dir or eff_app_dir)
+        self.dir_var = self.project_dir_var
+        self.ptype_summary_var = tk.StringVar(value="")
         self.dir_tip_var = tk.StringVar(value="")
-        self.status_var = tk.StringVar(value="Step 1: Install Core Tools, then Step 2: Configure your primary AI model (LLM 1).")
+        self.status_var = tk.StringVar(value="Step 1: Choose Project Type & Target Project Folder, install required software, then configure LLM 1.")
         self._chk_vars: dict[str, tk.BooleanVar] = {}
+        self._chk_widgets: dict[str, ttk.Checkbutton] = {}
         self._state_lbls: dict[str, tk.Label] = {}
+        self._available_updates: set[str] = set()
 
         # Step 2 (LLM 1) state
         self.llm_mode_var = tk.StringVar(value="existing")
@@ -510,6 +964,10 @@ class SetupWizardApp(tk.Tk):
         self.custom_url_var = tk.StringVar(value="")
         self.existing_model_var = tk.StringVar(value="")
         self.llm_detect_status_var = tk.StringVar(value="Scanning localhost & LAN for running LLM servers...")
+        self.existing_local_llm_dir_var = tk.StringVar(value="")
+        self.existing_local_llm_model_var = tk.StringVar(value="")
+        self.existing_local_llm_info_var = tk.StringVar(value="Choose an existing LocalLLM folder (containing llama-server & .gguf models) to reuse without re-downloading.")
+        self._existing_local_llm_models: list[dict] = []
         self.hw_info_var = tk.StringVar(value="Detecting PC memory & GPU...")
         self.local_model_var = tk.StringVar(value="")
         self.hf_query_var = tk.StringVar(value="")
@@ -520,17 +978,21 @@ class SetupWizardApp(tk.Tk):
         self.llm_verify_var = tk.StringVar(value="")
 
         self._build_ui()
-        self.apply_preset("core")
+        self.apply_project_type(self.project_type_var.get(), subcategories=self._init_subcategories)
         self._refresh_installed_states()
         self._refresh_dir_tip()
         self._sync_llm_mode_ui()
-        self.dir_var.trace_add("write", lambda *_a: (self._refresh_installed_states(), self._refresh_dir_tip()))
+        self._sync_step_gating()
+        self.project_dir_var.trace_add("write", lambda *_a: (self._refresh_software_for_project_selection(), self._refresh_dir_tip(), self._sync_step_gating()))
+        for _s2v in (self.custom_url_var, self.existing_model_var, self.existing_local_llm_dir_var, self.existing_local_llm_model_var, self.local_model_var, self.cloud_prov_var, self.cloud_key_var, self.cloud_model_var):
+            _s2v.trace_add("write", lambda *_a: self._invalidate_step2())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._apply_fit_minsize()
         self._poll_job = self.after(100, self._poll_queue)
         if not self._start_hidden:
             self.after(150, self._start_llm_discovery)
             self.after(200, self._load_hardware_and_local_models)
+            self.after(450, self._start_portable_update_check)
 
     def _make_btn(self, parent, text: str, command, *, width: int = 16, state: str = "normal") -> tk.Button:
         return tk.Button(
@@ -548,41 +1010,62 @@ class SetupWizardApp(tk.Tk):
         ).pack(fill="x")
         tk.Label(
             hdr,
-            text="Downloads required open-source tools into this folder, configures your primary AI model (LLM 1), and sets this folder as your default Project.",
+            text="Choose your Project Type and Target Project Folder — required Core & 3rd-Party software is selected automatically, then configure your primary AI model (LLM 1).",
             bg=UI_HDR_BG, fg="#333333", font=("Segoe UI", 9), anchor="w",
         ).pack(fill="x", pady=(2, 0))
 
-        # Scrollable main container (sized cleanly to show all controls without scrolling on normal displays)
-        sc_wrap = ttk.Frame(self)
-        sc_wrap.pack(fill="both", expand=True, padx=10, pady=(2, 4))
-        cv = tk.Canvas(sc_wrap, bg=UI_BG, highlightthickness=0)
-        sb = ttk.Scrollbar(sc_wrap, orient="vertical", command=cv.yview)
-        body = ttk.Frame(cv)
-        self._scroll_cv = cv
+        # Direct main container (no unnecessary vertical scrollbar; sized cleanly to fit Step 1 + Step 2)
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=10, pady=(2, 4))
+        self._scroll_cv = None
         self._scroll_body = body
         self._hdr_frame = hdr
-        wid = cv.create_window((0, 0), window=body, anchor="nw")
-        cv.configure(yscrollcommand=sb.set)
-        cv.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        body.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all")))
-        cv.bind("<Configure>", lambda e: cv.itemconfigure(wid, width=e.width))
 
-        # Step 1: Folder & Core Components
-        s1 = ttk.LabelFrame(body, text="  Step 1 — Portable Folder & Core Components  ", style="SetupStep.TLabelframe", padding=(8, 6))
+        # Step 1: Project Type -> Target Project Folder -> Auto-Selected Core & 3rd-Party Software
+        s1 = ttk.LabelFrame(body, text="  Step 1 — Project Type, Target Project Folder & Required Software  ", style="SetupStep.TLabelframe", padding=(8, 6))
         s1.pack(fill="x", pady=(0, 8))
         top = ttk.Frame(s1)
         top.pack(fill="x", pady=(0, 2))
         top.columnconfigure(1, weight=1)
-        ttk.Label(top, text="App & Default Project Folder:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 8))
-        ttk.Entry(top, textvariable=self.dir_var).grid(row=0, column=1, sticky="ew", padx=(0, 6))
-        self._make_btn(top, "Browse...", self._browse_dir, width=10).grid(row=0, column=2, sticky="e")
+
+        import hub_projects as _proj_ui
+        ttk.Label(top, text="1. Project Type *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        pt_row = ttk.Frame(top)
+        pt_row.grid(row=0, column=1, columnspan=2, sticky="ew", pady=2)
+        pt_vals = list_setup_project_types(self._custom_project_types)
+        if self.project_type_var.get().strip() and self.project_type_var.get().strip() not in pt_vals:
+            pt_vals.append(self.project_type_var.get().strip())
+        self.project_type_cb = ttk.Combobox(
+            pt_row, textvariable=self.project_type_var, values=pt_vals, state="readonly",
+        )
+        self.project_type_cb.pack(side="left", fill="x", expand=True)
+        self.project_type_cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_project_type())
+        self.proj_add_type_btn = tk.Button(
+            pt_row, text="+", command=self._add_custom_project_type,
+            font=("Segoe UI", 9, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_BG, fg=BTN_FG, activebackground=BTN_ACT, width=3,
+        )
+        self.proj_add_type_btn.pack(side="right", padx=(4, 0))
+
+        ttk.Label(top, text="Project Focus Areas:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="nw", padx=(0, 8), pady=(4, 2))
+        self._proj_subcats_frame = ttk.Frame(top)
+        self._proj_subcats_frame.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(2, 2))
+        for _ci in range(3):
+            self._proj_subcats_frame.columnconfigure(_ci, weight=1)
+
+        ttk.Label(top, text="2. Target Project Folder *:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 8), pady=2)
+        self.project_dir_ent = ttk.Entry(top, textvariable=self.project_dir_var)
+        self.project_dir_ent.grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=2)
+        self._make_btn(top, "Browse...", self._browse_project_dir, width=10).grid(row=2, column=2, sticky="e", pady=2)
+        self._s1_top_frame = top
+
+        tk.Label(s1, textvariable=self.ptype_summary_var, bg=UI_BG, fg="#1d4ed8", font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(2, 1))
         tk.Label(s1, textvariable=self.dir_tip_var, bg=UI_BG, fg="#b45309", font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
 
         pbar = ttk.Frame(s1)
         pbar.pack(fill="x", pady=(0, 4))
-        ttk.Label(pbar, text="Presets:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._make_btn(pbar, "Core Tools (Recommended)", lambda: self.apply_preset("core"), width=24).pack(side="left", padx=(0, 6))
+        ttk.Label(pbar, text="Quick Selection:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._make_btn(pbar, "Auto for Project Type", lambda: self.apply_project_type(), width=22).pack(side="left", padx=(0, 6))
         self._make_btn(pbar, "Core + LocalLLM", lambda: self.apply_preset("recommended"), width=18).pack(side="left", padx=(0, 6))
         self._make_btn(pbar, "Full Stack (All)", lambda: self.apply_preset("full"), width=15).pack(side="left")
 
@@ -597,88 +1080,100 @@ class SetupWizardApp(tk.Tk):
             for row_i, (cid, label, sz_hint) in enumerate(sorted(items, key=lambda x: x[1].lower())):
                 var = tk.BooleanVar(value=False)
                 self._chk_vars[cid] = var
-                ttk.Checkbutton(lf, text=f"{label} ({sz_hint})", variable=var).grid(row=row_i, column=0, sticky="w", pady=1)
-                slbl = tk.Label(lf, text="Pending", bg=UI_BG, fg="#555555", font=("Segoe UI", 8, "bold"), width=12, anchor="e")
+                chk = ttk.Checkbutton(lf, text=f"{label} ({sz_hint})", variable=var, command=self._refresh_installed_states)
+                chk.grid(row=row_i, column=0, sticky="w", pady=1)
+                self._chk_widgets[cid] = chk
+                slbl = tk.Label(lf, text="Pending", bg=UI_BG, fg="#555555", font=("Segoe UI", 8, "bold"), width=15, anchor="e")
                 slbl.grid(row=row_i, column=1, sticky="e", padx=(4, 2))
                 self._state_lbls[cid] = slbl
 
         s1_act = ttk.Frame(s1)
         s1_act.pack(fill="x", pady=(6, 0))
-        self.install_btn = self._make_btn(s1_act, "1. Install / Update Core Tools", self._start_install, width=26)
+        self.install_btn = self._make_btn(s1_act, "1. Install / Update Software", self._start_install, width=26)
         self.install_btn.pack(side="left", padx=(0, 6))
         self.cancel_btn = self._make_btn(s1_act, "Cancel", self._cancel_install, width=10, state="disabled")
         self.cancel_btn.pack(side="left")
 
-        # Step 2: Required Primary AI Model (LLM 1)
-        s2 = ttk.LabelFrame(body, text="  Step 2 — Configure Primary AI Model (LLM 1 — Required)  ", style="SetupStep.TLabelframe", padding=(8, 6))
-        s2.pack(fill="x", pady=(0, 6))
+        # Step 2: Rationalised Primary AI Model (LLM 1) — locked until Step 1 completes
+        s2 = ttk.LabelFrame(body, text="  Step 2 — Configure Primary AI Model (Complete Step 1 first)  ", style="SetupStep.TLabelframe", padding=(8, 6))
+        s2.pack(fill="x", pady=(0, 4))
+        self._step2_frame = s2
         mrow = ttk.Frame(s2)
         mrow.pack(fill="x", pady=(0, 4))
-        ttk.Radiobutton(mrow, text="Existing Localhost / LAN Server", variable=self.llm_mode_var, value="existing", command=self._sync_llm_mode_ui).pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(mrow, text="Deploy LocalLLM & Download Model", variable=self.llm_mode_var, value="local_llm", command=self._sync_llm_mode_ui).pack(side="left", padx=(0, 10))
-        ttk.Radiobutton(mrow, text="Cloud AI Provider (API Key)", variable=self.llm_mode_var, value="cloud", command=self._sync_llm_mode_ui).pack(side="left")
+        self._llm_mode_row = mrow
+        ttk.Radiobutton(mrow, text="Localhost / LAN Server", variable=self.llm_mode_var, value="existing", command=self._on_llm_mode_changed).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="Use Existing LocalLLM", variable=self.llm_mode_var, value="existing_local_llm", command=self._on_use_existing_local_llm_radio).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="Deploy LocalLLM & Download", variable=self.llm_mode_var, value="local_llm", command=self._on_llm_mode_changed).pack(side="left", padx=(0, 10))
+        ttk.Radiobutton(mrow, text="Cloud AI (API Key)", variable=self.llm_mode_var, value="cloud", command=self._on_llm_mode_changed).pack(side="left")
 
-        # 2a. Existing Localhost / LAN pane
+        # 2a. Localhost / LAN Server (compact 2 rows: editable Server URL combobox + Model)
         self._llm_existing_f = ttk.Frame(s2)
         self._llm_existing_f.columnconfigure(1, weight=1)
-        det_r = ttk.Frame(self._llm_existing_f)
-        det_r.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
-        tk.Label(det_r, textvariable=self.llm_detect_status_var, bg=UI_BG, fg="#1d4ed8", font=("Segoe UI", 8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
-        self._make_btn(det_r, "Rescan Local / LAN", self._start_llm_discovery, width=18).pack(side="right")
-        ttk.Label(self._llm_existing_f, text="Detected Server:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
-        self.det_srv_cb = ttk.Combobox(self._llm_existing_f, textvariable=self.det_srv_var, values=[], state="readonly")
-        self.det_srv_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+        ttk.Label(self._llm_existing_f, text="Server URL *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.det_srv_cb = ttk.Combobox(self._llm_existing_f, textvariable=self.custom_url_var, values=[])
+        self.det_srv_cb.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=2)
         self.det_srv_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_detected_server_selected())
-        ttk.Label(self._llm_existing_f, text="Or Server URL:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
-        ttk.Entry(self._llm_existing_f, textvariable=self.custom_url_var).grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=2)
-        self._make_btn(self._llm_existing_f, "Test & Load Models", self._test_custom_endpoint, width=18).grid(row=2, column=2, sticky="e", pady=2)
-        ttk.Label(self._llm_existing_f, text="Model Name *:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
+        self._make_btn(self._llm_existing_f, "Scan / Test", self._scan_or_test_endpoint, width=13).grid(row=0, column=2, sticky="e", pady=2)
+        ttk.Label(self._llm_existing_f, text="Model Name *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
         self.existing_model_cb = ttk.Combobox(self._llm_existing_f, textvariable=self.existing_model_var, values=[])
-        self.existing_model_cb.grid(row=3, column=1, columnspan=2, sticky="ew", pady=2)
+        self.existing_model_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
 
-        # 2b. Deploy LocalLLM & Download Model pane (live hardware-matched recommendations + full user choice)
+        # 2b. Use Existing LocalLLM Folder (compact 2 rows: Folder picker + Model)
+        self._llm_existing_local_f = ttk.Frame(s2)
+        self._llm_existing_local_f.columnconfigure(1, weight=1)
+        ttk.Label(self._llm_existing_local_f, text="LocalLLM Folder *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_existing_local_f, textvariable=self.existing_local_llm_dir_var).grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=2)
+        self.browse_existing_local_llm_btn = self._make_btn(
+            self._llm_existing_local_f, "Browse Folder...", self._browse_existing_local_llm_dir, width=15,
+        )
+        self.browse_existing_local_llm_btn.grid(row=0, column=2, sticky="e", pady=2)
+        ttk.Label(self._llm_existing_local_f, text="Model Name *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.existing_local_llm_model_cb = ttk.Combobox(
+            self._llm_existing_local_f, textvariable=self.existing_local_llm_model_var, values=[], state="readonly",
+        )
+        self.existing_local_llm_model_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+
+        # 2c. Deploy LocalLLM & Download (compact 2 rows: Hardware-matched Model + unified HF Search / .gguf picker)
         self._llm_local_f = ttk.Frame(s2)
         self._llm_local_f.columnconfigure(1, weight=1)
         self._detected_hw: dict = {}
-        hw_row = ttk.Frame(self._llm_local_f)
-        hw_row.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
-        tk.Label(hw_row, textvariable=self.hw_info_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
-        self._make_btn(hw_row, "\u21bb Refresh Live", self._load_hardware_and_local_models, width=14).pack(side="right")
-        ttk.Label(self._llm_local_f, text="Recommended Model:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Label(self._llm_local_f, text="Model:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
         self.local_model_cb = ttk.Combobox(self._llm_local_f, textvariable=self.local_model_var, values=[], state="readonly")
-        self.local_model_cb.grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
-        ttk.Label(self._llm_local_f, text="Search Hugging Face:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
-        ttk.Entry(self._llm_local_f, textvariable=self.hf_query_var).grid(row=2, column=1, sticky="ew", padx=(0, 6), pady=2)
-        self._make_btn(self._llm_local_f, "Search HF", self._search_hf_models, width=14).grid(row=2, column=2, sticky="e", pady=2)
-        ttk.Label(self._llm_local_f, text="Or URL / Local .gguf:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
-        ttk.Entry(self._llm_local_f, textvariable=self.custom_gguf_url_var).grid(row=3, column=1, sticky="ew", padx=(0, 6), pady=2)
+        self.local_model_cb.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=2)
+        self._make_btn(self._llm_local_f, "\u21bb Refresh", self._load_hardware_and_local_models, width=12).grid(row=0, column=2, sticky="e", pady=2)
+        ttk.Label(self._llm_local_f, text="HF Search / .gguf:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_local_f, textvariable=self.custom_gguf_url_var).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=2)
         act_row = ttk.Frame(self._llm_local_f)
-        act_row.grid(row=3, column=2, sticky="e", pady=2)
-        self.browse_gguf_btn = self._make_btn(act_row, "Browse Local...", self._browse_local_gguf, width=13)
-        self.browse_gguf_btn.pack(side="left", padx=(0, 4))
-        self.deploy_local_btn = self._make_btn(act_row, "Deploy LocalLLM & Download", self._deploy_local_llm_and_model, width=24)
-        self.deploy_local_btn.pack(side="left")
+        act_row.grid(row=1, column=2, sticky="e", pady=2)
+        self._local_act_row = act_row
+        self._make_btn(act_row, "Search HF", self._search_hf_models, width=10).pack(side="left", padx=(0, 4))
+        self.browse_gguf_btn = self._make_btn(act_row, "Browse .gguf...", self._browse_local_gguf, width=13)
+        self.browse_gguf_btn.pack(side="left")
 
-        # 2c. Cloud AI Provider pane
+        # 2d. Cloud AI Provider (compact 2 rows: Provider + Model side-by-side, API Key below)
         self._llm_cloud_f = ttk.Frame(s2)
         self._llm_cloud_f.columnconfigure(1, weight=1)
-        ttk.Label(self._llm_cloud_f, text="Cloud Provider:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        self._llm_cloud_f.columnconfigure(3, weight=1)
+        ttk.Label(self._llm_cloud_f, text="Provider:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
         cp_cb = ttk.Combobox(self._llm_cloud_f, textvariable=self.cloud_prov_var, values=list(_CLOUD_PROVIDERS.keys()), state="readonly")
-        cp_cb.grid(row=0, column=1, sticky="ew", pady=2)
+        cp_cb.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=2)
         cp_cb.bind("<<ComboboxSelected>>", lambda _e: self.cloud_model_var.set(_CLOUD_PROVIDERS.get(self.cloud_prov_var.get(), ("openai", "", ""))[2]))
+        ttk.Label(self._llm_cloud_f, text="Model *:", font=("Segoe UI", 9, "bold")).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(self._llm_cloud_f, textvariable=self.cloud_model_var).grid(row=0, column=3, sticky="ew", pady=2)
         ttk.Label(self._llm_cloud_f, text="API Key (DPAPI) *:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
-        ttk.Entry(self._llm_cloud_f, textvariable=self.cloud_key_var, show="*").grid(row=1, column=1, sticky="ew", pady=2)
-        ttk.Label(self._llm_cloud_f, text="Model Name *:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=(0, 6), pady=2)
-        ttk.Entry(self._llm_cloud_f, textvariable=self.cloud_model_var).grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Entry(self._llm_cloud_f, textvariable=self.cloud_key_var, show="*").grid(row=1, column=1, columnspan=3, sticky="ew", pady=2)
 
-        tk.Label(s2, textvariable=self.llm_verify_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x", pady=(4, 0))
-        tk.Label(
-            s2,
-            text="Tip: You can add LLM 2, LLM 3, and additional models anytime later from the main Console.",
-            bg=UI_BG, fg="#555555", font=("Segoe UI", 8), anchor="w",
-        ).pack(fill="x")
+        # Unified Step 2 action bar (dedicated Configure / Deploy button + live status)
+        s2_act = ttk.Frame(s2)
+        s2_act.pack(fill="x", pady=(6, 0))
+        self._step2_act_bar = s2_act
+        self.step2_apply_btn = self._make_btn(s2_act, "2. Configure / Deploy AI Model", self._apply_step2_llm, width=28, state="disabled")
+        self.step2_apply_btn.pack(side="left", padx=(0, 10))
+        self.deploy_local_btn = self.step2_apply_btn
+        self.llm_verify_lbl = tk.Label(s2_act, textvariable=self.llm_verify_var, bg=UI_BG, fg="#1e7a46", font=("Segoe UI", 8, "bold"), anchor="w")
+        self.llm_verify_lbl.pack(side="left", fill="x", expand=True)
 
-        # Progress + log
+        # Progress + compact log
         self._prog_f = ttk.Frame(self)
         self._prog_f.pack(fill="x", padx=10, pady=(0, 4))
         self.progress = ttk.Progressbar(self._prog_f, mode="determinate", maximum=100)
@@ -686,7 +1181,7 @@ class SetupWizardApp(tk.Tk):
         ttk.Label(self._prog_f, textvariable=self.status_var, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 0))
 
         self.log_box = scrolledtext.ScrolledText(
-            self, height=7, bg=UI_CARD_BG, fg="#000000", font=("Consolas", 8), state="disabled", wrap="word",
+            self, height=5, bg=UI_CARD_BG, fg="#000000", font=("Consolas", 8), state="disabled", wrap="word",
         )
         self.log_box.pack(fill="x", padx=10, pady=(0, 4))
 
@@ -699,7 +1194,7 @@ class SetupWizardApp(tk.Tk):
 
         self._btns_f = ttk.Frame(self)
         self._btns_f.pack(fill="x", padx=10, pady=(0, 8))
-        self.launch_btn = self._make_btn(self._btns_f, "Save LLM 1 & Launch AI Primer Agent", self._save_and_launch, width=32)
+        self.launch_btn = self._make_btn(self._btns_f, "Launch AI Primer Agent", self._save_and_launch, width=26, state="disabled")
         self.launch_btn.pack(side="left")
         self._make_btn(self._btns_f, "Close", self._on_close, width=10).pack(side="right")
 
@@ -709,7 +1204,7 @@ class SetupWizardApp(tk.Tk):
         max_body_w = self._scroll_body.winfo_reqwidth()
         max_body_h = self._scroll_body.winfo_reqheight()
         orig_mode = self.llm_mode_var.get()
-        for m in ("existing", "local_llm", "cloud"):
+        for m in ("existing", "existing_local_llm", "local_llm", "cloud"):
             self.llm_mode_var.set(m)
             self._sync_llm_mode_ui()
             self.update_idletasks()
@@ -736,28 +1231,231 @@ class SetupWizardApp(tk.Tk):
             scr_w, scr_h = 1880, 1010
         fit_w = min(needed_w, scr_w)
         fit_h = min(needed_h, scr_h)
-        self._scroll_cv.configure(height=min(max_body_h + 8, max(260, fit_h - chrome_h)))
+        if getattr(self, "_scroll_cv", None) is not None:
+            self._scroll_cv.configure(height=min(max_body_h + 8, max(260, fit_h - chrome_h)))
         self._fit_minsize = (fit_w, fit_h)
         self.minsize(fit_w, fit_h)
         self.geometry(f"{fit_w}x{fit_h}")
 
+    def _is_step1_complete(self) -> bool:
+        """Return True once all required Step 1 core runtimes (Python/Thonny, Node.js, Cline) are present."""
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir()))
+        pdir = self.project_dir_var.get().strip() or str(tdir)
+        ex = detect_existing_software(tdir, project_dir=pdir, include_system=self._detect_system_sw)
+        self._existing_sw = ex
+        return all(bool((ex.get(cid) or {}).get("installed")) for cid in ("thonny", "nodejs", "cline"))
+
+    def _invalidate_step2(self) -> None:
+        if getattr(self, "_step2_complete", False):
+            self._step2_complete = False
+            self._step2_configured_slot = None
+            self._step2_configured_key = ""
+            self._sync_step_gating()
+
+    def _set_subtree_enabled(self, parent: tk.Misc, enabled: bool) -> None:
+        for ch in parent.winfo_children():
+            cls = ch.winfo_class()
+            if cls in ("TFrame", "Frame", "TLabelframe", "Labelframe"):
+                self._set_subtree_enabled(ch, enabled)
+                continue
+            if cls in ("TLabel", "Label"):
+                continue
+            try:
+                if cls == "TCombobox":
+                    ro = ch in (
+                        getattr(self, "existing_local_llm_model_cb", None),
+                        getattr(self, "local_model_cb", None),
+                    ) or (str(ch.cget("textvariable")) == str(self.cloud_prov_var))
+                    ch.configure(state=("readonly" if (enabled and ro) else ("normal" if enabled else "disabled")))
+                else:
+                    ch.configure(state=("normal" if enabled else "disabled"))
+            except tk.TclError:
+                pass
+
+    def _sync_step_gating(self) -> None:
+        """Enforce progressive wizard flow: Step 2 unlocks only after Step 1; Launch unlocks only after Step 1 + Step 2."""
+        if not hasattr(self, "_step2_frame"):
+            return
+        s1_done = self._is_step1_complete()
+        s2_done = bool(s1_done and self._step2_complete)
+        try:
+            self._step2_frame.configure(
+                text=(
+                    "  Step 2 — Configure Primary AI Model (LLM 1 — Ready \u2713)  " if s2_done
+                    else ("  Step 2 — Configure Primary AI Model (LLM 1)  " if s1_done
+                          else "  Step 2 — Configure Primary AI Model (Complete Step 1 first)  ")
+                ),
+            )
+            self._set_subtree_enabled(self._step2_frame, s1_done and (not self._busy))
+            if not s1_done:
+                self.llm_verify_var.set("Complete Step 1 first to unlock AI model configuration.")
+            elif not self._step2_complete and self.llm_verify_var.get().startswith("Complete Step 1"):
+                self.llm_verify_var.set("Configure your AI model and click '2. Configure / Deploy AI Model'.")
+            if hasattr(self, "launch_btn"):
+                self.launch_btn.configure(state=("normal" if (s1_done and s2_done and not self._busy) else "disabled"))
+        except tk.TclError:
+            pass
+
     def _refresh_dir_tip(self) -> None:
-        raw = self.dir_var.get().strip()
+        raw = self.project_dir_var.get().strip()
         if raw and is_downloads_or_temp_dir(Path(raw)):
-            self.dir_tip_var.set("Tip: You are running from Downloads / Desktop / Temp. You can stay here or click Browse to pick a dedicated folder.")
+            self.dir_tip_var.set("Tip: Target Project Folder is inside Downloads / Desktop / Temp — click Browse... to choose your Project Folder (AI_Primer_Agent.exe and all required tools will be installed there).")
         else:
             self.dir_tip_var.set("")
 
+    def _on_llm_mode_changed(self) -> None:
+        self._invalidate_step2()
+        self._sync_llm_mode_ui()
+
+    def _scan_or_test_endpoint(self) -> None:
+        url = self.custom_url_var.get().strip()
+        if url and ("http://" in url.lower() or "https://" in url.lower() or ":" in url):
+            self._test_custom_endpoint()
+        else:
+            self._start_llm_discovery()
+
+    def _apply_step2_llm(self) -> bool:
+        """Execute Step 2: deploy/validate/save LLM 1 and unlock 'Launch AI Primer Agent' on success."""
+        if self._busy:
+            return False
+        if not self._is_step1_complete():
+            if not self._start_hidden:
+                messagebox.showwarning("Step 1 Required", "Complete Step 1 (Install / Update Software) before configuring Step 2.", parent=self)
+            return False
+        mode = self.llm_mode_var.get()
+        if mode == "local_llm":
+            self._deploy_local_llm_and_model()
+            return True
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+        ptype = self.project_type_var.get().strip() or "IT Services"
+        pdir_raw = self.project_dir_var.get().strip() or str(tdir)
+        slot_cfg, api_key, err = self.build_llm1_config()
+        if err or not slot_cfg:
+            if not self._start_hidden:
+                messagebox.showwarning("LLM 1 Required", err or "Complete the required AI Model fields.", parent=self)
+            self.llm_verify_var.set(err or "Complete the required AI Model fields.")
+            return False
+        detected_paths = {
+            cid: {"scope": info["scope"], "path": info["path"]}
+            for cid, info in self._existing_sw.items()
+            if info.get("installed") and info.get("scope") in ("project", "system") and info.get("path")
+        }
+        try:
+            stage_core_suite_files(tdir, self._append_log)
+            finalize_default_root_project(
+                tdir,
+                self._append_log,
+                llm1_cfg=slot_cfg,
+                api_key=api_key,
+                project_type=ptype,
+                project_dir=pdir_raw,
+                subcategories=self.get_selected_subcategories(),
+                custom_project_types=self._custom_project_types,
+                detected_tools=detected_paths or None,
+            )
+            finalize_portable_mcp_wiring(tdir, self._append_log)
+        except Exception as ex:
+            if not self._start_hidden:
+                messagebox.showerror("Step 2 Error", f"Could not configure AI Model:\n\n{ex}", parent=self)
+            self.llm_verify_var.set(f"Error: {ex}")
+            return False
+        self._step2_configured_slot = dict(slot_cfg)
+        self._step2_configured_key = str(api_key or "")
+        self._step2_complete = True
+        self.llm_verify_var.set(f"\u2713 Ready: {slot_cfg['name']} ({slot_cfg['model']}) — click Launch AI Primer Agent.")
+        self.status_var.set("Step 1 & Step 2 complete — ready to launch AI Primer Agent.")
+        self.progress.configure(value=100)
+        self._sync_step_gating()
+        return True
+
+    def _on_use_existing_local_llm_radio(self) -> None:
+        self._invalidate_step2()
+        self._sync_llm_mode_ui()
+        if (not self._start_hidden) and (not self.existing_local_llm_dir_var.get().strip()):
+            self.after(20, self._browse_existing_local_llm_dir)
+
+    def _browse_existing_local_llm_dir(self) -> None:
+        picked = filedialog.askdirectory(
+            parent=self,
+            title="Select Existing LocalLLM Server Folder",
+            initialdir=self.existing_local_llm_dir_var.get().strip() or self.dir_var.get().strip() or None,
+        )
+        if not picked:
+            return
+        res = self.apply_existing_local_llm_folder(picked)
+        if not res.get("ok"):
+            messagebox.showwarning("Existing LocalLLM Not Found", str(res.get("detail") or "Invalid LocalLLM folder."), parent=self)
+
+    def apply_existing_local_llm_folder(self, folder: str | Path) -> dict:
+        """Validate & configure the application to use a user-selected existing LocalLLM directory."""
+        import hub_portable_llm as pllm
+
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+        res = pllm.configure_existing_local_llm_dir(tdir, folder)
+        if not res.get("ok"):
+            self.existing_local_llm_info_var.set(str(res.get("detail") or "Could not locate llama-server in selected folder."))
+            return res
+        self.llm_mode_var.set("existing_local_llm")
+        self._sync_llm_mode_ui()
+        self.existing_local_llm_dir_var.set(str(res["local_llm_dir"]))
+        models = list(res.get("models") or [])
+        self._existing_local_llm_models = models
+        aliases = [str(m.get("alias") or Path(str(m.get("filename") or "")).stem) for m in models]
+        self.existing_local_llm_model_cb.configure(values=aliases)
+        act_alias = str(res.get("active_alias") or (aliases[0] if aliases else ""))
+        self.existing_local_llm_model_var.set(act_alias)
+        if "portable_llm" in self._chk_vars:
+            self._chk_vars["portable_llm"].set(False)
+        self._refresh_installed_states()
+        info_txt = str(res.get("detail") or f"Using existing LocalLLM at {res['local_llm_dir']}")
+        self.existing_local_llm_info_var.set(info_txt)
+        self.llm_verify_var.set(f"Ready: {info_txt} (Port :{res.get('port', pllm.DEFAULT_PORT)})")
+        return res
+
     def _sync_llm_mode_ui(self) -> None:
         mode = self.llm_mode_var.get()
-        for f in (self._llm_existing_f, self._llm_local_f, self._llm_cloud_f):
+        for f in (self._llm_existing_f, self._llm_existing_local_f, self._llm_local_f, self._llm_cloud_f):
             f.pack_forget()
-        if mode == "local_llm":
-            self._llm_local_f.pack(fill="x", pady=(2, 2))
+        act_anchor = getattr(self, "_step2_act_bar", None)
+        pack_kw = {"fill": "x", "pady": (2, 2)}
+        if act_anchor is not None and act_anchor.winfo_manager():
+            pack_kw["before"] = act_anchor
+        if mode == "existing_local_llm":
+            self._llm_existing_local_f.pack(**pack_kw)
+        elif mode == "local_llm":
+            self._llm_local_f.pack(**pack_kw)
+            if "portable_llm" in self._chk_vars and not (self._existing_sw.get("portable_llm") or {}).get("installed"):
+                self._chk_vars["portable_llm"].set(True)
+                self.ptype_summary_var.set(
+                    describe_project_type_requirements(
+                        self.project_type_var.get(),
+                        subcategories=self.get_selected_subcategories(),
+                        include_local_llm=True,
+                    )
+                )
         elif mode == "cloud":
-            self._llm_cloud_f.pack(fill="x", pady=(2, 2))
+            self._llm_cloud_f.pack(**pack_kw)
         else:
-            self._llm_existing_f.pack(fill="x", pady=(2, 2))
+            self._llm_existing_f.pack(**pack_kw)
+        if hasattr(self, "_step2_frame"):
+            self._sync_step_gating()
+
+    def _start_portable_update_check(self) -> None:
+        """Quietly check if any already-installed portable tools have upstream updates available."""
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir()))
+        if not (tdir / "Software").is_dir():
+            return
+
+        def _chk():
+            try:
+                import hub_installer as inst
+                res = inst.check_updates(tdir, force=False)
+                upds = {cid for cid, info in (res or {}).items() if isinstance(info, dict) and info.get("has_update")}
+            except Exception:
+                upds = set()
+            self._q.put(("updates_checked", upds))
+
+        threading.Thread(target=_chk, daemon=True).start()
 
     def _start_llm_discovery(self) -> None:
         self.llm_detect_status_var.set("Scanning localhost & LAN for running LLM servers...")
@@ -773,8 +1471,8 @@ class SetupWizardApp(tk.Tk):
         threading.Thread(target=_scan, daemon=True).start()
 
     def _on_detected_server_selected(self) -> None:
-        sel = self.det_srv_var.get().strip()
-        srv = next((s for s in self._detected_servers if f"{s['name']} — {s['base_url']}" == sel), None)
+        sel = self.custom_url_var.get().strip()
+        srv = next((s for s in self._detected_servers if sel in (f"{s['name']} — {s['base_url']}", s["base_url"])), None)
         if not srv:
             return
         self.custom_url_var.set(srv["base_url"])
@@ -782,7 +1480,7 @@ class SetupWizardApp(tk.Tk):
         self.existing_model_cb.configure(values=models)
         if models:
             self.existing_model_var.set(models[0])
-            self.llm_verify_var.set(f"Ready: {srv['name']} ({len(models)} model(s) available).")
+            self.llm_verify_var.set(f"Detected {srv['name']} ({len(models)} model(s)) — click '2. Configure / Deploy AI Model'.")
         else:
             self.llm_verify_var.set(f"Server detected at {srv['base_url']} — enter or select a model name.")
 
@@ -830,9 +1528,9 @@ class SetupWizardApp(tk.Tk):
         threading.Thread(target=_hw, daemon=True).start()
 
     def _search_hf_models(self) -> None:
-        q = self.hf_query_var.get().strip()
+        q = (self.custom_gguf_url_var.get().strip() or self.hf_query_var.get().strip())
         if not q:
-            self.llm_verify_var.set("Enter any Hugging Face search term or 'owner/repo' (e.g. gemma-4, devstral, or unsloth/Qwen3.8-27B-GGUF).")
+            self.llm_verify_var.set("Enter a Hugging Face search term or 'owner/repo' (e.g. gemma-4, qwen3) in HF Search / .gguf.")
             return
         self.llm_verify_var.set(f"Searching Hugging Face for '{q}' GGUF models...")
 
@@ -930,6 +1628,19 @@ class SetupWizardApp(tk.Tk):
                 "name": f"{'Local' if is_loc else f'LAN ({host})'} LLM (:{port})",
                 "tier": tier, "provider": "openai", "base_url": norm, "model": mdl,
             }, "", ""
+        if mode == "existing_local_llm":
+            tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+            folder = self.existing_local_llm_dir_var.get().strip()
+            if not folder:
+                return None, "", "Click 'Select LocalLLM Folder...' to choose where your existing LocalLLM server is located."
+            import hub_portable_llm as pllm
+            pref_m = self.existing_local_llm_model_var.get().strip()
+            cfg_res = pllm.configure_existing_local_llm_dir(tdir, folder, preferred_model=pref_m)
+            if not cfg_res.get("ok"):
+                return None, "", str(cfg_res.get("detail") or "Selected folder does not contain a valid LocalLLM server.")
+            if not cfg_res.get("slot1_cfg"):
+                return None, "", "No .gguf models were found in the selected LocalLLM folder. Add a .gguf model or use 'Deploy LocalLLM & Download Model'."
+            return dict(cfg_res["slot1_cfg"]), "", ""
         if mode == "local_llm":
             tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
             import hub_portable_llm as pllm
@@ -939,9 +1650,11 @@ class SetupWizardApp(tk.Tk):
             if not fname or not (pllm.models_dir(tdir) / fname).is_file():
                 return None, "", "Click 'Deploy LocalLLM & Download' first so a local GGUF model is ready for LLM 1."
             stem = Path(fname).stem
+            man = pllm.load_manifest(tdir)
+            lport = int(man.get("port") or pllm.DEFAULT_PORT)
             return {
-                "name": "Local llama.cpp (:8080)",
-                "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": stem,
+                "name": f"LocalLLM (llama-server :{lport})",
+                "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{lport}/v1", "model": stem,
             }, "", ""
         # Cloud mode
         prov_lbl = self.cloud_prov_var.get().strip() or "Google Gemini"
@@ -957,34 +1670,163 @@ class SetupWizardApp(tk.Tk):
             "tier": "Cloud", "provider": prov_id, "base_url": base_u, "model": mdl, "context_window": 1000000,
         }, key, ""
 
+    def get_selected_subcategories(self) -> list[str]:
+        return [name for name, v in self._proj_subcat_vars.items() if bool(v.get())]
+
+    def _render_project_subcategories(self, selected: list[str] | tuple[str, ...] | None = None) -> None:
+        """Render Project Explorer's 3-column Project Focus Areas checkboxes for the active Project Type."""
+        import hub_projects as proj
+
+        if not hasattr(self, "_proj_subcats_frame") or not self._proj_subcats_frame.winfo_exists():
+            return
+        hi_pt = self.project_type_var.get().strip() or "IT Services"
+        is_all = (hi_pt.lower() == ALL_SERVICES_PROJECT_TYPE.lower())
+        opts = list(proj.HIGH_LEVEL_PROJECT_TYPES) if is_all else proj.list_subcategories_for_type(hi_pt)
+        if selected is None:
+            cur_sel = set(opts) if is_all else {s for s in self.get_selected_subcategories() if s in opts}
+        else:
+            cur_sel = {s for s in selected if s in opts}
+        if not cur_sel and opts:
+            cur_sel = set(opts) if is_all else {opts[0]}
+        for ch in list(self._proj_subcats_frame.winfo_children()):
+            try:
+                ch.destroy()
+            except Exception:
+                pass
+        self._proj_subcat_vars.clear()
+        for idx, name in enumerate(opts):
+            v = tk.BooleanVar(value=(name in cur_sel))
+            self._proj_subcat_vars[name] = v
+            cb = ttk.Checkbutton(
+                self._proj_subcats_frame, text=name, variable=v,
+                command=self._refresh_software_for_project_selection,
+            )
+            cb.grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, 8), pady=1)
+
+    def _add_custom_project_type(self, custom_name: str | None = None) -> str:
+        """Allow the user to add a new custom high-level Project Type (identical to Project Explorer)."""
+        import hub_projects as proj
+
+        if custom_name is None:
+            from tkinter import simpledialog
+            custom_name = simpledialog.askstring(
+                "Add Custom Project Type",
+                "Enter a new high-level Project Type (e.g. Data & AI, IoT & Automation):",
+                parent=self,
+            ) or ""
+        clean = str(custom_name or "").strip()
+        if not clean:
+            return ""
+        if clean not in self._custom_project_types and clean not in proj.HIGH_LEVEL_PROJECT_TYPES and clean != ALL_SERVICES_PROJECT_TYPE:
+            self._custom_project_types.append(clean)
+        vals = list_setup_project_types(self._custom_project_types)
+        self.project_type_cb.configure(values=vals)
+        self.apply_project_type(clean)
+        return clean
+
+    def _refresh_software_for_project_selection(self) -> list[str]:
+        """Scan existing software: keep found tools checked & read-only (never overwritten unless update available) and select missing required tools."""
+        pt = self.project_type_var.get().strip() or "IT Services"
+        subs = self.get_selected_subcategories()
+        want_local = (self.llm_mode_var.get() == "local_llm")
+        tdir = Path(self.dir_var.get().strip() or str(default_install_dir()))
+        pdir = self.project_dir_var.get().strip() or str(tdir)
+        self._existing_sw = detect_existing_software(tdir, project_dir=pdir, include_system=self._detect_system_sw)
+        required = components_for_project_type(pt, subcategories=subs, include_local_llm=want_local)
+        existing_ids = {cid for cid, info in self._existing_sw.items() if info.get("installed")}
+        to_install = [cid for cid in required if cid not in existing_ids]
+        # Found software stays checked [x] & read-only so the user cannot unselect it; missing required software is checked & editable
+        for cid, var in self._chk_vars.items():
+            var.set((cid in existing_ids) or (cid in to_install))
+        self._refresh_installed_states()
+        reused = [_SHORT_SW_NAMES.get(c, c) for c in required if c in existing_ids]
+        missing = [_SHORT_SW_NAMES.get(c, c) for c in to_install]
+        if reused and missing:
+            self.ptype_summary_var.set(
+                f"{pt} — Preserving existing (read-only): {', '.join(reused)}  |  Missing to install: {', '.join(missing)}"
+            )
+        elif reused and not missing:
+            self.ptype_summary_var.set(
+                f"{pt} — All required software already installed/configured ({', '.join(reused)}); nothing to overwrite."
+            )
+        else:
+            self.ptype_summary_var.set(describe_project_type_requirements(pt, subcategories=subs, include_local_llm=want_local))
+        return resolve_install_plan(to_install, skip_ids=existing_ids)
+
+    def apply_project_type(
+        self,
+        project_type: str | None = None,
+        *,
+        subcategories: list[str] | tuple[str, ...] | None = None,
+    ) -> list[str]:
+        """Select Project Type (same 2-level taxonomy as Project Explorer), render Focus Areas & auto-select software."""
+        import hub_projects as proj
+
+        raw_pt = str(project_type if project_type is not None else self.project_type_var.get()).strip() or "IT Services"
+        if raw_pt.lower() == ALL_SERVICES_PROJECT_TYPE.lower():
+            hi_pt = ALL_SERVICES_PROJECT_TYPE
+            norm_subs = [str(x).strip() for x in (subcategories or ()) if str(x).strip()] or list(proj.HIGH_LEVEL_PROJECT_TYPES)
+        else:
+            hi_pt, norm_subs = proj.normalize_project_type_and_subcategories(raw_pt, subcategories)
+        if hi_pt not in list_setup_project_types(self._custom_project_types):
+            self._custom_project_types.append(hi_pt)
+            if hasattr(self, "project_type_cb"):
+                self.project_type_cb.configure(values=list_setup_project_types(self._custom_project_types))
+        if self.project_type_var.get() != hi_pt:
+            self.project_type_var.set(hi_pt)
+        self._render_project_subcategories(selected=(norm_subs if norm_subs else None))
+        return self._refresh_software_for_project_selection()
+
     def apply_preset(self, preset_name: str) -> None:
         chosen = set(SETUP_PRESETS.get(preset_name, SETUP_PRESETS["core"]))
         if preset_name == "full" and IS_WINDOWS and Path(r"C:\Windows\System32\OpenSSH\ssh.exe").is_file():
             chosen.discard("openssh")
+        existing_ids = {cid for cid, info in (self._existing_sw or {}).items() if info.get("installed")}
         for cid, var in self._chk_vars.items():
-            var.set(cid in chosen)
+            var.set((cid in existing_ids) or (cid in chosen))
+        self._refresh_installed_states()
 
     def get_selected_ids(self) -> list[str]:
         return [cid for cid, var in self._chk_vars.items() if bool(var.get())]
 
-    def _browse_dir(self) -> None:
-        chosen = filedialog.askdirectory(title="Select Portable App & Project Folder", initialdir=self.dir_var.get() or None, parent=self)
+    def _browse_project_dir(self) -> None:
+        chosen = filedialog.askdirectory(
+            title="Select Target Project Folder",
+            initialdir=self.project_dir_var.get() or self.dir_var.get() or None,
+            parent=self,
+        )
         if chosen:
-            self.dir_var.set(chosen)
+            self.project_dir_var.set(chosen)
 
     def _refresh_installed_states(self) -> None:
         if self._busy:
             return
         try:
-            import hub_installer as inst
-            by_id = {str(it["id"]): it for it in inst.CATALOG}
             tdir = Path(self.dir_var.get().strip() or str(default_install_dir()))
+            pdir = self.project_dir_var.get().strip() or str(tdir)
+            ex_map = detect_existing_software(tdir, project_dir=pdir, include_system=self._detect_system_sw)
+            self._existing_sw = ex_map
+            upd_ids = getattr(self, "_available_updates", set())
             for cid, lbl in self._state_lbls.items():
-                it = by_id.get(cid)
-                if it and tdir.is_dir() and is_component_installed_portable(it, tdir):
-                    lbl.configure(text="Installed", fg="#1e7a46")
+                info = ex_map.get(cid) or {}
+                chk = self._chk_widgets.get(cid)
+                var = self._chk_vars.get(cid)
+                if info.get("installed"):
+                    if var is not None and not var.get():
+                        var.set(True)
+                    if chk is not None:
+                        chk.configure(state="disabled")
+                    if cid in upd_ids and info.get("scope") == "portable":
+                        lbl.configure(text="Update Avail.", fg="#b45309")
+                    else:
+                        lbl.configure(text=str(info.get("badge") or "Installed"), fg="#1e7a46")
                 else:
-                    lbl.configure(text="Pending", fg="#555555")
+                    if chk is not None:
+                        chk.configure(state="normal")
+                    if bool(var and var.get()):
+                        lbl.configure(text="Will Install", fg="#1d4ed8")
+                    else:
+                        lbl.configure(text="Optional", fg="#64748b")
         except Exception:
             pass
 
@@ -998,7 +1840,10 @@ class SetupWizardApp(tk.Tk):
         lbl = self._state_lbls.get(cid)
         if lbl is None:
             return
-        col = {"Installed": "#1e7a46", "Done": "#1e7a46", "Downloading...": "#b45309", "Failed": "#c62828"}.get(state, "#555555")
+        col = (
+            "#1e7a46" if state in ("Installed", "Done", "Found (Project)", "Found (System)")
+            else ("#b45309" if state == "Downloading..." else ("#c62828" if state == "Failed" else "#555555"))
+        )
         lbl.configure(text=state, fg=col)
 
     def _start_install(self) -> None:
@@ -1008,8 +1853,31 @@ class SetupWizardApp(tk.Tk):
         if not tdir_str:
             messagebox.showwarning("Folder Required", "Please choose a folder first.", parent=self)
             return
+        pdir_str = self.project_dir_var.get().strip() or tdir_str
+        pt = self.project_type_var.get().strip() or "IT Services"
+        subs = self.get_selected_subcategories()
+        want_local = (self.llm_mode_var.get() == "local_llm")
+        ex_map = detect_existing_software(Path(tdir_str), project_dir=pdir_str, include_system=self._detect_system_sw)
+        self._existing_sw = ex_map
         sel = self.get_selected_ids()
-        plan = resolve_install_plan(sel)
+        req_ids = components_for_project_type(pt, subcategories=subs, include_local_llm=want_local)
+        upd_ids = set(getattr(self, "_available_updates", set()) or ())
+        conf = build_install_confirmation_summary(
+            sel, ex_map, project_type=pt, project_dir=pdir_str, required_ids=req_ids, update_available_ids=upd_ids,
+        )
+        if not self._start_hidden:
+            choice = _hcui.show_centered_dialog(
+                self,
+                conf["title"],
+                conf["message"],
+                kind="info",
+                buttons=("Confirm & Install", "Cancel"),
+                default_button="Confirm & Install",
+                cancel_value="Cancel",
+            )
+            if choice != "Confirm & Install":
+                return
+        plan = list(conf["plan"])
         self._busy = True
         self._cancel_ev.clear()
         self.install_btn.configure(state="disabled")
@@ -1021,7 +1889,7 @@ class SetupWizardApp(tk.Tk):
 
         def _worker():
             def _on_state(cid: str, st: str) -> None:
-                if st in ("Done", "Installed", "Failed"):
+                if st in ("Done", "Installed", "Found (Project)", "Found (System)", "Failed"):
                     done_steps[0] += 1
                     pct = min(98, int(round((done_steps[0] / total_steps) * 100)))
                     self._q.put(("progress", pct))
@@ -1033,6 +1901,9 @@ class SetupWizardApp(tk.Tk):
                     log=lambda m: self._q.put(("log", str(m))),
                     on_item_state=_on_state,
                     cancel_event=self._cancel_ev,
+                    project_dir=pdir_str,
+                    protect_existing=True,
+                    update_available_ids=upd_ids,
                 )
             except Exception as ex:
                 res = {"ok": False, "summary": f"Setup error: {ex}", "failed": {"setup": str(ex)}, "exe_path": ""}
@@ -1049,10 +1920,11 @@ class SetupWizardApp(tk.Tk):
         if self._busy:
             return
         tdir = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
-        # Ensure core tools are installed first
-        import hub_installer as inst
-        by_id = {str(it["id"]): it for it in inst.CATALOG}
-        missing_core = [cid for cid in ("thonny", "nodejs", "cline") if cid in by_id and not is_component_installed_portable(by_id[cid], tdir)]
+        ptype = self.project_type_var.get().strip() or "IT Services"
+        pdir_raw = self.project_dir_var.get().strip() or str(tdir)
+        # Ensure core tools are installed first (reusing already-installed system Node.js if present)
+        ex_now = detect_existing_software(tdir, project_dir=pdir_raw, include_system=self._detect_system_sw)
+        missing_core = [cid for cid in ("thonny", "nodejs", "cline") if not (ex_now.get(cid) or {}).get("installed")]
         if missing_core:
             messagebox.showwarning(
                 "Core Tools Required",
@@ -1064,9 +1936,24 @@ class SetupWizardApp(tk.Tk):
         if err or not slot_cfg:
             messagebox.showwarning("LLM 1 Required", err or "Configure LLM 1 before launching.", parent=self)
             return
+        detected_paths = {
+            cid: {"scope": info["scope"], "path": info["path"]}
+            for cid, info in ex_now.items()
+            if info.get("installed") and info.get("scope") in ("project", "system") and info.get("path")
+        }
         try:
             stage_core_suite_files(tdir, self._append_log)
-            finalize_default_root_project(tdir, self._append_log, llm1_cfg=slot_cfg, api_key=api_key)
+            finalize_default_root_project(
+                tdir,
+                self._append_log,
+                llm1_cfg=slot_cfg,
+                api_key=api_key,
+                project_type=ptype,
+                project_dir=pdir_raw,
+                subcategories=self.get_selected_subcategories(),
+                custom_project_types=self._custom_project_types,
+                detected_tools=detected_paths or None,
+            )
             finalize_portable_mcp_wiring(tdir, self._append_log)
         except Exception as ex:
             messagebox.showerror("Setup Error", f"Could not finalize setup:\n\n{ex}", parent=self)
@@ -1101,17 +1988,19 @@ class SetupWizardApp(tk.Tk):
                     self._set_item_badge(str(cid), str(st))
                 elif kind == "progress":
                     self.progress.configure(value=int(payload))  # type: ignore[arg-type]
+                elif kind == "updates_checked":
+                    self._available_updates = set(payload or ())  # type: ignore[arg-type]
+                    self._refresh_installed_states()
                 elif kind == "llm_discovered":
                     self._detected_servers = list(payload or [])  # type: ignore[arg-type]
                     labels = [f"{s['name']} — {s['base_url']}" for s in self._detected_servers]
                     self.det_srv_cb.configure(values=labels)
                     if labels:
-                        self.llm_detect_status_var.set(f"Found {len(labels)} running LLM server(s) on Localhost / LAN.")
-                        if not self.det_srv_var.get():
-                            self.det_srv_var.set(labels[0])
+                        if not self.custom_url_var.get().strip():
+                            self.custom_url_var.set(labels[0])
                             self._on_detected_server_selected()
-                    else:
-                        self.llm_detect_status_var.set("No running Localhost/LAN LLM servers detected — enter a URL, deploy LocalLLM, or use Cloud.")
+                    elif self._is_step1_complete() and not self._step2_complete:
+                        self.llm_verify_var.set("No running Localhost/LAN server detected — enter a URL, pick LocalLLM, or use Cloud.")
                 elif kind == "endpoint_tested":
                     res = dict(payload or {})  # type: ignore[arg-type]
                     self.llm_verify_var.set(str(res.get("detail") or ""))
@@ -1163,7 +2052,6 @@ class SetupWizardApp(tk.Tk):
                 elif kind == "local_model_deployed":
                     ok_m, fname_m, msg_m = payload  # type: ignore[misc]
                     self._busy = False
-                    self.deploy_local_btn.configure(state="normal")
                     self.install_btn.configure(state="normal")
                     self.progress.configure(value=100 if ok_m else 0)
                     self.llm_verify_var.set(str(msg_m))
@@ -1174,14 +2062,37 @@ class SetupWizardApp(tk.Tk):
                         opts = [lbl] + [x for x in list(self.local_model_cb["values"]) if x != lbl]
                         self.local_model_cb.configure(values=opts)
                         self.local_model_var.set(lbl)
+                        # Persist LLM 1 & Project config automatically and unlock Launch
+                        tdir_m = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+                        slot_m, _k_m, err_m = self.build_llm1_config()
+                        if slot_m and not err_m:
+                            try:
+                                finalize_default_root_project(
+                                    tdir_m, self._append_log, llm1_cfg=slot_m,
+                                    project_type=self.project_type_var.get().strip() or "IT Services",
+                                    project_dir=self.project_dir_var.get().strip() or str(tdir_m),
+                                    subcategories=self.get_selected_subcategories(),
+                                    custom_project_types=self._custom_project_types,
+                                )
+                                finalize_portable_mcp_wiring(tdir_m, self._append_log)
+                                self._step2_configured_slot = dict(slot_m)
+                                self._step2_complete = True
+                                self.llm_verify_var.set(f"\u2713 Ready: {slot_m['name']} ({slot_m['model']}) — click Launch AI Primer Agent.")
+                            except Exception as ex_m:
+                                self.llm_verify_var.set(f"Deployed model; config note: {ex_m}")
+                    self._sync_step_gating()
                 elif kind == "done":
                     self._busy = False
                     self._last_result = dict(payload) if isinstance(payload, dict) else {}
                     self.progress.configure(value=100)
-                    self.install_btn.configure(state="normal", text="1. Re-Check / Add Tools")
+                    self.install_btn.configure(state="normal", text="1. Re-Check / Update Software")
                     self.cancel_btn.configure(state="disabled")
-                    self.status_var.set(str(self._last_result.get("summary") or "Core tools ready. Complete Step 2 (LLM 1) and click Save & Launch."))
                     self._refresh_installed_states()
+                    self._sync_step_gating()
+                    if self._is_step1_complete():
+                        self.status_var.set("Step 1 complete! Step 2 is now unlocked — configure your AI Model and click '2. Configure / Deploy AI Model'.")
+                    else:
+                        self.status_var.set(str(self._last_result.get("summary") or "Step 1 finished — check log for any missing required core tools."))
         except queue.Empty:
             pass
         if not self._closing:
@@ -1556,17 +2467,27 @@ def run_setup_wizard(argv: list[str] | None = None, *, return_to_app_on_complete
     parser.add_argument("--smoke-test", action="store_true", help="Headless setup wizard verification")
     parser.add_argument("--smoke-out", default="", help="Optional output file for --smoke-test")
     parser.add_argument("--install-dir", default="", help="Target portable folder (defaults to execution folder)")
+    parser.add_argument("--project-type", default="IT Services", help="Initial Project Type (auto-selects Core & 3rd-Party software)")
+    parser.add_argument("--project-dir", default="", help="Target Project Folder (defaults to portable folder)")
     parser.add_argument("--preset", default="core", choices=("recommended", "core", "full"))
     parser.add_argument("--silent", action="store_true", help="Run non-interactive CLI install")
     parser.add_argument("--dry-run", action="store_true", help="Stage core files and simulate component downloads")
     args, _unknown = parser.parse_known_args(argv)
 
     if args.smoke_test:
-        app = SetupWizardApp(initial_dir=args.install_dir, start_hidden=True)
+        app = SetupWizardApp(
+            initial_dir=args.install_dir,
+            initial_project_type=args.project_type,
+            initial_project_dir=args.project_dir,
+            start_hidden=True,
+        )
         try:
             app.update_idletasks()
             plan = resolve_install_plan(app.get_selected_ids())
-            info = f"SETUP_SMOKE_OK frozen={_hp.is_frozen()} preset=core items={len(plan)} default_dir={app.dir_var.get()}"
+            info = (
+                f"SETUP_SMOKE_OK frozen={_hp.is_frozen()} project_type={app.project_type_var.get()} "
+                f"preset=core items={len(plan)} default_dir={app.dir_var.get()}"
+            )
             if args.smoke_out:
                 Path(args.smoke_out).write_text(info + "\n", encoding="utf-8")
             else:
@@ -1577,11 +2498,17 @@ def run_setup_wizard(argv: list[str] | None = None, *, return_to_app_on_complete
 
     if args.silent:
         target = Path(args.install_dir or str(default_install_dir()))
-        ids = list(SETUP_PRESETS.get(args.preset, SETUP_PRESETS["core"]))
+        ids = components_for_project_type(args.project_type, include_local_llm=(args.preset == "recommended"))
+        if args.preset == "full":
+            ids = list(SETUP_PRESETS["full"])
         res = run_setup_install(target, ids, log=print, dry_run=bool(args.dry_run))
         return 0 if res.get("ok") else 1
 
-    app = SetupWizardApp(initial_dir=args.install_dir)
+    app = SetupWizardApp(
+        initial_dir=args.install_dir,
+        initial_project_type=args.project_type,
+        initial_project_dir=args.project_dir,
+    )
     app.mainloop()
     if return_to_app_on_complete and app.launch_in_place:
         return SETUP_COMPLETE_IN_PLACE_RC

@@ -94,8 +94,23 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def local_llm_path_override_file(portable_root: Path) -> Path:
+    return Path(portable_root) / "Data" / "local_llm_path.txt"
+
+
 def portable_llm_dir(portable_root: Path) -> Path:
-    return Path(portable_root) / PORTABLE_LLM_DIRNAME
+    root = Path(portable_root)
+    ptr = local_llm_path_override_file(root)
+    if ptr.is_file():
+        try:
+            raw = ptr.read_text(encoding="utf-8", errors="ignore").strip().strip('"').strip("'")
+            if raw:
+                cand = Path(raw)
+                if cand.is_dir():
+                    return cand
+        except OSError:
+            pass
+    return root / PORTABLE_LLM_DIRNAME
 
 
 def llama_dir(portable_root: Path) -> Path:
@@ -107,7 +122,13 @@ def ddg_venv_dir(portable_root: Path) -> Path:
 
 
 def models_dir(portable_root: Path) -> Path:
-    return portable_llm_dir(portable_root) / "models"
+    base = portable_llm_dir(portable_root)
+    sub = base / "models"
+    if sub.is_dir():
+        return sub
+    if base.is_dir() and any(base.glob("*.gguf")):
+        return base
+    return sub
 
 
 def manifest_path(portable_root: Path) -> Path:
@@ -132,11 +153,191 @@ def llama_server_exe(portable_root: Path) -> Path:
     direct = base / name
     if direct.is_file():
         return direct
+    root_llm = portable_llm_dir(portable_root)
+    flat = root_llm / name
+    if flat.is_file():
+        return flat
     if base.is_dir():
         for p in base.rglob(name):
             if p.is_file():
                 return p
+    if root_llm.is_dir():
+        for p in root_llm.glob(f"*/{name}"):
+            if p.is_file():
+                return p
     return direct
+
+
+def clear_existing_local_llm_dir(portable_root: Path) -> None:
+    """Remove any external LocalLLM folder pointer so <portable_root>\\LocalLLM is used."""
+    ptr = local_llm_path_override_file(Path(portable_root))
+    try:
+        if ptr.is_file():
+            ptr.unlink()
+    except OSError:
+        pass
+
+
+def inspect_existing_local_llm_dir(folder: str | Path) -> dict:
+    """Inspect a user-selected folder to locate an existing LocalLLM (llama-server + .gguf models)."""
+    raw = Path(folder).expanduser().resolve() if str(folder or "").strip() else None
+    if raw is None or not raw.is_dir():
+        return {"ok": False, "detail": "Selected folder does not exist."}
+
+    exe_name = "llama-server.exe" if IS_WINDOWS else "llama-server"
+
+    def _find_exe_in(d: Path) -> Path | None:
+        for cand in (d / "llama" / exe_name, d / exe_name):
+            if cand.is_file():
+                return cand
+        for sub in (d / "llama", d):
+            if sub.is_dir():
+                for p in sub.glob(f"*/{exe_name}"):
+                    if p.is_file():
+                        return p
+        return None
+
+    candidates: list[Path] = [raw]
+    if (raw / PORTABLE_LLM_DIRNAME).is_dir():
+        candidates.insert(0, raw / PORTABLE_LLM_DIRNAME)
+    if raw.name.lower() == "llama" and raw.parent.is_dir():
+        candidates.append(raw.parent)
+
+    resolved: Path | None = None
+    exe_p: Path | None = None
+    for cand in candidates:
+        hit = _find_exe_in(cand)
+        if hit is not None:
+            resolved = cand
+            exe_p = hit
+            break
+    if resolved is None or exe_p is None:
+        return {
+            "ok": False,
+            "detail": f"Could not find {exe_name} inside '{raw}' (expected a LocalLLM folder containing llama\\{exe_name} or {exe_name}).",
+        }
+
+    scan_dirs: list[Path] = []
+    if (resolved / "models").is_dir():
+        scan_dirs.append(resolved / "models")
+    scan_dirs.append(resolved)
+    by_fname = {m["filename"].lower(): m for m in MODEL_CATALOG}
+    seen_paths: set[str] = set()
+    models: list[dict] = []
+    for mdir in scan_dirs:
+        it = mdir.rglob("*.gguf") if mdir.name.lower() == "models" else mdir.glob("*.gguf")
+        for p in sorted(it, key=lambda x: str(x).lower()):
+            rp = str(p.resolve()).lower()
+            if rp in seen_paths or "mmproj" in p.name.lower():
+                continue
+            m_sh = _SHARD_RE.search(p.stem)
+            if m_sh and int(m_sh.group(1)) > 1:
+                continue
+            seen_paths.add(rp)
+            rel_name = str(p.relative_to(mdir)).replace("\\", "/")
+            clean_stem = _strip_shard_suffix(p.stem)
+            meta = by_fname.get(p.name.lower(), {})
+            total_bytes = p.stat().st_size
+            if m_sh:
+                pref = clean_stem.lower() + "-"
+                total_bytes = sum(
+                    sib.stat().st_size for sib in p.parent.glob("*.gguf") if sib.name.lower().startswith(pref)
+                )
+            models.append({
+                "filename": rel_name, "path": str(p),
+                "size_gb": round(total_bytes / (1024 ** 3), 2),
+                "alias": meta.get("alias") or clean_stem, "name": meta.get("name") or clean_stem,
+            })
+
+    man_doc: dict = {}
+    mp = resolved / "manifest.json"
+    if mp.is_file():
+        try:
+            doc = json.loads(mp.read_text(encoding="utf-8-sig"))
+            if isinstance(doc, dict):
+                man_doc = doc
+        except Exception:
+            pass
+    port = int(man_doc.get("port") or DEFAULT_PORT)
+    if port == 8088:
+        port = DEFAULT_PORT
+    act_model = str(man_doc.get("active_model") or "").strip()
+    act_alias = str(man_doc.get("active_alias") or "").strip()
+    if models and not act_alias:
+        act_model, act_alias = models[0]["filename"], models[0]["alias"]
+    elif models and act_model:
+        hit_m = next((m for m in models if m["filename"].lower() == act_model.lower() or m["alias"].lower() == act_alias.lower()), None)
+        if hit_m is None:
+            act_model, act_alias = models[0]["filename"], models[0]["alias"]
+    return {
+        "ok": True, "resolved_dir": str(resolved), "exe_path": str(exe_p),
+        "models": models, "active_model": act_model, "active_alias": act_alias, "port": port,
+        "detail": f"Found {exe_p.name} and {len(models)} GGUF model(s) in {resolved}.",
+    }
+
+def configure_existing_local_llm_dir(
+    portable_root: Path,
+    existing_dir: str | Path,
+    *,
+    preferred_model: str = "",
+) -> dict:
+    """Point <portable_root> to an existing LocalLLM folder and return ready-to-save LLM 1 slot configuration."""
+    info = inspect_existing_local_llm_dir(existing_dir)
+    if not info.get("ok"):
+        return info
+    root = Path(portable_root).resolve()
+    resolved = Path(info["resolved_dir"]).resolve()
+    default_dir = (root / PORTABLE_LLM_DIRNAME).resolve()
+    ptr = local_llm_path_override_file(root)
+    ptr.parent.mkdir(parents=True, exist_ok=True)
+    if resolved == default_dir:
+        clear_existing_local_llm_dir(root)
+    else:
+        ptr.write_text(str(resolved), encoding="utf-8")
+
+    models = list(info.get("models") or [])
+    chosen = None
+    pref = (preferred_model or "").strip().lower()
+    if pref and models:
+        chosen = next(
+            (m for m in models if pref in (str(m["alias"]).lower(), str(m["filename"]).lower(), Path(str(m["filename"])).name.lower())),
+            None,
+        )
+    if chosen is None and models:
+        chosen = next(
+            (m for m in models if m["alias"].lower() == str(info.get("active_alias") or "").lower()),
+            models[0],
+        )
+    act_fname = str((chosen or {}).get("filename") or info.get("active_model") or "")
+    act_alias = str((chosen or {}).get("alias") or info.get("active_alias") or (Path(act_fname).stem if act_fname else ""))
+    port = int(info.get("port") or DEFAULT_PORT)
+    if act_fname:
+        try:
+            save_manifest(root, {"active_model": act_fname, "active_alias": act_alias, "port": port})
+        except Exception:
+            pass
+    base_url = f"http://127.0.0.1:{port}/v1"
+    slot1_cfg = {
+        "name": f"LocalLLM (llama-server :{port})",
+        "tier": "Local",
+        "provider": "openai",
+        "base_url": base_url,
+        "model": act_alias,
+    } if act_alias else None
+    return {
+        "ok": True,
+        "local_llm_dir": str(resolved),
+        "exe_path": info["exe_path"],
+        "port": port,
+        "base_url": base_url,
+        "active_model": act_fname,
+        "active_alias": act_alias,
+        "models": models,
+        "slot1_cfg": slot1_cfg,
+        "detail": f"Configured existing LocalLLM ({resolved})" + (f" — active model: {act_alias}" if act_alias else " — no .gguf models found yet"),
+    }
+
+
 
 
 def ddg_mcp_exe(portable_root: Path) -> Path:

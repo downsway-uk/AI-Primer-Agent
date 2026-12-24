@@ -3268,7 +3268,7 @@ def test_15_cli_smoke_test_gate() -> str:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("ok", encoding="utf-8")
             return True
-        res1 = hsu.run_setup_install(inst_root, ["nodejs", "git", "cline"], log=lambda _m: None, installer_fn=_mock_install)
+        res1 = hsu.run_setup_install(inst_root, ["nodejs", "git", "cline"], log=lambda _m: None, installer_fn=_mock_install, protect_existing=False)
         assert (inst_root / "Data" / "hub.db").is_file() and (inst_root / "Data" / "mcp_docs_registry.json").is_file()
         assert (inst_root / ".portable_install").is_file() and (inst_root / "Templates" / "_Common").is_dir()
         assert (inst_root / "Scripts" / "AI_Primer_Agent.bat").is_file() and (inst_root / "QUICKSTART.txt").is_file()
@@ -3298,14 +3298,181 @@ def test_15_cli_smoke_test_gate() -> str:
         res2 = hsu.run_setup_install(inst_root, ["nodejs", "cline"], log=lambda _m: None, installer_fn=_mock_install)
         assert res2["ok"] is True and called == [] and set(res2["skipped"]) == {"nodejs", "cline"}, (called, res2)
 
-        # Verify unified single-EXE first-run checks: default folder = execution root (never C:\), alphabetical lists, full-fit minsize, LLM discovery, required LLM 1 & <AppRoot> default Project
+        # Verify unified single-EXE first-run checks: Project Type -> Target Project Folder -> auto Core & 3rd-Party software!
         for _gtitle, _gitems in hsu.SETUP_GROUPS:
             _lbls = [x[1].lower() for x in _gitems]
             assert _lbls == sorted(_lbls), f"Setup group not sorted alphabetically: {_gtitle} -> {_lbls}"
-        _wiz_sz = hsu.SetupWizardApp(start_hidden=True)
+        wp_ids = hsu.components_for_project_type("WordPress & Websites")
+        assert {"thonny", "nodejs", "git", "github_cli", "cline", "xampp", "wp_cli", "xdebug_mcp", "chrome_devtools_mcp"}.issubset(set(wp_ids)), wp_ids
+        assert "excel_cli" not in wp_ids
+        vba_ids = hsu.components_for_project_type("Excel VBA")
+        assert {"thonny", "nodejs", "git", "github_cli", "cline", "excel_cli"}.issubset(set(vba_ids)) and "xampp" not in vba_ids, vba_ids
+        py_ids = hsu.components_for_project_type("Python")
+        assert {"thonny", "nodejs", "git", "github_cli", "cline", "mcp_debugger"}.issubset(set(py_ids)) and "xampp" not in py_ids, py_ids
+        it_no_ssh = hsu.components_for_project_type("IT Services", has_system_ssh=False)
+        it_has_ssh = hsu.components_for_project_type("IT Services", has_system_ssh=True)
+        assert "openssh" in it_no_ssh and "openssh" not in it_has_ssh, (it_no_ssh, it_has_ssh)
+
+        # Verify unified Target Project Folder installs everything into the user's chosen Project Folder (NEVER Downloads!)
+        dl_sim = tmp / "SimulatedDownloads"
+        dl_sim.mkdir(parents=True, exist_ok=True)
+        _wiz_sz = hsu.SetupWizardApp(initial_dir=str(dl_sim), detect_system_software=False, start_hidden=True)
         try:
+            import hub_projects as _hp_su
+            assert _wiz_sz.dir_var is _wiz_sz.project_dir_var, "dir_var and project_dir_var must be unified so installs target Project Folder"
+            clean_proj_target = tmp / "CleanAppRoot"
+            clean_proj_target.mkdir(parents=True, exist_ok=True)
+            _wiz_sz.project_dir_var.set(str(clean_proj_target))
+            assert _wiz_sz.dir_var.get() == str(clean_proj_target)
+            assert not (dl_sim / "Software").exists() and not (dl_sim / "Data").exists()
             _mw, _mh = _wiz_sz._fit_minsize
             assert _mw >= _wiz_sz._scroll_body.winfo_reqwidth() and _mw >= 1000 and _mh >= 760, (_mw, _mh, _wiz_sz._scroll_body.winfo_reqwidth(), _wiz_sz._scroll_body.winfo_reqheight())
+            # Same high-level Project Type + 'All Services' + '+' custom type + Project Focus Areas as Project Explorer (NO superfluous Portable App Folder row)!
+            assert list(_wiz_sz.project_type_cb["values"])[:3] == list(_hp_su.HIGH_LEVEL_PROJECT_TYPES), list(_wiz_sz.project_type_cb["values"])
+            assert "All Services" in list(_wiz_sz.project_type_cb["values"])
+            assert "Python" not in list(_wiz_sz.project_type_cb["values"])
+            all_svc_ids = set(hsu.components_for_project_type("All Services", has_system_ssh=False))
+            assert {"thonny", "nodejs", "git", "github_cli", "cline", "xampp", "wp_cli", "xdebug_mcp", "chrome_devtools_mcp", "mcp_debugger", "excel_cli", "openssh"}.issubset(all_svc_ids), all_svc_ids
+            _wiz_sz.apply_project_type("All Services")
+            assert _wiz_sz.project_type_var.get() == "All Services"
+            assert set(_wiz_sz.get_selected_subcategories()) == set(_hp_su.HIGH_LEVEL_PROJECT_TYPES)
+            assert {"xampp", "wp_cli", "xdebug_mcp", "chrome_devtools_mcp", "mcp_debugger", "excel_cli"}.issubset(set(_wiz_sz.get_selected_ids()))
+            assert hasattr(_wiz_sz, "proj_add_type_btn") and str(_wiz_sz.proj_add_type_btn.cget("text")) == "+"
+            assert int(_wiz_sz.project_type_cb.master.grid_info()["row"]) == 0
+            assert int(_wiz_sz._proj_subcats_frame.grid_info()["row"]) == 1
+            assert int(_wiz_sz.project_dir_ent.grid_info()["row"]) == 2
+            s1_lbls = [str(w.cget("text")) for w in _wiz_sz._s1_top_frame.winfo_children() if w.winfo_class() == "TLabel"]
+            assert len(s1_lbls) == 3 and all("portable app" not in s.lower() for s in s1_lbls), s1_lbls
+            # Switching Project Type + toggling Focus Areas dynamically updates Core & 3rd-Party software!
+            _wiz_sz.apply_project_type("WordPress & Websites")
+            sel_wp = set(_wiz_sz.get_selected_ids())
+            assert {"cline", "git", "github_cli", "nodejs", "thonny", "xampp", "wp_cli", "xdebug_mcp", "chrome_devtools_mcp"}.issubset(sel_wp), sel_wp
+            assert "WordPress & Websites" in _wiz_sz.ptype_summary_var.get() and "XAMPP" in _wiz_sz.ptype_summary_var.get()
+            _wiz_sz.apply_project_type("Software Application", subcategories=["Excel VBA & Office Automation"])
+            assert _wiz_sz.project_type_var.get() == "Software Application"
+            assert _wiz_sz.get_selected_subcategories() == ["Excel VBA & Office Automation"]
+            sel_vba = set(_wiz_sz.get_selected_ids())
+            assert "excel_cli" in sel_vba and "xampp" not in sel_vba, sel_vba
+            # Automatic existing-software protection across ALL Project Types (e.g. existing WordPress/XAMPP + ExcelCLI folders!)
+            ex_wp_dir = tmp / "ExistingWPWorkstation"
+            (ex_wp_dir / "xampp" / "apache" / "bin").mkdir(parents=True, exist_ok=True)
+            (ex_wp_dir / "xampp" / "php").mkdir(parents=True, exist_ok=True)
+            (ex_wp_dir / "xampp" / "wp-cli").mkdir(parents=True, exist_ok=True)
+            (ex_wp_dir / "xampp" / "apache" / "bin" / "httpd.exe").write_bytes(b"MZ")
+            (ex_wp_dir / "xampp" / "php" / "php.exe").write_bytes(b"MZ")
+            (ex_wp_dir / "xampp" / "wp-cli" / "wp.bat").write_text("@echo off\n", encoding="utf-8")
+            (ex_wp_dir / ".clinerules").write_text("# EXISTING USER WP RULES — DO NOT OVERWRITE\n", encoding="utf-8")
+            (ex_wp_dir / "wp-config.php").write_text("<?php // EXISTING WP CONFIG\n", encoding="utf-8")
+            _wiz_sz.project_dir_var.set(str(ex_wp_dir))
+            _wiz_sz.apply_project_type("WordPress & Websites")
+            sel_wp_ex = set(_wiz_sz.get_selected_ids())
+            # Found software MUST remain checked [x] AND read-only (disabled) so the user cannot unselect it via the form!
+            assert "xampp" in sel_wp_ex and "wp_cli" in sel_wp_ex, f"Found XAMPP/WP-CLI must stay checked [x]: {sel_wp_ex}"
+            assert str(_wiz_sz._chk_widgets["xampp"].cget("state")) == "disabled"
+            assert str(_wiz_sz._chk_widgets["wp_cli"].cget("state")) == "disabled"
+            assert str(_wiz_sz._chk_widgets["cline"].cget("state")) == "normal"
+            assert str(_wiz_sz._state_lbls["xampp"].cget("text")) == "Found (Project)"
+            assert str(_wiz_sz._state_lbls["wp_cli"].cget("text")) == "Found (Project)"
+            assert "Preserving existing" in _wiz_sz.ptype_summary_var.get() and "XAMPP" in _wiz_sz.ptype_summary_var.get()
+            assert "xampp" not in hsu.resolve_install_plan(["wp_cli"], skip_ids={"xampp"})
+            ex_map_wp = hsu.detect_existing_software(ex_wp_dir, project_dir=ex_wp_dir, include_system=False)
+            conf_clean = hsu.build_install_confirmation_summary(
+                list(sel_wp_ex), ex_map_wp, project_type="WordPress & Websites", project_dir=ex_wp_dir,
+                required_ids=hsu.components_for_project_type("WordPress & Websites"),
+            )
+            assert any(r["id"] == "xampp" for r in conf_clean["reusing"]) and "xampp" not in conf_clean["plan"], conf_clean
+            assert "will NOT be overwritten" in conf_clean["message"]
+            # Already-installed software MUST NOT be overwritten, EXCEPT where an upstream update is available for a portable tool!
+            called_prot: list[str] = []
+            res_prot = hsu.run_setup_install(
+                ex_wp_dir, ["xampp", "wp_cli", "cline"],
+                log=lambda _m: None,
+                installer_fn=lambda it, _r, _l: (called_prot.append(it["id"]), True)[1],
+                project_dir=ex_wp_dir,
+                protect_existing=True,
+            )
+            assert "xampp" not in called_prot and "wp_cli" not in called_prot and "xampp" in res_prot["skipped"], (called_prot, res_prot)
+            # Simulate already-installed portable Cline: skipped when up to date, updated ONLY when in update_available_ids!
+            (ex_wp_dir / "Software" / "Cline").mkdir(parents=True, exist_ok=True)
+            (ex_wp_dir / "Software" / "Cline" / "cline.cmd").write_text("v1", encoding="utf-8")
+            called_upd: list[str] = []
+            hsu.run_setup_install(
+                ex_wp_dir, ["cline"], log=lambda _m: None,
+                installer_fn=lambda it, _r, _l: (called_upd.append(it["id"]), True)[1],
+                project_dir=ex_wp_dir, protect_existing=True,
+            )
+            assert "cline" not in called_upd, "Up-to-date portable Cline must NOT be overwritten!"
+            hsu.run_setup_install(
+                ex_wp_dir, ["cline"], log=lambda _m: None,
+                installer_fn=lambda it, _r, _l: (called_upd.append(it["id"]), True)[1],
+                project_dir=ex_wp_dir, protect_existing=True, update_available_ids={"cline"},
+            )
+            assert "cline" in called_upd, "Portable Cline MUST update when an update is available!"
+            # Non-destructive project onboarding preserves existing .clinerules & wp-config.php byte-for-byte & records detected_tools!
+            hsu.finalize_default_root_project(
+                ex_wp_dir, log=lambda _m: None,
+                project_type="WordPress & Websites", project_dir=ex_wp_dir,
+                detected_tools={"xampp": {"scope": "project", "path": str(ex_wp_dir / "xampp")}},
+            )
+            assert "EXISTING USER WP RULES" in (ex_wp_dir / ".clinerules").read_text(encoding="utf-8")
+            assert "EXISTING WP CONFIG" in (ex_wp_dir / "wp-config.php").read_text(encoding="utf-8")
+            # Software Application (Excel VBA) existing ExcelCLI stays checked [x] & read-only too
+            ex_vba_dir = tmp / "ExistingVBAProj"
+            (ex_vba_dir / "ExcelCLI").mkdir(parents=True, exist_ok=True)
+            (ex_vba_dir / "ExcelCLI" / "excelcli.exe").write_bytes(b"MZ")
+            _wiz_sz.project_dir_var.set(str(ex_vba_dir))
+            _wiz_sz.apply_project_type("Software Application", subcategories=["Excel VBA & Office Automation"])
+            assert "excel_cli" in _wiz_sz.get_selected_ids()
+            assert str(_wiz_sz._chk_widgets["excel_cli"].cget("state")) == "disabled"
+            assert str(_wiz_sz._state_lbls["excel_cli"].cget("text")) == "Found (Project)"
+            # Adding a custom high-level Project Type via '+' matches Project Explorer
+            assert _wiz_sz._add_custom_project_type("IoT & Automation") == "IoT & Automation"
+            assert "IoT & Automation" in list(_wiz_sz.project_type_cb["values"]) and _wiz_sz.project_type_var.get() == "IoT & Automation"
+            # Verify 'Use Existing LocalLLM' option is positioned BEFORE 'Deploy LocalLLM & Download' + NO vertical scrollbar + Step 1 -> Step 2 -> Launch gating!
+            assert _wiz_sz._scroll_cv is None, "Main Step 1/Step 2 area must NOT have a vertical scrollbar"
+            radio_lbls = [str(w.cget("text")) for w in _wiz_sz._llm_mode_row.pack_slaves()]
+            idx_ex_l = next(i for i, t in enumerate(radio_lbls) if "use existing localllm" in t.lower())
+            idx_dep_l = next(i for i, t in enumerate(radio_lbls) if "deploy localllm" in t.lower())
+            assert idx_ex_l < idx_dep_l, radio_lbls
+            assert str(_wiz_sz.launch_btn.cget("text")) == "Launch AI Primer Agent"
+            # Before Step 1 is complete -> Step 2 & Launch MUST both be disabled!
+            assert str(_wiz_sz.step2_apply_btn.cget("state")) == "disabled"
+            assert str(_wiz_sz.launch_btn.cget("state")) == "disabled"
+            # Verify selecting an existing LocalLLM folder configures app pointer + LLM 1 + skips redundant LocalLLM install!
+            ext_llm_root = tmp / "ExternalShared" / "LocalLLM"
+            (ext_llm_root / "llama").mkdir(parents=True, exist_ok=True)
+            (ext_llm_root / "models").mkdir(parents=True, exist_ok=True)
+            (ext_llm_root / "llama" / ("llama-server.exe" if sys.platform == "win32" else "llama-server")).write_bytes(b"MZ")
+            (ext_llm_root / "models" / "Qwen4-Test-Q4_K_M.gguf").write_bytes(b"GGUF_TEST")
+            assert pllm.inspect_existing_local_llm_dir(tmp / "EmptyDir")["ok"] is False
+            assert pllm.inspect_existing_local_llm_dir(ext_llm_root.parent)["ok"] is True
+            app_ptr_root = tmp / "AppUsingExternalLocalLLM"
+            app_ptr_root.mkdir(parents=True, exist_ok=True)
+            _wiz_sz.dir_var.set(str(app_ptr_root))
+            res_ex = _wiz_sz.apply_existing_local_llm_folder(ext_llm_root.parent)
+            assert res_ex["ok"] is True and Path(res_ex["local_llm_dir"]).resolve() == ext_llm_root.resolve(), res_ex
+            assert pllm.portable_llm_dir(app_ptr_root).resolve() == ext_llm_root.resolve()
+            assert pllm.llama_server_exe(app_ptr_root).is_file()
+            assert len(pllm.list_downloaded_models(app_ptr_root)) == 1
+            assert _wiz_sz._chk_vars["portable_llm"].get() is True and str(_wiz_sz._chk_widgets["portable_llm"].cget("state")) == "disabled"
+            s1_ex, _k_ex, err_ex = _wiz_sz.build_llm1_config()
+            assert not err_ex and s1_ex is not None and s1_ex["tier"] == "Local" and "Qwen4-Test-Q4_K_M" in s1_ex["model"], (s1_ex, err_ex)
+            # Once Step 1 core tools exist -> Step 2 unlocks (while Launch stays disabled until Step 2 completes)!
+            (app_ptr_root / "Software" / "Thonny").mkdir(parents=True, exist_ok=True)
+            (app_ptr_root / "Software" / "Thonny" / "python.exe").write_text("ok", encoding="utf-8")
+            (app_ptr_root / "Software" / "NodeJS").mkdir(parents=True, exist_ok=True)
+            (app_ptr_root / "Software" / "NodeJS" / "node.exe").write_text("ok", encoding="utf-8")
+            (app_ptr_root / "Software" / "Cline").mkdir(parents=True, exist_ok=True)
+            (app_ptr_root / "Software" / "Cline" / "cline.cmd").write_text("ok", encoding="utf-8")
+            _wiz_sz._sync_step_gating()
+            assert str(_wiz_sz.step2_apply_btn.cget("state")) == "normal"
+            assert str(_wiz_sz.launch_btn.cget("state")) == "disabled"
+            # Completing Step 2 via dedicated button unlocks 'Launch AI Primer Agent' & leaves SimulatedDownloads untouched!
+            assert _wiz_sz._apply_step2_llm() is True
+            assert _wiz_sz._step2_complete is True
+            assert str(_wiz_sz.launch_btn.cget("state")) == "normal"
+            assert (app_ptr_root / "Data" / "hub.db").is_file() and (app_ptr_root / "Templates").is_dir()
+            assert not (dl_sim / "Software").exists() and not (dl_sim / "Data").exists(), "Download folder must stay clean!"
         finally:
             _wiz_sz._on_close()
         import hub_llm_discovery as ldisc
@@ -3338,6 +3505,23 @@ def test_15_cli_smoke_test_gate() -> str:
         assert "Software/" in ign_root and "Data/" in ign_root and "LocalLLM/" in ign_root, ign_root
         st_json = json.loads((inst_root / "Data" / "state.json").read_text(encoding="utf-8"))
         assert Path(st_json["last_project_dir"]).resolve() == inst_root.resolve()
+        # Also verify choosing a separate Target Project Folder + Project Type + Focus Areas + custom type persists cleanly to hub.db!
+        custom_wp_dir = tmp / "MyClientWP"
+        fin_wp = hsu.finalize_default_root_project(
+            inst_root, log=lambda _m: None,
+            project_type="WordPress & Websites",
+            project_dir=custom_wp_dir,
+            subcategories=["WordPress (Local & Remote — Novamira / WP-CLI)"],
+            custom_project_types=["IoT & Automation"],
+        )
+        assert (custom_wp_dir / "Project.md").is_file() and "WordPress & Websites" in (custom_wp_dir / "Project.md").read_text(encoding="utf-8")
+        st_wp = json.loads((inst_root / "Data" / "state.json").read_text(encoding="utf-8"))
+        assert Path(st_wp["last_project_dir"]).resolve() == custom_wp_dir.resolve()
+        assert st_wp.get("last_topic") == "WordPress & Websites"
+        import hub_db as _hdb_su
+        assert "IoT & Automation" in _hdb_su.get_custom_project_types(db_path=inst_root / "Data" / "hub.db")
+        wp_rec = next((p for p in bk.query_projects_db(db_path=inst_root / "Data" / "hub.db") if Path(p["folder_path"]).resolve() == custom_wp_dir.resolve()), None)
+        assert wp_rec is not None and "WordPress (Local & Remote — Novamira / WP-CLI)" in json.loads(wp_rec.get("subcategories_json") or "[]"), wp_rec
         # Once thonny is also present + LLM 1 saved -> needs_first_run_setup returns False!
         (inst_root / "Software" / "Thonny").mkdir(parents=True, exist_ok=True)
         (inst_root / "Software" / "Thonny" / "python.exe").write_text("ok", encoding="utf-8")
