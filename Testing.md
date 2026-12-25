@@ -86,6 +86,9 @@ Before offering any updated Hub build to the user:
 ---
 
 ## 5. Latest Verification Run
+- **2026-12-25 Verification (`SPEC-64` — First-Run Setup Blue Progress Bar, Console `+ Add LLM` Button [Max 3] & Auto-Sized LLM Panel Height):**
+  - **Pre-Release Test Gate (`Software\Thonny\python.exe -u bin\test_dev_hub.py --offline-only`):** **15/15 Core Suite PASSED (0 failed)** (`TEST-01`–`TEST-15`, including `TEST-11` verification of `+ Add LLM` button enable/disable at 1→2→3 slots, blank-model validation, strict max-3 enforcement, strict monotonic vertical height growth/shrinkage across 1/2/3 displayed LLMs, and `Tasks`/`LLMs` mode visibility; and `TEST-15` verification of `Blue.Horizontal.TProgressbar` `#2563eb` fill on `SetupWizardApp.progress`) and **66-test silent Regression Pack (`61P/5NS/0NA/0F`)**.
+
 - **2026-12-23 Verification (`SPEC-63` — User-Friendly Project Summary & Options, Plain-English Cascading `Skills -> Tools -> Templates`, OS-Aware Workspace `Connections` vs. `Services` & Remote Open Interpreter Deployment):**
   - **Pre-Release Test Gate (`Software\Thonny\python.exe -u bin\test_dev_hub.py --offline-only`):** **15/15 Core Suite PASSED (0 failed)** (`TEST-01`–`TEST-15`, including `TEST-08` `oi_deploy_workspace` MCP + Linux/macOS/Windows dry-run & protocol checks, `TEST-12` multi-line `Project Summary & Options` formatting, plain-English Skills/Tools/Templates labels with zero raw slugs/MCP suffixes, dynamic cascading `Active Skill -> Tools -> Templates` filtering, OS-aware Workspace `Connections` separated from `Services`, and UI `Deploy Open Interpreter` dry-run) and **66-test silent Regression Pack (`58P/8NS/0NA/0F`)**.
   - **Release Build (`Scripts\build_exe.ps1`):** `AI_Primer_Agent.exe` (`16.75 MB`) compiled cleanly and passed both frozen smoke tests (`SMOKE_OK frozen=True tab_bar=False templates_ok=True sw_items=14` and `SETUP_SMOKE_OK frozen=True preset=core items=5`).

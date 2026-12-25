@@ -198,6 +198,7 @@ get_project_test = db.get_project_test
 record_project_test_run = db.record_project_test_run
 load_llm_slots = db.load_llm_slots
 save_llm_slot = db.save_llm_slot
+delete_llm_slot = db.delete_llm_slot
 list_llm_servers = db.list_llm_servers
 upsert_llm_server = db.upsert_llm_server
 list_cloud_llm_providers = db.list_cloud_llm_providers

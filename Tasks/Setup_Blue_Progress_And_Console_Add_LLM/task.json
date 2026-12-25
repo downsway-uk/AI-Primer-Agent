@@ -1,0 +1,18 @@
+{
+  "title": "First Setup Blue Progress Bar & Console + Add LLM (Max 3) with Auto-Sized Height",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "created_at": "2026-12-25",
+  "closed_at": "2026-12-25",
+  "spec_refs": ["SPEC-64"],
+  "files_changed": [
+    "bin/hub_setup_ui.py",
+    "bin/hub_db.py",
+    "bin/hub_backend.py",
+    "bin/dev_hub.py",
+    "bin/test_dev_hub.py",
+    "Specifications.md",
+    "Testing.md",
+    "Project.md"
+  ]
+}

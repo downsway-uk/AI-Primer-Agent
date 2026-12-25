@@ -726,6 +726,16 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   - While LocalLLM is starting and undergoing post-spawn model verification (`_local_llm_toggle_busy` in `("starting", "verifying")`), its Console toggle switch remains strictly **Amber `Starting...`** (`#d97706`) — never flashing Red `Offline` before transitioning directly to **Green `Active`** once verified (transitioning to Red `Offline` only on an actual startup/model failure).
   - The top-bar progress label (`thinking_progress_lbl`) displays **`LocalLLM Starting...`** (`phase == "local_llm_starting"`) using the exact same font (`Segoe UI 10 bold`) and colors (`bg="#e0f2fe"`, `fg="#075985"`) as **`Warming context...`**, clearing cleanly on Active/failure or handing off seamlessly to context warming.
 
+### SPEC-64: First-Run Setup Blue Progress Bar, Console `+ Add LLM` Button (Max 3 Listed) & Auto-Sized LLM Panel Height
+- **First-Run Setup Blue Moving Progress Bar (`bin\hub_setup_ui.py`):**
+  - Configures custom `clam` ttk style `Blue.Horizontal.TProgressbar` (`PROGRESS_BAR_BLUE = "#2563eb"`, `lightcolor="#3b82f6"`, `darkcolor="#1d4ed8"`, `troughcolor="#e2e8f0"`, `bordercolor="#cbd5e1"`) via `_configure_blue_progressbar_style()` and applies it to both `SetupWizardApp.progress` and `LocalLLMModelPickerFrame.progress` so the moving progress fill renders in crisp blue.
+- **Console `+ Add LLM` Button & Maximum-3 Cap (`bin\dev_hub.py`, `bin\hub_db.py`, `bin\hub_backend.py`):**
+  - Adds a **`+ Add LLM`** button (`self._add_llm_btn`) in the Console `Active Project` header bar (`ctx_hdr_r`, visible in `LLMs` mode and hidden in `Tasks` mode).
+  - Enforces a strict maximum of **`MAX_LISTED_LLMS = 3`** LLM Servers / Models listed at one time: `+ Add LLM` is enabled whenever fewer than 3 are listed, opens `_change_console_llm_slot(next_slot, is_new=True)` (`"Add New LLM <N> — Server & Model"`, requiring a model name and populating discovered Local/LAN/Cloud servers cleanly), and switches to disabled muted flat styling once 3 are listed.
+  - Removing a listed LLM (`_remove_console_llm_slot()`) persists removal via `delete_llm_slot()` in SQLite `llms`, re-enables `+ Add LLM`, and keeps at least 1 LLM listed.
+- **Dynamic Vertical Height Auto-Sizing (`bin\dev_hub.py::_autosize_ctx_box`):**
+  - Removes the fixed 3-row minimum floor (`min_btn_h`) so `ctx_canvas` and `ctx_box` dynamically resize to fit the exact number of displayed rows (1, 2, or 3 LLMs in `LLMs` mode, or up to 8 rows in `Tasks` mode) whenever LLMs are added/removed, modes toggle, or the panel expands, resyncing embedded Cline overlays cleanly.
+
 ---
 
 ## 4. Key Data & Configuration Paths

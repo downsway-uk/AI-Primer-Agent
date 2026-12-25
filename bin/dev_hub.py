@@ -289,6 +289,7 @@ class DevSysAdminHubApp(tk.Tk):
     """Streamlined single-window Core Console (Embedded Cline + Project Explorer + Inline Enhancements)."""
 
     LLM_HEALTH_POLL_MS: int = 30_000
+    MAX_LISTED_LLMS: int = 3
 
     def __init__(
         self,
@@ -1222,6 +1223,14 @@ class DevSysAdminHubApp(tk.Tk):
             font=("Segoe UI", 8), cursor="hand2", padx=4, pady=0,
         )
         self._bind_hover(self._ctx_show_closed_chk, "Include Closed / Completed tasks in the Tasks list.")
+        self._add_llm_btn = tk.Button(
+            ctx_hdr_r, text="+ Add LLM", command=self._add_console_llm_slot,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000",
+            padx=8, pady=0,
+        )
+        self._add_llm_btn.pack(side="left", padx=(0, 6))
+        self._bind_hover(self._add_llm_btn, "Add a new LLM Server / Model (maximum 3 listed at one time).")
         self._ctx_mode_llms_btn = tk.Button(
             ctx_hdr_r, text="LLMs", command=lambda: self.set_context_list_mode("llms"),
             font=("Segoe UI", 8, "bold"), relief="sunken", bd=1, cursor="hand2",
@@ -1547,27 +1556,43 @@ class DevSysAdminHubApp(tk.Tk):
             pass
 
     def _autosize_ctx_box(self, max_items: int = 8) -> int:
-        """Size Active Workspace pane to display all listed items up to max_items (default 8)."""
+        """Automatically size Active Project list panel height to match the number of displayed rows (1..3 LLMs or Tasks)."""
         if not hasattr(self, "ctx_box") or not hasattr(self, "ctx_list_frame"):
             return 0
         self.ctx_list_frame.update_idletasks()
-        self.ctx_hdr.update_idletasks()
+        hdr_w = getattr(self, "ctx_hdr_bar", self.ctx_hdr)
+        hdr_w.update_idletasks()
         rows = self.ctx_list_frame.winfo_children()
-        vis_n = min(len(rows), max(1, int(max_items)))
-        row_h_sum = 0
-        for r in rows[:vis_n]:
-            rh = max(r.winfo_reqheight() + 2, self._px(24))
-            row_h_sum += rh
-        list_pad = 12
-        hdr_h = max(self.ctx_hdr.winfo_reqheight(), self._px(22))
-        sk_h = self.active_skills_lbl.winfo_reqheight() if hasattr(self, "active_skills_lbl") else 0
-        chrome_h = hdr_h + sk_h + 16
-        min_btn_h = chrome_h + self._px(72)
-        target_h = max(min_btn_h, chrome_h + row_h_sum + list_pad)
+        eff_max = self.MAX_LISTED_LLMS if getattr(self, "_ctx_list_mode", "llms") == "llms" else max(1, int(max_items))
+        vis_n = min(len(rows), max(1, eff_max))
+        if rows:
+            row_h_sum = sum(max(r.winfo_reqheight(), self._px(24)) + 2 for r in rows[:vis_n])
+        else:
+            row_h_sum = self._px(26)
+        canvas_h = row_h_sum + self._px(10)
+        if hasattr(self, "ctx_canvas"):
+            try:
+                self.ctx_canvas.configure(height=canvas_h)
+            except tk.TclError:
+                pass
+        hdr_h = max(hdr_w.winfo_reqheight(), self._px(24))
+        sk_h = (
+            self.active_skills_lbl.winfo_reqheight()
+            if (hasattr(self, "active_skills_lbl") and self.active_skills_lbl.winfo_manager())
+            else 0
+        )
+        foot_h = (
+            max(self.ctx_foot_bar.winfo_reqheight(), self._px(20)) + 2
+            if (hasattr(self, "ctx_foot_bar") and self.ctx_foot_bar.winfo_manager())
+            else 0
+        )
+        target_h = hdr_h + sk_h + canvas_h + foot_h + self._px(12)
         self._saved_top_heights = (self._top_panel_max_h(), target_h)
         if not self._top_panels_hidden and not self._workspace_hidden and str(self.ctx_box) in self._pane_names():
             self.console_paned.paneconfigure(self.ctx_box, height=target_h)
         self.after_idle(self._update_ctx_more_indicator)
+        if not self._start_hidden and hasattr(self, "_sync_split_overlays"):
+            self.after_idle(self._sync_split_overlays)
         return target_h
 
     def _pane_names(self) -> list[str]:
@@ -3598,7 +3623,7 @@ class DevSysAdminHubApp(tk.Tk):
         if not self._top_panels_hidden:
             h1 = self.ctx_box.winfo_height()
             if h1 > 40:
-                self._saved_top_heights = (0, max(self._px(110), h1))
+                self._saved_top_heights = (0, h1)
             if hasattr(self, "ctx_body") and self.ctx_body.winfo_manager():
                 self.ctx_body.pack_forget()
             if hasattr(self, "_ctx_restore_btn") and not self._ctx_restore_btn.winfo_manager():
@@ -3609,16 +3634,14 @@ class DevSysAdminHubApp(tk.Tk):
             self.toggle_panels_btn.configure(text="\u25bc")
             self._hover_tips[self.toggle_panels_btn] = "Expand the Active Workspace panel."
         else:
-            _h0, h1 = self._saved_top_heights
             if hasattr(self, "_ctx_restore_btn") and self._ctx_restore_btn.winfo_manager():
                 self._ctx_restore_btn.pack_forget()
             if hasattr(self, "ctx_body") and not self.ctx_body.winfo_manager():
                 self.ctx_body.pack(fill="both", expand=True)
-            if str(self.ctx_box) in panes:
-                self.console_paned.paneconfigure(self.ctx_box, height=max(self._px(110), h1))
             self._top_panels_hidden = False
             self.toggle_panels_btn.configure(text="\u25b2")
             self._hover_tips[self.toggle_panels_btn] = "Collapse the Active Workspace panel."
+            self._autosize_ctx_box()
         self.after_idle(self._sync_split_overlays)
 
     def _activity_sash_indices(self) -> tuple[int, int] | None:
@@ -4329,20 +4352,80 @@ class DevSysAdminHubApp(tk.Tk):
         self._refresh_context_strip()
 
 
+    def _get_listed_llm_slots(self) -> list[dict]:
+        """Return up to MAX_LISTED_LLMS (3) visible LLM slots in slot order."""
+        return [
+            s for s in sorted(self._llm_slots or [], key=lambda x: int(x.get("slot") or 99))
+            if int(s.get("slot") or 0) not in self._console_hidden_llm_slots
+        ][:self.MAX_LISTED_LLMS]
+
+    def _next_available_llm_slot(self) -> int | None:
+        """Return the lowest available slot number in 1..MAX_LISTED_LLMS not currently listed, or None if full."""
+        listed = self._get_listed_llm_slots()
+        if len(listed) >= self.MAX_LISTED_LLMS:
+            return None
+        used = {int(s["slot"]) for s in listed}
+        for cand in range(1, self.MAX_LISTED_LLMS + 1):
+            if cand not in used:
+                return cand
+        return None
+
+    def _sync_add_llm_button(self) -> None:
+        """Show/enable '+ Add LLM' in LLMs mode when fewer than 3 LLMs are listed; disable at 3; hide in Tasks mode."""
+        btn = getattr(self, "_add_llm_btn", None)
+        if btn is None:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+            if getattr(self, "_ctx_list_mode", "llms") != "llms":
+                if btn.winfo_manager():
+                    btn.pack_forget()
+                return
+            if not btn.winfo_manager():
+                btn.pack(side="left", padx=(0, 6), before=self._ctx_mode_llms_btn)
+            can_add = self._next_available_llm_slot() is not None
+            if can_add:
+                btn.configure(
+                    state="normal", bg=BTN_EN_BG, fg=BTN_EN_FG,
+                    activebackground=BTN_EN_ACT, activeforeground=BTN_EN_FG,
+                    relief="raised", cursor="hand2",
+                )
+                self._hover_tips[btn] = f"Add a new LLM Server / Model (maximum {self.MAX_LISTED_LLMS} listed at one time)."
+            else:
+                btn.configure(
+                    state="disabled", bg=BTN_DIS_BG, fg=BTN_DIS_FG,
+                    activebackground=BTN_DIS_BG, activeforeground=BTN_DIS_FG,
+                    relief="flat", cursor="arrow",
+                )
+                self._hover_tips[btn] = (
+                    f"Maximum of {self.MAX_LISTED_LLMS} LLM Servers / Models are already listed. Remove one to add another."
+                )
+        except tk.TclError:
+            pass
+
+    def _add_console_llm_slot(self) -> bool:
+        """Open the inline LLM Setup form to add a new LLM Server / Model (maximum 3 listed at one time)."""
+        next_slot = self._next_available_llm_slot()
+        if next_slot is None:
+            msg = f"Maximum of {self.MAX_LISTED_LLMS} LLM Servers / Models can be listed at one time. Remove one first."
+            if hasattr(self, "activity_var"):
+                self.activity_var.set(msg)
+            self._sync_add_llm_button()
+            return False
+        self._change_console_llm_slot(next_slot, is_new=True)
+        return True
+
     def _remove_console_llm_slot(self, slot_num: int) -> bool:
-        """Remove an LLM slot from Console Active Workspace & disable it (when >1 LLM is listed; protects sole online LLM)."""
+        """Remove an LLM slot from Console Active Workspace & SQLite (when >1 LLM is listed; protects sole online LLM)."""
         snum = int(slot_num)
-        listed = [
-            int(x["slot"]) for x in self._llm_slots
-            if int(x["slot"]) not in self._console_hidden_llm_slots
-        ]
+        listed = [int(x["slot"]) for x in self._get_listed_llm_slots()]
         if len(listed) <= 1 or snum not in listed:
             self.activity_var.set("At least one LLM Server/Model must remain listed.")
             return False
         online = [
-            int(x["slot"]) for x in self._llm_slots
-            if int(x["slot"]) not in self._console_hidden_llm_slots
-            and bool(x.get("enabled", 1))
+            int(x["slot"]) for x in self._get_listed_llm_slots()
+            if bool(x.get("enabled", 1))
             and not self._is_llm_slot_offline(int(x["slot"]))
             and self._llm_slot_states.get(int(x["slot"]), ("gray", ""))[0] in ("green", "amber")
         ]
@@ -4352,27 +4435,18 @@ class DevSysAdminHubApp(tk.Tk):
         slot = next((x for x in self._llm_slots if int(x["slot"]) == snum), None)
         if not slot:
             return False
-        saved = bk.save_llm_slot(
-            snum,
-            str(slot.get("name") or f"LLM {snum}"),
-            str(slot.get("tier") or "Local"),
-            str(slot.get("provider") or "openai"),
-            str(slot.get("base_url") or ""),
-            str(slot.get("model") or ""),
-            int(slot.get("context_window") or 32768),
-            int(slot.get("max_tokens") or 16384),
-            False,
-            db_path=self._db_path,
-        )
-        self._llm_slots = [saved if int(x["slot"]) == snum else x for x in self._llm_slots]
-        self._console_hidden_llm_slots.add(snum)
-        self._llm_slot_states[snum] = ("gray", "Removed / Disabled")
+        removed_name = str(slot.get("name") or f"LLM {snum}")
+        if not (self._start_hidden and self._db_path is None):
+            bk.delete_llm_slot(snum, db_path=self._db_path)
+        self._llm_slots = [x for x in self._llm_slots if int(x["slot"]) != snum]
+        self._console_hidden_llm_slots.discard(snum)
+        self._llm_slot_states.pop(snum, None)
         if self._llm_in_use_slot == snum:
             self._llm_in_use_slot = None
         self._refresh_llm_dropdown()
         self._refresh_context_strip()
         self._refresh_llm_bar()
-        self.activity_var.set(f"Removed LLM {snum} ({saved.get('name', '')}) from Console Active Workspace.")
+        self.activity_var.set(f"Removed LLM {snum} ({removed_name}) from Console Active Workspace.")
         return True
 
     @staticmethod
@@ -4501,21 +4575,33 @@ class DevSysAdminHubApp(tk.Tk):
             self.activity_var.set(f"Could not open Chat UI ({u}): {ex}")
             return False
 
-    def _change_console_llm_slot(self, slot_num: int) -> None:
-        """Open a quick Console dialog to change an LLM slot's Server/Model without going to System Administration."""
-        slot = next((x for x in self._llm_slots if int(x["slot"]) == int(slot_num)), None)
-        if not slot:
-            return
+    def _change_console_llm_slot(self, slot_num: int, *, is_new: bool = False) -> None:
+        """Open a quick Console dialog to add or change an LLM slot's Server/Model."""
+        snum_i = int(slot_num)
+        if is_new:
+            slot = {"slot": snum_i, "name": "", "tier": "Local", "provider": "openai", "base_url": "", "model": ""}
+        else:
+            slot = next((x for x in self._llm_slots if int(x["slot"]) == snum_i), None)
+            if not slot:
+                return
         if not self._known_llm_servers:
             try:
-                self._known_llm_servers = bk.discover_active_llm_servers(db_path=self._db_path, scan_lan=False)
+                self._known_llm_servers = bk.discover_active_llm_servers(
+                    portable_root=Path(self.port_dir_v.get().strip() or str(bk.IDE_ROOT)) if hasattr(self, "port_dir_v") else bk.IDE_ROOT,
+                    db_path=self._db_path,
+                    slots=self._llm_slots,
+                    probe_live=False,
+                    include_cloud_catalog=True,
+                    scan_network=False,
+                )
             except Exception:
                 self._known_llm_servers = []
         dlg = ttk.Frame(self._console_inline_host, padding=10)
         hdr = tk.Frame(dlg, bg=UI_HDR_BG, bd=1, relief="groove")
         hdr.pack(fill="x", pady=(0, 6))
+        hdr_title = f"Add New LLM {snum_i} — Server & Model" if is_new else f"LLM {snum_i} Setup — Server & Model"
         tk.Label(
-            hdr, text=f"LLM {slot_num} Setup — Server & Model", bg=UI_HDR_BG, fg="#000000",
+            hdr, text=hdr_title, bg=UI_HDR_BG, fg="#000000",
             font=("Segoe UI", 9, "bold"), anchor="w", padx=8, pady=3,
         ).pack(side="left", fill="x", expand=True)
         ttk.Button(hdr, text="Back / Cancel", command=self._close_console_inline_panel).pack(side="right", padx=4, pady=2)
@@ -4536,7 +4622,13 @@ class DevSysAdminHubApp(tk.Tk):
         url_v = tk.StringVar(value=str(slot.get("base_url") or ""))
         mdl_v = tk.StringVar(value=str(slot.get("model") or ""))
         key_v = tk.StringVar(value="")
-        st_v = tk.StringVar(value="Choose a Server and Model, then click Apply.")
+        st_v = tk.StringVar(
+            value=(
+                "Select a discovered Server or enter a new Server / Model, then click Add LLM."
+                if is_new
+                else "Choose a Server and Model, then click Apply."
+            )
+        )
 
         ttk.Label(frm, text="LLM Server:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=3)
         srv_cb = ttk.Combobox(frm, textvariable=name_v, values=srv_names, width=42)
@@ -4731,6 +4823,14 @@ class DevSysAdminHubApp(tk.Tk):
         ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 4))
 
         def _apply() -> None:
+            if is_new:
+                if not mdl_v.get().strip():
+                    st_v.set("Please select or enter a Model name before adding.")
+                    return
+                listed_ids = {int(x["slot"]) for x in self._get_listed_llm_slots()}
+                if snum_i not in listed_ids and len(listed_ids) >= self.MAX_LISTED_LLMS:
+                    st_v.set(f"Maximum of {self.MAX_LISTED_LLMS} LLM Servers / Models are already listed.")
+                    return
             bk.invalidate_slot_inference_cache(int(slot_num))
             self._apply_console_llm_change(
                 slot_num, name_v.get(), tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get(),
@@ -4740,8 +4840,16 @@ class DevSysAdminHubApp(tk.Tk):
 
         bf = ttk.Frame(frm)
         bf.grid(row=9, column=0, columnspan=3, sticky="e", pady=(8, 0))
-        ttk.Button(bf, text="Apply", command=_apply, width=10).pack(side="left", padx=(0, 6))
+        ttk.Button(bf, text=("Add LLM" if is_new else "Apply"), command=_apply, width=10).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Cancel", command=self._close_console_inline_panel, width=10).pack(side="left")
+        dlg._is_new = is_new  # type: ignore[attr-defined]
+        dlg._slot_num = snum_i  # type: ignore[attr-defined]
+        dlg._name_v = name_v  # type: ignore[attr-defined]
+        dlg._tier_v = tier_v  # type: ignore[attr-defined]
+        dlg._prov_v = prov_v  # type: ignore[attr-defined]
+        dlg._url_v = url_v  # type: ignore[attr-defined]
+        dlg._mdl_v = mdl_v  # type: ignore[attr-defined]
+        dlg._apply_fn = _apply  # type: ignore[attr-defined]
         dlg._chat_link_lbl = chat_link_lbl  # type: ignore[attr-defined]
         dlg._chat_url_holder = chat_url_holder  # type: ignore[attr-defined]
         dlg._ctx_cb = ctx_cb  # type: ignore[attr-defined]
@@ -4749,8 +4857,10 @@ class DevSysAdminHubApp(tk.Tk):
         dlg._local_model_picker = picker_frame  # type: ignore[attr-defined]
         _sync_adv_visibility()
         self._show_console_inline_panel(dlg)
-        if _sync_model_lock():
+        if (not is_new) and _sync_model_lock():
             _fetch()
+        elif is_new:
+            _sync_model_lock()
 
     def _maybe_offer_compatible_local_model(self, slot_num: int, err_msg: str) -> bool:
         """If the bundled LocalLLM fails to load a model (too large / OOM / 500 load crash), offer hardware-matched Setup."""
@@ -6649,6 +6759,7 @@ class DevSysAdminHubApp(tk.Tk):
                     self._ctx_show_closed_chk.pack_forget()
         except tk.TclError:
             pass
+        self._sync_add_llm_button()
         self._ctx_structure_sig = None
         self._refresh_context_strip()
 
@@ -6912,9 +7023,11 @@ class DevSysAdminHubApp(tk.Tk):
                 if f"task_{tid}" in self._led_rows:
                     self._style_llm_row_label(self._led_rows[f"task_{tid}"][2], is_active)
         self._console_target_btns: dict[int, tuple[tk.Button, ...]] = {}
+        self._sync_add_llm_button()
         self._refresh_ctx_header_summary()
         self._update_send_state(set_activity=False)
         self._sync_console_toolbar_visibility()
+        self._autosize_ctx_box(max_items=8)
         self.after_idle(self._update_ctx_more_indicator)
 
     def _update_context_strip_in_place(self, listed_llms: list[dict]) -> None:
@@ -6944,6 +7057,7 @@ class DevSysAdminHubApp(tk.Tk):
         if avail_sig != getattr(self, "_llm_menu_avail_sig", None):
             self._llm_menu_avail_sig = avail_sig
             self._refresh_llm_dropdown()
+        self._sync_add_llm_button()
         self._refresh_ctx_header_summary()
         self._update_send_state(set_activity=False)
 
@@ -6955,10 +7069,7 @@ class DevSysAdminHubApp(tk.Tk):
         if getattr(self, "_ctx_list_mode", "llms") == "tasks":
             self._render_context_tasks_strip(p_col)
             return
-        listed_llms = [
-            s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
-            if int(s["slot"]) not in self._console_hidden_llm_slots
-        ]
+        listed_llms = self._get_listed_llm_slots()
         show_llm_remove = len(listed_llms) > 1
         sig = ("llms", tuple(int(s["slot"]) for s in listed_llms), show_llm_remove)
         if sig == self._ctx_structure_sig and (self._led_rows or not listed_llms):
@@ -6987,10 +7098,7 @@ class DevSysAdminHubApp(tk.Tk):
         self._console_llm_remove_btns: dict[int, tk.Button] = {}
         self._console_llm_toggle_switches: dict[int, ToggleSwitch] = {}
         self._console_llm_chat_links: dict[int, tk.Label] = {}
-        listed_llms = [
-            s for s in sorted(self._llm_slots, key=lambda x: int(x["slot"]))
-            if int(s["slot"]) not in self._console_hidden_llm_slots
-        ]
+        listed_llms = self._get_listed_llm_slots()
         show_llm_remove = len(listed_llms) > 1
         for s in listed_llms:
             snum = int(s["slot"])
@@ -7031,9 +7139,11 @@ class DevSysAdminHubApp(tk.Tk):
 
         # Workspaces & active LLM live cleanly in the Active Workspace header; folders live in Project Setup
         self._console_target_btns: dict[int, tuple[tk.Button, ...]] = {}
+        self._sync_add_llm_button()
         self._refresh_ctx_header_summary()
         self._update_send_state()
         self._sync_console_toolbar_visibility()
+        self._autosize_ctx_box(max_items=self.MAX_LISTED_LLMS)
         self.after_idle(self._update_ctx_more_indicator)
 
 

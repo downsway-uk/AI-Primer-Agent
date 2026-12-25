@@ -1370,6 +1370,14 @@ def delete_llm_slots_above(max_slot: int = 1, db_path: Path | None = None) -> in
         return int(cur.rowcount or 0)
 
 
+def delete_llm_slot(slot: int, db_path: Path | None = None) -> int:
+    """Delete a specific LLM slot (1..3) from SQLite llms table."""
+    init_db(db_path)
+    with _connect(db_path) as con:
+        cur = con.execute("DELETE FROM llms WHERE slot = ?", (int(slot),))
+        return int(cur.rowcount or 0)
+
+
 def save_llm_slot(
     slot: int,
     name: str,

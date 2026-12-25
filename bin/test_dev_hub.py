@@ -1953,8 +1953,92 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
     assert getattr(app, "_project_browse_btn", None) is not None and str(app._project_browse_btn.cget("text")) == "Browse"
     assert app._project_browse_btn.master == app.ctx_hdr_r, "Browse button must live in the Active Project header bar"
     assert hasattr(app, "_ctx_mode_llms_btn") and hasattr(app, "_ctx_mode_tasks_btn") and hasattr(app, "_ctx_show_closed_chk")
+    assert hasattr(app, "_add_llm_btn") and app._add_llm_btn.master == app.ctx_hdr_r and str(app._add_llm_btn.cget("text")) == "+ Add LLM"
     assert not app._ctx_show_closed_chk.winfo_manager(), "Show Closed checkbox must stay hidden in LLMs mode"
     assert hasattr(app, "ctx_ws_info_var") and "Active LLM" not in app.ctx_ws_info_var.get()
+
+    # Verify '+ Add LLM' button, strict max-3 limit, and automatic vertical height sizing for 1, 2, and 3 displayed LLMs
+    orig_add_slots = [dict(s) for s in app._llm_slots]
+    orig_add_states = dict(app._llm_slot_states)
+    orig_add_hidden = set(app._console_hidden_llm_slots)
+    try:
+        app._console_hidden_llm_slots.clear()
+        app._llm_slots = [
+            {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:11438/v1", "model": "qwen-test-1", "context_window": 32768, "max_tokens": 8192, "enabled": 1},
+        ]
+        app._llm_slot_states = {1: ("green", "Ready")}
+        app._ctx_structure_sig = None
+        app._refresh_context_strip()
+        assert len(app._get_listed_llm_slots()) == 1
+        assert bool(app._add_llm_btn.winfo_manager()) and str(app._add_llm_btn.cget("state")) == "normal"
+        h_1 = int(app._saved_top_heights[1])
+        c_1 = int(app.ctx_canvas.cget("height"))
+
+        # Add LLM 2 via '+ Add LLM' button handler
+        assert app._add_console_llm_slot() is True
+        dlg_add2 = app._console_active_inline
+        assert dlg_add2 is not None and getattr(dlg_add2, "_is_new", False) is True and getattr(dlg_add2, "_slot_num", 0) == 2
+        # Blank model must be rejected cleanly
+        dlg_add2._mdl_v.set("")
+        dlg_add2._apply_fn()
+        assert len(app._get_listed_llm_slots()) == 1 and app._console_active_inline is dlg_add2
+        dlg_add2._name_v.set("LAN Test")
+        dlg_add2._tier_v.set("LAN")
+        dlg_add2._prov_v.set("openai")
+        dlg_add2._url_v.set("http://192.168.0.99:11434/v1")
+        dlg_add2._mdl_v.set("lan-test-2")
+        dlg_add2._apply_fn()
+        assert [int(s["slot"]) for s in app._get_listed_llm_slots()] == [1, 2]
+        assert str(app._add_llm_btn.cget("state")) == "normal"
+        h_2 = int(app._saved_top_heights[1])
+        c_2 = int(app.ctx_canvas.cget("height"))
+        assert h_2 > h_1 and c_2 > c_1, f"Panel height must grow for 2 LLMs vs 1 LLM: h=({h_1},{h_2}) c=({c_1},{c_2})"
+
+        # Add LLM 3 via '+ Add LLM' -> hits maximum of 3 listed & disables button
+        assert app._add_console_llm_slot() is True
+        dlg_add3 = app._console_active_inline
+        assert dlg_add3 is not None and getattr(dlg_add3, "_is_new", False) is True and getattr(dlg_add3, "_slot_num", 0) == 3
+        dlg_add3._name_v.set("Cloud Gemini")
+        dlg_add3._tier_v.set("Cloud")
+        dlg_add3._prov_v.set("gemini")
+        dlg_add3._url_v.set("")
+        dlg_add3._mdl_v.set("gemini-2.5-flash")
+        dlg_add3._apply_fn()
+        assert [int(s["slot"]) for s in app._get_listed_llm_slots()] == [1, 2, 3]
+        assert str(app._add_llm_btn.cget("state")) == "disabled", "+ Add LLM must disable once 3 LLMs are listed"
+        assert app._add_console_llm_slot() is False, "Must refuse adding a 4th LLM when 3 are already listed"
+        h_3 = int(app._saved_top_heights[1])
+        c_3 = int(app.ctx_canvas.cget("height"))
+        assert h_3 > h_2 > h_1 and c_3 > c_2 > c_1, f"Heights must increase strictly 1<2<3: h=({h_1},{h_2},{h_3}) c=({c_1},{c_2},{c_3})"
+
+        # Removing slot 3 shrinks height back to 2-row height and re-enables '+ Add LLM'
+        assert app._remove_console_llm_slot(3) is True
+        assert [int(s["slot"]) for s in app._get_listed_llm_slots()] == [1, 2]
+        assert str(app._add_llm_btn.cget("state")) == "normal"
+        h_2b = int(app._saved_top_heights[1])
+        c_2b = int(app.ctx_canvas.cget("height"))
+        assert h_2b == h_2 and c_2b == c_2 and h_2b < h_3, (h_2b, h_2, h_3, c_2b, c_2)
+
+        # Switching to Tasks mode hides '+ Add LLM'; switching back to LLMs mode restores it
+        app.set_context_list_mode("tasks")
+        assert not app._add_llm_btn.winfo_manager(), "+ Add LLM must hide in Tasks mode"
+        app.set_context_list_mode("llms")
+        assert bool(app._add_llm_btn.winfo_manager()), "+ Add LLM must reappear in LLMs mode"
+    finally:
+        app._llm_slots = orig_add_slots
+        app._llm_slot_states = orig_add_states
+        app._console_hidden_llm_slots = orig_add_hidden
+        if app._db_path is not None:
+            for _s in orig_add_slots:
+                bk.save_llm_slot(
+                    int(_s["slot"]), str(_s.get("name") or ""), str(_s.get("tier") or "Local"),
+                    str(_s.get("provider") or "openai"), str(_s.get("base_url") or ""),
+                    str(_s.get("model") or ""), int(_s.get("context_window") or 32768),
+                    int(_s.get("max_tokens") or 16384), bool(_s.get("enabled", 1)),
+                    db_path=app._db_path,
+                )
+        app._ctx_structure_sig = None
+        app._refresh_context_strip()
     with tempfile.TemporaryDirectory(prefix="t11_ws_hdr_") as wtd:
         wpdir = Path(wtd) / "WebProj"
         pydir = Path(wtd) / "PyProj"
@@ -3327,6 +3411,10 @@ def test_15_cli_smoke_test_gate() -> str:
             assert not (dl_sim / "Software").exists() and not (dl_sim / "Data").exists()
             _mw, _mh = _wiz_sz._fit_minsize
             assert _mw >= _wiz_sz._scroll_body.winfo_reqwidth() and _mw >= 1000 and _mh >= 760, (_mw, _mh, _wiz_sz._scroll_body.winfo_reqwidth(), _wiz_sz._scroll_body.winfo_reqheight())
+            # Verify First-Run Setup progress bar moving indicator is styled blue
+            assert str(_wiz_sz.progress.cget("style")) == hsu.PROGRESS_BAR_STYLE
+            _pb_bg = str(hsu.ttk.Style(_wiz_sz).lookup(hsu.PROGRESS_BAR_STYLE, "background") or "").lower()
+            assert _pb_bg == hsu.PROGRESS_BAR_BLUE.lower(), f"Expected blue progress bar, got: {_pb_bg!r}"
             # Same high-level Project Type + 'All Services' + '+' custom type + Project Focus Areas as Project Explorer (NO superfluous Portable App Folder row)!
             assert list(_wiz_sz.project_type_cb["values"])[:3] == list(_hp_su.HIGH_LEVEL_PROJECT_TYPES), list(_wiz_sz.project_type_cb["values"])
             assert "All Services" in list(_wiz_sz.project_type_cb["values"])

@@ -33,6 +33,25 @@ UI_BG = "#f2f2f2"
 UI_CARD_BG = "#ffffff"
 UI_HDR_BG = "#e6e6e6"
 BTN_BG, BTN_FG, BTN_ACT = "#e6e6e6", "#000000", "#d6d6d6"
+PROGRESS_BAR_STYLE = "Blue.Horizontal.TProgressbar"
+PROGRESS_BAR_BLUE = "#2563eb"
+
+
+def _configure_blue_progressbar_style(widget: tk.Misc) -> str:
+    """Configure a crisp blue moving bar on the clam Horizontal.TProgressbar style."""
+    try:
+        st = ttk.Style(widget)
+        st.configure(
+            PROGRESS_BAR_STYLE,
+            background=PROGRESS_BAR_BLUE,
+            lightcolor="#3b82f6",
+            darkcolor="#1d4ed8",
+            troughcolor="#e2e8f0",
+            bordercolor="#cbd5e1",
+        )
+    except tk.TclError:
+        pass
+    return PROGRESS_BAR_STYLE
 
 # Strict dependency order for clean fresh-machine portable installs
 SETUP_COMPONENT_ORDER: tuple[str, ...] = (
@@ -1030,6 +1049,7 @@ class SetupWizardApp(tk.Tk):
             )
         except tk.TclError:
             pass
+        _configure_blue_progressbar_style(self)
 
         import hub_projects as _proj_init
         eff_app_dir = initial_dir or str(default_install_dir())
@@ -1305,7 +1325,7 @@ class SetupWizardApp(tk.Tk):
         # Progress + compact log
         self._prog_f = ttk.Frame(self)
         self._prog_f.pack(fill="x", padx=10, pady=(0, 4))
-        self.progress = ttk.Progressbar(self._prog_f, mode="determinate", maximum=100)
+        self.progress = ttk.Progressbar(self._prog_f, mode="determinate", maximum=100, style=PROGRESS_BAR_STYLE)
         self.progress.pack(fill="x")
         ttk.Label(self._prog_f, textvariable=self.status_var, font=("Segoe UI", 8)).pack(anchor="w", pady=(2, 0))
 
@@ -2625,7 +2645,8 @@ class LocalLLMModelPickerFrame(ttk.LabelFrame):
         self.download_btn = ttk.Button(ar, text="Download & Activate", command=self._download_and_activate, width=19)
         self.download_btn.pack(side="left")
 
-        self.progress = ttk.Progressbar(self, mode="determinate", maximum=100)
+        _configure_blue_progressbar_style(self)
+        self.progress = ttk.Progressbar(self, mode="determinate", maximum=100, style=PROGRESS_BAR_STYLE)
         self.progress.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(3, 2))
         ttk.Label(self, textvariable=self.status_var, foreground="#374151", font=("Segoe UI", 8)).grid(row=6, column=0, columnspan=3, sticky="w")
         self.refresh_recommendations()
