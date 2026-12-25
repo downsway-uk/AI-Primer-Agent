@@ -2467,6 +2467,31 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             app._style_llm_toggle(_loc_s)
     app._update_thinking_progress({"phase": "warm_ready"})
     assert "Context ready" in app.thinking_progress_var.get()
+    # Verify non-LocalLLM local servers (LM Studio :1234, Strata, Ollama) are NEVER mislabeled as 'LocalLLM' in status messages!
+    import hub_portable_llm as _pllm_nm
+    assert not _pllm_nm.is_portable_llm_slot({"slot": 1, "name": "Local LLM (:1234)", "base_url": "http://127.0.0.1:1234/v1"})
+    assert not _pllm_nm.is_portable_llm_slot({"slot": 1, "name": "LM Studio", "base_url": "http://127.0.0.1:1234/v1"})
+    assert not _pllm_nm.is_portable_llm_slot({"slot": 1, "name": "Strata", "base_url": "http://127.0.0.1:8080/v1"})
+    assert _pllm_nm.is_portable_llm_slot({"slot": 1, "name": "LocalLLM (llama-server :11438)", "base_url": "http://127.0.0.1:11438/v1"})
+    _orig_nm_slots = [dict(s) for s in app._llm_slots]
+    _orig_nm_states = dict(app._llm_slot_states)
+    try:
+        app._llm_slots = [{"slot": 1, "name": "LM Studio", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:1234/v1", "model": "qwen/qwen3.8-27b", "enabled": 1}]
+        app._llm_slot_states = {1: ("red", "Connection refused")}
+        app._update_thinking_progress({"phase": "warm_ready", "slot": 1})
+        assert app.thinking_progress_var.get() == "Context ready (LM Studio)", app.thinking_progress_var.get()
+        app._update_thinking_progress({"phase": "done"})
+        ok_lm, _b_lm, hint_lm1 = app._evaluate_llm_readiness(slot_num=1)
+        ok_all, _b_all, hint_lma = app._evaluate_llm_readiness(slot_num=None)
+        assert (not ok_lm) and "LM Studio" in hint_lm1 and "LocalLLM" not in hint_lm1, hint_lm1
+        assert (not ok_all) and "LM Studio" in hint_lma and "LocalLLM" not in hint_lma, hint_lma
+        import hub_auto_router as _ar_nm
+        _lad, _rsn, _et, _sn = _ar_nm.build_failover_ladder({"messages": [{"role": "user", "content": "hi"}]}, app._llm_slots, app._llm_slot_states)
+        assert (not _lad) and "LM Studio" in _rsn and "LocalLLM" not in _rsn, _rsn
+    finally:
+        app._llm_slots = _orig_nm_slots
+        app._llm_slot_states = _orig_nm_states
+        app._update_thinking_progress({"phase": "done"})
     # Verify prewarm_local_context() caps oversized startup prefixes (>1200 tokens) to a fast compact warm-up (never grinding 3+ mins)
     import hub_auto_router as _ar_pw
     pw_seen: list[dict] = []

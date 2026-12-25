@@ -2812,17 +2812,24 @@ def is_portable_llm_slot(slot: dict | None, portable_root: Path | None = None) -
             pass
     name = str(slot.get("name") or "").strip().lower()
     url = str(slot.get("base_url") or "").strip()
-    if any(k in name for k in ("localllm", "local llm", "portable", "llama-server", "llama.cpp")):
-        return True
+    external_markers = ("lm studio", "lmstudio", "strata", "ollama", "jan", "vllm", "anythingllm", "openrouter", "openai", "gemini", "anthropic", "claude", "groq", "deepseek", "mistral")
+    if any(m in name for m in external_markers):
+        return False
     if url:
         try:
             parsed = urllib.parse.urlparse(url)
             host = (parsed.hostname or "").strip().lower()
             port = parsed.port
-            if host in ("127.0.0.1", "localhost", "::1") and port in pllm_ports:
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                return False
+            if port in (1234, 11434, 1337, 3001):
+                return False
+            if port in pllm_ports:
                 return True
         except Exception:
             pass
+    if any(k in name for k in ("localllm", "portable", "llama-server", "llama.cpp")):
+        return True
     return False
 
 

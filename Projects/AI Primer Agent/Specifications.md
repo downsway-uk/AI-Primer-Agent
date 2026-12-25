@@ -748,6 +748,9 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   - When a newer version is available, flips the bottom-right version badge to a clickable bold blue **`Update Available (vX.Y.Z) ↗`** pill and displays a dismissible single-line top banner (**`Upgrade Now`**, **`GitHub`**, **`Later`**).
   - `AppUpdateDialog` displays version details, release/commit notes, data-safety notice, a live blue progress bar (`Blue.Horizontal.TProgressbar`), and **`Upgrade & Restart`**, **`View on GitHub`**, **`Skip This Update`**, and **`Later`/`Cancel`** actions.
   - Downloads `AI_Primer_Agent.exe` to temp staging, verifies Windows PE `MZ` header + minimum size + exact expected size + Git blob SHA-1 / SHA-256 checksum, then performs a safe backup (`.exe.bak`) + detached PowerShell 5.1 PID-wait atomic swap + rollback-on-failure + `--post-upgrade` relaunch (`run_post_upgrade_refresh()` non-destructively refreshes bundled `Templates/`, `Skills/`, `SysAdmin/`, and MCP helpers while preserving all user `Projects/`, `Data/hub.db`, `Data/vault.dpapi`, `LocalLLM/`, and `Software/`).
+- **Accurate Non-LocalLLM Server Status Naming (`bin\hub_portable_llm.py`, `bin\hub_setup_ui.py`, `bin\hub_auto_router.py`, `bin\dev_hub.py`):**
+  - Tightens `is_portable_llm_slot()` to match managed `LocalLLM` (`llama-server`) ports strictly and exclude external local servers (`LM Studio`, `Strata`, `Ollama`, `Jan`, `vLLM`, `Local LLM (:1234)`).
+  - Replaces hardcoded `"LocalLLM"` status/readiness/context messages (`Context ready (<Server Name>)`, offline readiness hints, Auto-Router unavailability/context guidance) with the actual configured server name (reserving `"LocalLLM"` exclusively for managed portable `llama-server` slots) and labels detected/known localhost ports (`:1234` -> `LM Studio (:1234)`, `:11434` -> `Ollama (:11434)`, `:1337` -> `Jan (:1337)`) clearly in First-Run Setup.
 
 ---
 

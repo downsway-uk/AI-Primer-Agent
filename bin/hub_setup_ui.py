@@ -2016,8 +2016,20 @@ class SetupWizardApp(tk.Tk):
             is_loc = host in ("127.0.0.1", "localhost", "::1")
             tier = "Local" if is_loc else "LAN"
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            det_match = next(
+                (s for s in (self._detected_servers or []) if str(s.get("base_url") or "").strip().rstrip("/").lower() == norm.rstrip("/").lower()),
+                None,
+            )
+            if det_match and str(det_match.get("name") or "").strip():
+                srv_name = str(det_match["name"]).strip()
+            else:
+                known_loc = {1234: "LM Studio", 11434: "Ollama", 1337: "Jan"}
+                if is_loc and port in known_loc:
+                    srv_name = f"{known_loc[port]} (:{port})"
+                else:
+                    srv_name = f"{'Local' if is_loc else f'LAN ({host})'} LLM (:{port})"
             return {
-                "name": f"{'Local' if is_loc else f'LAN ({host})'} LLM (:{port})",
+                "name": srv_name,
                 "tier": tier, "provider": "openai", "base_url": norm, "model": mdl,
             }, "", ""
         if mode == "existing_local_llm":

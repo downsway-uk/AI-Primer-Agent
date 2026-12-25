@@ -927,6 +927,24 @@ def compact_payload_for_context(
     }
 
 
+def _describe_primary_server_hint(slots: list[dict[str, Any]] | None) -> tuple[str, bool]:
+    """Return (friendly_server_name, has_managed_localllm) without assuming non-LocalLLM servers are LocalLLM."""
+    import hub_portable_llm as _pllm
+
+    ordered = sorted((slots or []), key=lambda x: int(x.get("slot") or 99))
+    for s in ordered:
+        try:
+            if _pllm.is_portable_llm_slot(s):
+                return "LocalLLM", True
+        except Exception:
+            pass
+    for s in ordered:
+        nm = str(s.get("name") or "").strip()
+        if nm:
+            return nm, False
+    return "your LLM server", False
+
+
 def build_failover_ladder(
     body: dict[str, Any],
     slots: list[dict[str, Any]],
@@ -965,9 +983,10 @@ def build_failover_ladder(
 
     online_enabled = [s for s in enabled if not _is_known_offline(s)]
     if not online_enabled:
+        srv_lbl, _has_pllm = _describe_primary_server_hint(slots)
         return (
             [],
-            "No active (online) LLM servers/models are currently available. Start LocalLLM or enable an online LLM server in Active Project.",
+            f"No active (online) LLM servers/models are currently available. Start {srv_lbl} or enable an online LLM server in Active Project.",
             est_tokens,
             (sens_level != "none"),
         )
@@ -1187,7 +1206,7 @@ def format_user_friendly_router_error(
         mdl_part = f" ('{model_id}')" if model_id else ""
         return (
             f"The selected AI model{mdl_part} is not currently loaded on {sname}. "
-            "Open LLM Setup to choose an available model or start LocalLLM."
+            f"Open LLM Setup to choose an available model or start {sname}."
         )
     if status >= 500 or "timed out" in low or "timeout" in low:
         return (
@@ -2020,6 +2039,8 @@ class AutoRouterServer:
         base_url = str(slot.get("base_url") or "").strip().rstrip("/")
         model_id = str(slot.get("model") or "").strip()
         snum = int(slot.get("slot") or 1)
+        import hub_portable_llm as _pllm
+        srv_name = "LocalLLM" if _pllm.is_portable_llm_slot(slot) else (str(slot.get("name") or "").strip() or "Local LLM")
         if not base_url or not model_id or not bk.is_localhost_url(base_url):
             return False
         snap = rg.load_kv_prefix_snapshot(cache_dir, mode=mode)
@@ -2073,7 +2094,7 @@ class AutoRouterServer:
         def _warm_worker() -> None:
             t0 = time.monotonic()
             wall0 = time.time()
-            self._emit_thinking({"phase": "warming", "model": model_id, "slot": snum, "pct": 0, "elapsed_s": 0.0})
+            self._emit_thinking({"phase": "warming", "model": model_id, "slot": snum, "server": srv_name, "pct": 0, "elapsed_s": 0.0})
             done_ev = threading.Event()
             ok_flag = [False]
 
@@ -2121,16 +2142,16 @@ class AutoRouterServer:
                 pf = _read_local_prefill_progress(base_url, wall0)
                 if pf is not None:
                     self._emit_thinking({
-                        "phase": "warming", "model": model_id, "slot": snum,
+                        "phase": "warming", "model": model_id, "slot": snum, "server": srv_name,
                         "pct": pf["pct"], "tps": pf["tps"], "est_rem_s": pf["est_rem_s"], "elapsed_s": el,
                     })
                 else:
-                    self._emit_thinking({"phase": "warming", "model": model_id, "slot": snum, "pct": 0, "elapsed_s": el})
+                    self._emit_thinking({"phase": "warming", "model": model_id, "slot": snum, "server": srv_name, "pct": 0, "elapsed_s": el})
             with self._warm_lock:
                 if my_gen != self._warm_gen:
                     return
             if ok_flag[0]:
-                self._emit_thinking({"phase": "warm_ready", "model": model_id, "slot": snum, "elapsed_s": round(time.monotonic() - t0, 1)})
+                self._emit_thinking({"phase": "warm_ready", "model": model_id, "slot": snum, "server": srv_name, "elapsed_s": round(time.monotonic() - t0, 1)})
             else:
                 self._emit_thinking({"phase": "done", "model": "", "slot": 0})
 
@@ -2264,11 +2285,17 @@ class AutoRouterServer:
             })
             low_r = (reason or "").lower()
             if "no active (online)" in low_r or "no enabled llm" in low_r:
+                srv_lbl, has_pllm = _describe_primary_server_hint(all_slots)
+                start_line = (
+                    "- Turn ON the LocalLLM toggle switch in the Active Project strip, OR\n"
+                    if has_pllm
+                    else f"- Start {srv_lbl} and ensure it is enabled in the Active Project strip, OR\n"
+                )
                 friendly = (
                     "No active (online) LLM server/model is currently available.\n\n"
                     "To continue:\n"
-                    "- Turn ON the LocalLLM toggle switch in the Active Project strip, OR\n"
-                    "- Enable/configure an online LAN or Cloud LLM server via 'Setup' in Active Project."
+                    + start_line
+                    + "- Enable/configure an online Local, LAN, or Cloud LLM server via 'Setup' in Active Project."
                 )
                 self._send_synthetic_chat_reply(
                     handler, AUTO_ROUTER_MODEL_ID, friendly, want_stream=bool(body.get("stream")), slot_num=0,
@@ -2810,6 +2837,12 @@ class AutoRouterServer:
             # On streaming Cline requests, return a clean HTTP 200 SSE guidance reply so Cline's built-in
             # 4xx auto-retry loop does NOT immediately re-send the request and spam the user again!
             if want_stream:
+                srv_lbl_e, has_pllm_e = _describe_primary_server_hint(all_slots)
+                ctx_hint_e = (
+                    "- Increase the Context Window in LLM 'Setup' (or turn ON LocalLLM if stopped), OR\n"
+                    if has_pllm_e
+                    else f"- Increase the Context Window in LLM 'Setup' (or start {srv_lbl_e} if stopped), OR\n"
+                )
                 guidance = (
                     declined_msg
                     if declined_action == "new_session"
@@ -2817,8 +2850,8 @@ class AutoRouterServer:
                         f"[Auto-Router] {declined_msg}\n\n"
                         "Because the current LLM could not complete this request as-is, you can:\n"
                         "- Click 'Clear Cline' to archive & clear accumulated context and continue on your Local LLM,\n"
-                        "- Increase the Context Window in LLM 'Setup' (or turn ON LocalLLM if stopped), OR\n"
-                        "- Select another online LLM in the Active Project dropdown."
+                        + ctx_hint_e
+                        + "- Select another online LLM in the Active Project dropdown."
                     )
                 )
                 self._send_synthetic_chat_reply(handler, AUTO_ROUTER_MODEL_ID, guidance, want_stream=True, slot_num=0)

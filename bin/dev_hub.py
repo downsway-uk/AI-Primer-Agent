@@ -2395,6 +2395,44 @@ class DevSysAdminHubApp(tk.Tk):
                 return True
         return False
 
+    def _slot_display_server_name(self, slot_num: int | None = None, *, fallback: str = "") -> str:
+        """Return the configured friendly server name for slot_num (returns 'LocalLLM' ONLY for managed LocalLLM slots)."""
+        slots = sorted((self._llm_slots or []), key=lambda x: int(x.get("slot") or 99))
+        target = None
+        if slot_num is not None:
+            try:
+                sn_i = int(slot_num)
+                target = next((s for s in slots if int(s.get("slot") or 0) == sn_i), None)
+            except (TypeError, ValueError):
+                target = None
+        if target is None and slots:
+            target = next((s for s in slots if s.get("enabled", 1) and (s.get("model") or "").strip()), slots[0])
+        if target is None:
+            return fallback
+        sn = int(target.get("slot") or 0)
+        if sn and self._is_local_llm_slot(sn):
+            return "LocalLLM"
+        nm = str(target.get("name") or "").strip()
+        return nm or fallback
+
+    def _offline_llm_action_hint(self, slot_num: int | None = None) -> str:
+        """Return an accurate action hint for offline LLMs (says 'turn ON LocalLLM' ONLY if a managed LocalLLM slot is configured)."""
+        if slot_num is not None:
+            try:
+                sn = int(slot_num)
+                if self._is_local_llm_slot(sn):
+                    return "turn ON LocalLLM"
+                nm = self._slot_display_server_name(sn, fallback=f"LLM {sn}")
+                return f"start {nm}"
+            except (TypeError, ValueError):
+                pass
+        for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot") or 99)):
+            sn = int(s.get("slot") or 0)
+            if sn and self._is_local_llm_slot(sn):
+                return "turn ON LocalLLM"
+        nm = self._slot_display_server_name(None, fallback="your LLM server")
+        return f"start {nm}"
+
     def _evaluate_llm_readiness(self, slot_num: int | None = None) -> tuple[bool, str, str]:
         """Return (can_send, badge_text, hint_text) for Cline UI (slot_num=None) or Chat UI (specific slot_num)."""
         if getattr(self, "_closing", False) or (hasattr(self, "_closing_event") and self._closing_event.is_set()):
@@ -2439,7 +2477,9 @@ class DevSysAdminHubApp(tk.Tk):
                 return True, "", ""
             if loading:
                 return False, "Loading...", f"LLM {slot_num} is loading ({msg}) \u2014 draft freely; Send unlocks once Ready."
-            return False, "LLM Offline", f"LLM {slot_num} is offline ({msg}) \u2014 turn ON LocalLLM or select an online LLM."
+            srv_lbl_1 = self._slot_display_server_name(int(slot_num), fallback=f"LLM {slot_num}")
+            act_h_1 = self._offline_llm_action_hint(int(slot_num))
+            return False, "LLM Offline", f"LLM {slot_num} ({srv_lbl_1}) is offline ({msg}) \u2014 {act_h_1} or select an online LLM."
 
         # Cline UI: gate Send whenever server/model/context is actively starting, loading, or processing a turn
         if think_phase in ("local_llm_starting", "loading", "warming", "prefill", "thinking", "responding"):
@@ -2447,7 +2487,7 @@ class DevSysAdminHubApp(tk.Tk):
             return False, "Loading...", f"{prog} \u2014 draft & attach files freely; Send unlocks once Ready."
 
         if not enabled:
-            return False, "LLM Offline", "No LLM server / model is online \u2014 turn ON LocalLLM or enable an online LLM."
+            return False, "LLM Offline", f"No LLM server / model is online \u2014 {self._offline_llm_action_hint()} or enable an online LLM."
 
         is_auto = bool(self._llm_auto_var.get()) if hasattr(self, "_llm_auto_var") else True
         if not is_auto:
@@ -2464,12 +2504,13 @@ class DevSysAdminHubApp(tk.Tk):
                 last_msg = msg
             if any_loading:
                 return False, "Loading...", f"Selected LLM is loading ({last_msg}) \u2014 draft & attach freely; Send unlocks once Ready."
-            return False, "LLM Offline", f"Selected LLM is offline ({last_msg}) \u2014 turn ON LocalLLM or pick an online LLM."
+            sel_hint = self._offline_llm_action_hint(sel_slots[0] if len(sel_slots) == 1 else None)
+            return False, "LLM Offline", f"Selected LLM is offline ({last_msg}) \u2014 {sel_hint} or pick an online LLM."
 
         # If LocalLLM (primary) is actively starting/verifying, wait for it rather than letting a Cloud fallback prematurely unlock Send
         if busy_tok in ("starting", "verifying"):
             return False, "Loading...", "Starting LocalLLM server & loading model \u2014 draft & attach files freely; Send unlocks once Ready."
-        # If the primary enabled slot (lowest slot number, typically LocalLLM) is still checking/loading, wait for it
+        # If the primary enabled slot (lowest slot number) is still checking/loading, wait for it
         prim_ok, prim_loading, prim_msg = _check_one(int(enabled[0]["slot"]))
         if prim_loading:
             return False, "Loading...", f"Primary LLM is loading ({prim_msg}) \u2014 draft & attach files freely; Send unlocks once Ready."
@@ -2483,7 +2524,7 @@ class DevSysAdminHubApp(tk.Tk):
             any_loading = any_loading or loading
         if any_loading:
             return False, "Loading...", "LLM server / model is loading \u2014 draft & attach files freely; Send unlocks once Ready."
-        return False, "LLM Offline", "No LLM server / model is online \u2014 turn ON LocalLLM or enable an online LLM."
+        return False, "LLM Offline", f"No LLM server / model is online \u2014 {self._offline_llm_action_hint()} or enable an online LLM."
 
     def _send_embedded_cline_input(self) -> bool:
         """Submit the text currently typed in the Embedded Cline console (gated on LLM readiness)."""
@@ -2601,8 +2642,9 @@ class DevSysAdminHubApp(tk.Tk):
             self._sync_composer_llm_readiness()
             return
         if phase == "warm_ready":
+            srv_lbl = str(info.get("server") or "").strip() or self._slot_display_server_name(info.get("slot"), fallback="")
             if hasattr(self, "thinking_progress_var"):
-                self.thinking_progress_var.set("Context ready (LocalLLM)")
+                self.thinking_progress_var.set(f"Context ready ({srv_lbl})" if srv_lbl else "Context ready")
             if hasattr(self, "thinking_progress_lbl"):
                 self.thinking_progress_lbl.configure(bg="#dcfce7", fg="#14532d")
             self._sync_composer_llm_readiness()
@@ -4432,7 +4474,7 @@ class DevSysAdminHubApp(tk.Tk):
             if hasattr(self, "llm_cb"):
                 self._bind_hover(
                     self.llm_cb,
-                    "No active (online) LLM servers/models are available. Start LocalLLM or enable/configure an online LLM server in Active Project.",
+                    f"No active (online) LLM servers/models are available. {self._offline_llm_action_hint().capitalize()} or enable/configure an online LLM server in Active Project.",
                 )
             return
         if hasattr(self, "llm_cb"):
@@ -7518,7 +7560,7 @@ class DevSysAdminHubApp(tk.Tk):
             reason = f"Not Ready: {cli_agent} CLI is not installed - install it on the Software tab."
         elif not has_any_llm:
             reason = (
-                "No active (online) LLM servers/models available — turn ON LocalLLM or enable/configure an online LLM in Active Project."
+                f"No active (online) LLM servers/models available — {self._offline_llm_action_hint()} or enable/configure an online LLM in Active Project."
             )
         elif (not direct_no_proj) and (not dir_ok):
             reason = "Not Ready: Project folder does not exist - click 'Browse', 'Open Project', or 'New Project'."

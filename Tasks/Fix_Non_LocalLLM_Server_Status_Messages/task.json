@@ -1,0 +1,17 @@
+{
+  "title": "Fix Cosmetic Status Messages Assuming Local Server Is Always LocalLLM",
+  "item_type": "Error",
+  "status": "Completed",
+  "created_at": "2026-12-25",
+  "closed_at": "2026-12-25",
+  "spec_refs": ["SPEC-65"],
+  "files_changed": [
+    "bin/hub_portable_llm.py",
+    "bin/hub_setup_ui.py",
+    "bin/hub_auto_router.py",
+    "bin/dev_hub.py",
+    "bin/test_dev_hub.py",
+    "Specifications.md",
+    "Testing.md"
+  ]
+}
