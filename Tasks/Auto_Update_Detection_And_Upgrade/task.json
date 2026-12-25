@@ -1,0 +1,16 @@
+{
+  "title": "Automatic GitHub Update Detection & Atomic Self-Upgrade for AI_Primer_Agent.exe",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "created_at": "2026-12-25",
+  "closed_at": "2026-12-25",
+  "spec_refs": ["SPEC-65"],
+  "files_changed": [
+    "bin/hub_updater.py",
+    "bin/dev_hub.py",
+    "Scripts/build_exe.ps1",
+    "bin/test_dev_hub.py",
+    "Specifications.md",
+    "Testing.md"
+  ]
+}

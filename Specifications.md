@@ -735,6 +735,19 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   - Removing a listed LLM (`_remove_console_llm_slot()`) persists removal via `delete_llm_slot()` in SQLite `llms`, re-enables `+ Add LLM`, and keeps at least 1 LLM listed.
 - **Dynamic Vertical Height Auto-Sizing (`bin\dev_hub.py::_autosize_ctx_box`):**
   - Removes the fixed 3-row minimum floor (`min_btn_h`) so `ctx_canvas` and `ctx_box` dynamically resize to fit the exact number of displayed rows (1, 2, or 3 LLMs in `LLMs` mode, or up to 8 rows in `Tasks` mode) whenever LLMs are added/removed, modes toggle, or the panel expands, resyncing embedded Cline overlays cleanly.
+- **Context-Aware `Enter` Key Handling in Embedded Cline (`bin\hub_embedded_cline.py`):**
+  - Restricts `Enter -> newline (0x0A)` interception strictly to when Cline's main instruction composer is positively active on screen (`is_cline_in_instruction_composer()` / `is_cline_awaiting_enter_response()`), sampled asynchronously (~180ms) via a lock-protected, cached-PID `<1 ms` viewport reader (`capture_console_visible_tail()`).
+  - Defaults safely to passthrough (`_cline_in_instruction_composer = False`) on startup and passes `VK_RETURN` (`WM_KEYDOWN`/`WM_KEYUP`, paired via `swallowed_enter_down`) completely untouched whenever Cline is displaying interactive confirmation, selection, or question prompts (e.g., folder trust `* Do you trust the files in this folder?` / `↑/↓ to navigate • Enter: confirm`, tool approvals `Enter to confirm, Esc to cancel`, `ask_question` pickers `Enter to select`, settings/update prompts, or `[Y/n]`), while ignoring older conversation prose scrolled above the composer box divider.
+
+### SPEC-65: Automatic GitHub Update Detection & Atomic Self-Upgrade (`AI_Primer_Agent.exe`)
+- **Dual-Channel Zero-Quota Update Detection (`bin\hub_updater.py`, `Scripts\build_exe.ps1`):**
+  - Checks `https://github.com/downsway-uk/AI-Primer-Agent` silently in the background after startup (6-hour cooldown, skipped in headless tests / `--smoke-test`) and on demand via the bottom-right version badge (`v2.1.0`), using AV-safe `curl.exe --ssl-no-revoke` with `urllib` fallback.
+  - Supports both **GitHub Releases** (`releases/latest` with `AI_Primer_Agent.exe` asset) and the **`main` branch** (`contents/AI_Primer_Agent.exe` exact Git blob SHA-1 + commit timestamp + `bin/hub_updater.py` `APP_VERSION` + zero-API-quota `commits/main.atom` fallback), preventing false downgrade prompts on freshly built local EXEs.
+  - `Scripts\build_exe.ps1` dynamically reads `APP_VERSION` from `bin\hub_updater.py` to stamp Windows PE `FileVersion`/`ProductVersion` and bundles `hub_updater`.
+- **Non-Intrusive Update Banner, Upgrade Dialog & Safe Atomic Self-Swap (`bin\dev_hub.py`, `bin\hub_updater.py`):**
+  - When a newer version is available, flips the bottom-right version badge to a clickable bold blue **`Update Available (vX.Y.Z) ↗`** pill and displays a dismissible single-line top banner (**`Upgrade Now`**, **`GitHub`**, **`Later`**).
+  - `AppUpdateDialog` displays version details, release/commit notes, data-safety notice, a live blue progress bar (`Blue.Horizontal.TProgressbar`), and **`Upgrade & Restart`**, **`View on GitHub`**, **`Skip This Update`**, and **`Later`/`Cancel`** actions.
+  - Downloads `AI_Primer_Agent.exe` to temp staging, verifies Windows PE `MZ` header + minimum size + exact expected size + Git blob SHA-1 / SHA-256 checksum, then performs a safe backup (`.exe.bak`) + detached PowerShell 5.1 PID-wait atomic swap + rollback-on-failure + `--post-upgrade` relaunch (`run_post_upgrade_refresh()` non-destructively refreshes bundled `Templates/`, `Skills/`, `SysAdmin/`, and MCP helpers while preserving all user `Projects/`, `Data/hub.db`, `Data/vault.dpapi`, `LocalLLM/`, and `Software/`).
 
 ---
 

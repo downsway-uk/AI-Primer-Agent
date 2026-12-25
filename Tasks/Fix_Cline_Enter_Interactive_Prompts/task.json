@@ -1,0 +1,14 @@
+{
+  "title": "Fix Cline Enter Key Override on Interactive Confirmation & Question Prompts",
+  "item_type": "Error",
+  "status": "Completed",
+  "created_at": "2026-12-25",
+  "closed_at": "2026-12-25",
+  "spec_refs": ["SPEC-64"],
+  "files_changed": [
+    "bin/hub_embedded_cline.py",
+    "bin/test_dev_hub.py",
+    "Specifications.md",
+    "Testing.md"
+  ]
+}

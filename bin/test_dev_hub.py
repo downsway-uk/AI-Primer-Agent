@@ -202,7 +202,78 @@ def test_04_error_formatting_and_meipass_sanitizer() -> str:
         assert res_cln == {"session": 1, "app": 1, "mei": 2}, res_cln
         assert not reg_f.exists() and not stale_app.exists() and not stale_marked.exists() and not stale_legacy.exists()
         assert foreign_mei.is_dir() and live_marked.is_dir()
-    return "CLI error formatting, _MEIPASS child env/DLL isolator & automatic temp cleanup verified"
+
+        # Verify hub_updater version compare, PE/SHA integrity, mock Release/main/Atom detection & atomic upgrade
+        import hub_updater as _hupd
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        assert _hupd.parse_version("v2.1.0.0") == (2, 1) and _hupd.is_newer_version("v2.2.0", "2.1.0") is True
+        assert _hupd.is_newer_version("2.1.0", "2.1.0") is False and _hupd.is_newer_version("2.0.9", "2.1.0") is False
+        old_exe = troot / "AI_Primer_Agent.exe"
+        old_exe.write_bytes(b"MZ" + b"OLD_EXE_DATA" * 100)
+        new_bytes = b"MZ" + b"NEW_EXE_V29_" * 120
+        stg_sample = troot / "sample.exe"
+        stg_sample.write_bytes(new_bytes)
+        new_git_sha, new_sha256 = _hupd.compute_git_blob_sha1(stg_sample), _hupd.compute_file_sha256(stg_sample)
+        assert _hupd.verify_downloaded_exe(stg_sample, expected_size=len(new_bytes), expected_git_sha=new_git_sha, expected_sha256=new_sha256, min_bytes=64)[0]
+        bad_f = troot / "bad.exe"
+        bad_f.write_bytes(b"<!DOCTYPE html>404" * 20)
+        assert not _hupd.verify_downloaded_exe(bad_f, min_bytes=64)[0]
+        assert not _hupd.verify_downloaded_exe(stg_sample, expected_git_sha="0" * 40, min_bytes=64)[0]
+
+        mode_box, port_box = ["release"], [0]
+
+        class _MockGH(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _send(self, code: int, payload: bytes, ct: str = "application/json") -> None:
+                self.send_response(code); self.send_header("Content-Type", ct); self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
+            def do_GET(self):
+                m, p = mode_box[0], self.path
+                dl = f"http://127.0.0.1:{port_box[0]}/dl"
+                if p == "/rel":
+                    if m == "release":
+                        self._send(200, json.dumps({"tag_name": "v2.9.0", "name": "v2.9.0", "published_at": "2027-01-05T12:00:00Z", "body": "Notes", "assets": [{"name": "AI_Primer_Agent.exe", "size": len(new_bytes), "digest": f"sha256:{new_sha256}", "browser_download_url": dl}]}).encode())
+                    else:
+                        self._send(404, b"")
+                elif p == "/cnt":
+                    if m == "ratelimit": self._send(403, b""); return
+                    sha_o = _hupd.compute_git_blob_sha1(old_exe) if m == "same" else new_git_sha
+                    self._send(200, json.dumps({"sha": sha_o, "size": len(new_bytes), "download_url": dl}).encode())
+                elif p == "/cmt":
+                    if m == "ratelimit": self._send(403, b""); return
+                    dt_s = "2020-01-01T00:00:00Z" if m == "older" else "2099-01-01T00:00:00Z"
+                    self._send(200, json.dumps([{"sha": "abc1234", "commit": {"message": "Build", "committer": {"date": dt_s}}}]).encode())
+                elif p == "/raw":
+                    self._send(200, (f'APP_VERSION = "{"2.9.1" if m == "ratelimit" else _hupd.APP_VERSION}"\n').encode(), "text/plain")
+                elif p == "/atom":
+                    self._send(200, b'<feed><entry><id>Commit/deadbeef</id><updated>2099-01-02T00:00:00Z</updated><title>Atom</title><link href="https://github.com/downsway-uk/AI-Primer-Agent"/></entry></feed>', "application/xml")
+                elif p == "/dl":
+                    self._send(200, new_bytes, "application/octet-stream")
+                else:
+                    self._send(404, b"")
+
+        msrv = ThreadingHTTPServer(("127.0.0.1", 0), _MockGH)
+        port_box[0] = msrv.server_address[1]
+        bu = f"http://127.0.0.1:{port_box[0]}"
+        threading.Thread(target=msrv.serve_forever, daemon=True).start()
+        try:
+            kw = dict(target_exe=old_exe, releases_api_url=f"{bu}/rel", exe_contents_api_url=f"{bu}/cnt", exe_commits_api_url=f"{bu}/cmt", raw_updater_url=f"{bu}/raw", atom_url=f"{bu}/atom", raw_exe_url=f"{bu}/dl")
+            assert _hupd.check_for_app_update(**kw)["update_available"] is True
+            mode_box[0] = "newer"; r_n = _hupd.check_for_app_update(**kw); assert r_n["update_available"] and r_n["source"] == "main"
+            mode_box[0] = "same"; assert not _hupd.check_for_app_update(**kw)["update_available"]
+            mode_box[0] = "older"; assert not _hupd.check_for_app_update(**kw)["update_available"]
+            mode_box[0] = "ratelimit"; r_rl = _hupd.check_for_app_update(**kw); assert r_rl["update_available"] and r_rl["latest_version"] == "2.9.1"
+            stg_d = troot / "upd_stg"
+            stg_f = stg_d / "AI_Primer_Agent.exe.new"
+            assert _hupd.download_update_exe(f"{bu}/dl", stg_f, expected_size=len(new_bytes), expected_git_sha=new_git_sha, expected_sha256=new_sha256, min_bytes=64)[0]
+            ok_a, _, need_ex = _hupd.apply_downloaded_upgrade(stg_f, old_exe, is_frozen=False)
+            assert ok_a and (not need_ex) and old_exe.read_bytes() == new_bytes and old_exe.with_suffix(".exe.bak").is_file()
+            ps_txt = _hupd.build_windows_update_script(99999, old_exe, stg_f, stg_d)
+            assert ps_txt.isascii() and "--post-upgrade" in ps_txt and "Move-Item" in ps_txt
+        finally:
+            msrv.shutdown()
+            msrv.server_close()
+    return "CLI error formatting, _MEIPASS isolator, temp cleanup & GitHub self-updater verified"
 
 
 def test_05_isolated_cline_and_global_mode_sync() -> str:
@@ -1377,7 +1448,24 @@ def _verify_live_cline_newline_and_stop(app: hub.DevSysAdminHubApp, ecl_mod) -> 
             time.sleep(0.08)
         assert hwnd_l != 0, "Failed to locate live conhost.exe window for Cline newline test"
         live_host._child_hwnd = hwnd_l
-        time.sleep(2.4)
+        cap_out = Path(live_td) / "screen.txt"
+        composer_ready = False
+        for _w in range(18):
+            time.sleep(0.4)
+            subprocess.run(
+                [
+                    str(pyw_exe), "-c",
+                    f"import sys; sys.path.insert(0, {str(BIN_DIR)!r}); import hub_embedded_cline as e; "
+                    f"from pathlib import Path; t = e.capture_console_visible_tail({int(live_host._proc.pid)}, {hwnd_l}); "
+                    f"Path({str(cap_out)!r}).write_text(t or '', encoding='utf-8')",
+                ],
+                stdin=subprocess.DEVNULL, timeout=5,
+            )
+            cur_tail = cap_out.read_text(encoding="utf-8", errors="ignore") if cap_out.is_file() else ""
+            if ecl_mod.is_cline_in_instruction_composer(cur_tail):
+                composer_ready = True
+                break
+        assert composer_ready, f"Live Cline TUI did not enter instruction composer: {cur_tail!r}"
         u_l = ecl_mod._u32()
         for ch_l in "ALPHA1":
             u_l.PostMessageW(hwnd_l, ecl_mod.WM_CHAR, ord(ch_l), 0x00000001)
@@ -1389,7 +1477,6 @@ def _verify_live_cline_newline_and_stop(app: hub.DevSysAdminHubApp, ecl_mod) -> 
             u_l.PostMessageW(hwnd_l, ecl_mod.WM_CHAR, ord(ch_l), 0x00000001)
             time.sleep(0.03)
         time.sleep(0.4)
-        cap_out = Path(live_td) / "screen.txt"
         subprocess.run(
             [
                 str(pyw_exe), "-c",
@@ -1903,14 +1990,58 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         assert app.cline_send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
         assert app.toggle_simple_chat_ui(1) is True and (not bool(app.cline_footer_bar.winfo_manager()))
         assert app.toggle_simple_chat_ui(None) is False and bool(app.cline_footer_bar.winfo_manager())
-        # Pure key-routing matrix (Enter=newline in Cline only, Ctrl+Enter=submit, Shift+Enter passthrough, Ctrl+C/V copy/paste)
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=True) == "newline"
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, enter_inserts_newline=True) == "swallow"
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True) == "submit"
+        # Pure key-routing matrix (Enter=newline ONLY in Cline's instruction composer; passthrough on interactive prompts!)
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=True, in_instruction_composer=True) == "newline"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, enter_inserts_newline=True, in_instruction_composer=True) == "swallow"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True, in_instruction_composer=True) == "submit"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=True, in_instruction_composer=False) is None
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, enter_inserts_newline=True, in_instruction_composer=False) is None
         assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, shift=True, enter_inserts_newline=True) is None
         assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=False) is None
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_C, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True) == "copy"
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_V, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True) == "paste"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_C, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True, in_instruction_composer=False) == "copy"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_V, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True, in_instruction_composer=False) == "paste"
+        # Screen-state classification: Enter MUST NOT be overridden on folder trust, approvals, questions, menus, or startup
+        _trust_scr = (
+            "T  C:\\Development\\IT Infrastructure\n|\n"
+            "|  Cline automatically loads rules, skills, hooks, and plugins from this\n"
+            "|  folder, and can read, edit, and run its files.\n|\n"
+            "*  Do you trust the files in this folder?\n"
+            "|  > Yes, I trust this folder\n"
+            "|    No, exit\n"
+            "|  ↑/↓ to navigate • Enter: confirm\n"
+        )
+        assert _ecl_t.is_cline_awaiting_enter_response(_trust_scr) is True
+        assert _ecl_t.is_cline_in_instruction_composer(_trust_scr) is False
+        assert _ecl_t.is_cline_in_instruction_composer("") is False
+        _approval_scr = (
+            "Allow tool execution?\n"
+            "> Approve\n  Reject\n"
+            "↑/↓ navigate, Enter to confirm, Esc to cancel\n"
+            " auto-router (148) $0.00   ● Plan ○ Act (Tab)\n"
+        )
+        assert _ecl_t.is_cline_awaiting_enter_response(_approval_scr) is True
+        assert _ecl_t.is_cline_in_instruction_composer(_approval_scr) is False
+        _ask_q_scr = (
+            "Which database should we target?\n"
+            "> SQLite\n  PostgreSQL\n"
+            "↑/↓ navigate, Enter to select, Esc to cancel\n"
+        )
+        assert _ecl_t.is_cline_in_instruction_composer(_ask_q_scr) is False
+        _upd_scr = "New version available!\nPress Enter to update now, Esc to keep the Hub running\n"
+        assert _ecl_t.is_cline_in_instruction_composer(_upd_scr) is False
+        # Normal Plan/Act instruction composer (even if older conversation above divider mentions 'Enter to confirm') -> True!
+        _composer_scr = (
+            " * Earlier reply: When prompted by git, press Enter to confirm.\n"
+            "────────────────────────────────────────────────────────────────────\n"
+            "❯ Write a clean PowerShell script\n"
+            "────────────────────────────────────────────────────────────────────\n"
+            " auto-router (148) $0.00                        ● Plan ○ Act (Tab)\n"
+            " C:\\Development\\AI\\AI Agents\\AI Primer Agent\n"
+            " ⏵⏵ Auto-approve all enabled (Shift+Tab)\n"
+        )
+        assert _ecl_t.is_cline_awaiting_enter_response(_composer_scr) is False
+        assert _ecl_t.is_cline_in_instruction_composer(_composer_scr) is True
+        assert app.cline_embed._cline_in_instruction_composer is False, "Must default safely to False until composer is observed"
         if sys.platform == "win32":
             import ctypes as _ct_hk
             main_tid = int(_ct_hk.windll.kernel32.GetCurrentThreadId())
@@ -2024,6 +2155,30 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         assert not app._add_llm_btn.winfo_manager(), "+ Add LLM must hide in Tasks mode"
         app.set_context_list_mode("llms")
         assert bool(app._add_llm_btn.winfo_manager()), "+ Add LLM must reappear in LLMs mode"
+
+        # Verify GitHub auto-update UI badge, notification banner, Skip persistence & Update Dialog
+        import hub_updater as _hupd_ui
+        assert hasattr(app, "app_update_badge_lbl") and f"v{_hupd_ui.APP_VERSION}" in str(app.app_update_badge_lbl.cget("text"))
+        assert not app._update_banner_bar.winfo_manager(), "Update banner must stay hidden when up to date"
+        fake_upd = {
+            "ok": True, "update_available": True, "source": "release",
+            "current_version": _hupd_ui.APP_VERSION, "latest_version": "2.9.0",
+            "update_id": "release:v2.9.0:999", "download_url": "https://example.invalid/AI_Primer_Agent.exe",
+            "release_url": _hupd_ui.GITHUB_REPO_URL, "published_at": "2027-01-05T12:00:00Z",
+            "summary": "Test Update Release", "notes": "Automated test release notes.",
+        }
+        app._apply_app_update_result(fake_upd, manual=False)
+        assert bool(app._update_banner_bar.winfo_manager()), "Update banner must appear when newer release is detected"
+        assert "Update Available" in str(app.app_update_badge_lbl.cget("text")) and str(app.app_update_badge_lbl.cget("fg")) == "#1d4ed8"
+        upd_dlg = app.open_app_update_dialog(fake_upd)
+        assert upd_dlg is not None and str(upd_dlg.upgrade_btn.cget("state")) == "normal"
+        upd_dlg._close_clean()
+        app._skip_app_update("release:v2.9.0:999")
+        assert not app._update_banner_bar.winfo_manager()
+        app._apply_app_update_result({"ok": True, "update_available": False, "summary": "Up to date"}, manual=False)
+        assert str(app.app_update_badge_lbl.cget("text")) == f"v{_hupd_ui.APP_VERSION}"
+        if app._db_path is not None:
+            bk.set_app_kv("app_update_skipped_id", "", db_path=app._db_path)
     finally:
         app._llm_slots = orig_add_slots
         app._llm_slot_states = orig_add_states

@@ -156,12 +156,26 @@ if (Test-Path -LiteralPath $build_tmp) {
 
 New-Item -ItemType Directory -Path $build_tmp -Force | Out-Null
 
+$app_ver = "2.1.0"
+$upd_py = Join-Path $root_dir "bin\hub_updater.py"
+
+if (Test-Path -LiteralPath $upd_py) {
+    $upd_raw = Get-Content -LiteralPath $upd_py -Raw -ErrorAction SilentlyContinue
+    if ($upd_raw -match '(?m)^\s*APP_VERSION\s*=\s*["'']([0-9]+\.[0-9]+\.[0-9]+)["'']') {
+        $app_ver = $Matches[1]
+    }
+}
+
+$vp = $app_ver.Split('.')
+$v_tuple = "$($vp[0]), $($vp[1]), $($vp[2]), 0"
+$v_str = "$app_ver.0"
+
 $ver_file = Join-Path $build_tmp "version_info.txt"
-$ver_text = @'
+$ver_text = @"
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=($v_tuple),
+    prodvers=($v_tuple),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -176,19 +190,19 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'AI Primer Agent'),
           StringStruct('FileDescription', 'AI Primer Agent - Portable AI Dev, GitHub & IT Services Console'),
-          StringStruct('FileVersion', '2.0.0.0'),
+          StringStruct('FileVersion', '$v_str'),
           StringStruct('InternalName', 'AI_Primer_Agent'),
           StringStruct('LegalCopyright', 'Copyright (c) 2026 downsway-uk (MIT License)'),
           StringStruct('OriginalFilename', 'AI_Primer_Agent.exe'),
           StringStruct('ProductName', 'AI Primer Agent'),
-          StringStruct('ProductVersion', '2.0.0.0')
+          StringStruct('ProductVersion', '$v_str')
         ]
       )
     ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
 )
-'@
+"@
 
 $utf8_nobom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($ver_file, $ver_text, $utf8_nobom)
@@ -235,6 +249,7 @@ $hidden_mods = @(
     "hub_setup_ui",
     "hub_access_discovery",
     "hub_template_engine",
+    "hub_updater",
     "hub_vault",
     "hub_web_search",
     "hub_docs_mcp",

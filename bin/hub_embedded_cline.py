@@ -131,6 +131,84 @@ class _MSG(ctypes.Structure):
     ]
 
 
+_CONSOLE_ATTACH_LOCK = threading.Lock()
+
+_INTERACTIVE_ENTER_PROMPT_RE = re.compile(
+    r"(?:"
+    r"\benter\s*:\s*(?:confirm|select|submit|save|continue|approve|allow|open|accept|ok|yes|create|update)\b"
+    r"|\benter\s+to\s+(?:confirm|select|submit|save|continue|approve|allow|open|accept|create|update|retry|proceed|dismiss|close)\b"
+    r"|\bpress\s+(?:enter|return)\b"
+    r"|(?:↑/↓|\^/v|up/down)\s*(?:to\s+)?(?:navigate|select|choose|move)\b"
+    r"|\besc(?:ape)?\s*(?::|\s+to)\s*(?:cancel|go\s+back|dismiss|exit|keep|close)\b"
+    r"|\bspace\s*(?::|\s+to)\s*(?:toggle|select)\b"
+    r"|\btab\s+to\s+switch\s+fields\b"
+    r"|do\s+you\s+trust\s+the\s+files\s+in\s+this\s+folder"
+    r"|yes,\s*i\s+trust\s+this\s+folder"
+    r"|(?:\[\s*y\s*/\s*n\s*\]|\(\s*y\s*/\s*n\s*\))"
+    r")",
+    re.IGNORECASE,
+)
+
+_COMPOSER_FOOTER_RE = re.compile(
+    r"(?:\bplan\b.{0,12}\bact\b.{0,12}\(tab\)|auto-approve\s+all\s+(?:enabled|disabled)\s*\(shift\+tab\))",
+    re.IGNORECASE,
+)
+
+_COMPOSER_DIVIDER_RE = re.compile(r"^[─━═\-]{12,}$")
+
+
+def _clean_console_lines(screen_text: str) -> list[str]:
+    out: list[str] = []
+    for raw in (screen_text or "").splitlines():
+        ln = raw.rstrip(" \t\r█▓▒░").strip()
+        if ln:
+            out.append(ln)
+    return out
+
+
+def is_cline_awaiting_enter_response(screen_text: str) -> bool:
+    """Return True when Cline's visible screen is prompting the user to confirm/select/answer with Enter."""
+    lines = _clean_console_lines(screen_text)
+    if not lines:
+        return False
+    tail_footer = "\n".join(lines[-8:])
+    has_footer = bool(_COMPOSER_FOOTER_RE.search(tail_footer))
+    if not has_footer:
+        return bool(_INTERACTIVE_ENTER_PROMPT_RE.search("\n".join(lines[-14:])))
+    # Footer is present: find the composer box dividers above the footer so older conversation history above
+    # the composer never triggers a false positive, while active in-TUI modals/approvals/questions are caught.
+    footer_idx = len(lines) - 1
+    for i in range(len(lines) - 1, max(-1, len(lines) - 9), -1):
+        if _COMPOSER_FOOTER_RE.search(lines[i]):
+            footer_idx = i
+            break
+    dividers = [i for i in range(max(0, footer_idx - 16), footer_idx) if _COMPOSER_DIVIDER_RE.match(lines[i])]
+    if len(dividers) >= 2:
+        top_hr, bot_hr = dividers[-2], dividers[-1]
+        box_inner = lines[top_hr + 1 : bot_hr]
+        has_prompt_cursor = any(ln.startswith(("❯", "> ")) or ln == ">" for ln in box_inner)
+        if has_prompt_cursor:
+            check_lines = [ln for ln in lines[top_hr:] if not ln.startswith("❯")]
+            return bool(_INTERACTIVE_ENTER_PROMPT_RE.search("\n".join(check_lines)))
+    return bool(_INTERACTIVE_ENTER_PROMPT_RE.search("\n".join(lines[-10:])))
+
+
+def is_cline_in_instruction_composer(screen_text: str) -> bool:
+    """Return True ONLY when Cline is actively displaying its main instruction composer (not a trust/approval/question prompt)."""
+    lines = _clean_console_lines(screen_text)
+    if not lines:
+        return False
+    if is_cline_awaiting_enter_response(screen_text):
+        return False
+    tail_footer = "\n".join(lines[-8:])
+    if not _COMPOSER_FOOTER_RE.search(tail_footer):
+        return False
+    tail_body = lines[-18:]
+    if any(_COMPOSER_DIVIDER_RE.match(ln) or ln.startswith("❯") for ln in tail_body):
+        return True
+    return False
+
+
 def decide_embedded_key_action(
     vk: int,
     w_param: int,
@@ -139,6 +217,7 @@ def decide_embedded_key_action(
     alt: bool = False,
     shift: bool = False,
     enter_inserts_newline: bool = False,
+    in_instruction_composer: bool = True,
 ) -> str | None:
     """Pure decision helper for foreground embedded console keyboard routing (directly unit-testable)."""
     is_down = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
@@ -149,7 +228,7 @@ def decide_embedded_key_action(
         if is_down:
             return "copy" if vk == VK_C else "paste"
         return "swallow"
-    if vk == VK_RETURN and enter_inserts_newline:
+    if vk == VK_RETURN and enter_inserts_newline and in_instruction_composer:
         if (not ctrl) and (not alt) and (not shift):
             return "newline" if is_down else "swallow"
         if ctrl and (not alt):
@@ -258,8 +337,15 @@ def _find_descendant_pids(root_pid: int) -> list[int]:
     return out
 
 
-def _attach_console_for_tree(k32, pid: int, hwnd: int = 0) -> bool:
-    """Attach to a console owned by pid (trying descendant client PIDs first, since AttachConsole rejects conhost.exe PID)."""
+def _attach_console_for_tree(k32, pid: int, hwnd: int = 0, cached_pid_box: list[int] | None = None) -> bool:
+    """Attach to a console owned by pid (trying cached client PID, then descendant client PIDs)."""
+    if cached_pid_box and int(cached_pid_box[0] or 0) > 0:
+        try:
+            if k32.AttachConsole(ctypes.c_uint(int(cached_pid_box[0]))):
+                return True
+        except Exception:
+            pass
+        cached_pid_box[0] = 0
     cands: list[int] = _find_descendant_pids(pid)
     if hwnd:
         try:
@@ -274,6 +360,8 @@ def _attach_console_for_tree(k32, pid: int, hwnd: int = 0) -> bool:
     for cand in cands:
         try:
             if k32.AttachConsole(ctypes.c_uint(int(cand))):
+                if cached_pid_box is not None:
+                    cached_pid_box[0] = int(cand)
                 return True
         except Exception:
             pass
@@ -284,99 +372,168 @@ def enable_console_quick_edit(pid: int, hwnd: int = 0) -> bool:
     """Enable QuickEdit mouse selection in the attached conhost.exe window so Ctrl+C / Ctrl+V copy & paste works cleanly."""
     if not IS_WINDOWS or int(pid or 0) <= 0:
         return False
-    k32 = ctypes.windll.kernel32
-    if int(k32.GetConsoleWindow() or 0) != 0:
-        return False
-    if not _attach_console_for_tree(k32, pid, hwnd):
-        return False
-    h_in = None
-    try:
-        k32.CreateFileW.restype = ctypes.c_void_p
-        h_in = k32.CreateFileW(
-            "CONIN$", ctypes.c_ulong(GENERIC_READ | GENERIC_WRITE),
-            ctypes.c_ulong(FILE_SHARE_READ | FILE_SHARE_WRITE),
-            None, ctypes.c_ulong(OPEN_EXISTING), ctypes.c_ulong(0), None,
-        )
-        if not h_in or int(h_in) in (-1, 0):
+    with _CONSOLE_ATTACH_LOCK:
+        k32 = ctypes.windll.kernel32
+        if int(k32.GetConsoleWindow() or 0) != 0:
             return False
-        mode = ctypes.c_ulong(0)
-        if k32.GetConsoleMode(ctypes.c_void_p(h_in), ctypes.byref(mode)):
-            new_mode = int(mode.value) | ENABLE_QUICK_EDIT_MODE | ENABLE_EXTENDED_FLAGS
-            return bool(k32.SetConsoleMode(ctypes.c_void_p(h_in), ctypes.c_ulong(new_mode)))
-        return False
-    except Exception:
-        return False
-    finally:
-        if h_in and int(h_in) not in (-1, 0):
+        if not _attach_console_for_tree(k32, pid, hwnd):
+            return False
+        h_in = None
+        try:
+            k32.CreateFileW.restype = ctypes.c_void_p
+            h_in = k32.CreateFileW(
+                "CONIN$", ctypes.c_ulong(GENERIC_READ | GENERIC_WRITE),
+                ctypes.c_ulong(FILE_SHARE_READ | FILE_SHARE_WRITE),
+                None, ctypes.c_ulong(OPEN_EXISTING), ctypes.c_ulong(0), None,
+            )
+            if not h_in or int(h_in) in (-1, 0):
+                return False
+            mode = ctypes.c_ulong(0)
+            if k32.GetConsoleMode(ctypes.c_void_p(h_in), ctypes.byref(mode)):
+                new_mode = int(mode.value) | ENABLE_QUICK_EDIT_MODE | ENABLE_EXTENDED_FLAGS
+                return bool(k32.SetConsoleMode(ctypes.c_void_p(h_in), ctypes.c_ulong(new_mode)))
+            return False
+        except Exception:
+            return False
+        finally:
+            if h_in and int(h_in) not in (-1, 0):
+                try:
+                    k32.CloseHandle(ctypes.c_void_p(h_in))
+                except Exception:
+                    pass
             try:
-                k32.CloseHandle(ctypes.c_void_p(h_in))
+                k32.FreeConsole()
             except Exception:
                 pass
+
+
+def capture_console_visible_tail(
+    pid: int,
+    hwnd: int = 0,
+    *,
+    max_lines: int = 24,
+    cached_pid_box: list[int] | None = None,
+) -> str | None:
+    """Fast (<1ms) visible-viewport tail reader for live Cline prompt-state detection (returns None if unreadable)."""
+    if not IS_WINDOWS or int(pid or 0) <= 0:
+        return None
+    with _CONSOLE_ATTACH_LOCK:
+        k32 = ctypes.windll.kernel32
+        if int(k32.GetConsoleWindow() or 0) != 0:
+            return None
+        if not _attach_console_for_tree(k32, pid, hwnd, cached_pid_box=cached_pid_box):
+            return None
+        h_out = None
+        close_out = False
         try:
-            k32.FreeConsole()
+            k32.CreateFileW.restype = ctypes.c_void_p
+            h_out = k32.CreateFileW(
+                "CONOUT$", ctypes.c_ulong(GENERIC_READ),
+                ctypes.c_ulong(FILE_SHARE_READ | FILE_SHARE_WRITE),
+                None, ctypes.c_ulong(OPEN_EXISTING), ctypes.c_ulong(0), None,
+            )
+            if h_out and int(h_out) not in (-1, 0):
+                close_out = True
+            else:
+                h_out = k32.GetStdHandle(ctypes.c_int(STD_OUTPUT_HANDLE))
+                if not h_out or int(h_out) in (-1, 0):
+                    return None
+            csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+            if not k32.GetConsoleScreenBufferInfo(ctypes.c_void_p(h_out), ctypes.byref(csbi)):
+                return None
+            cols = max(1, int(csbi.dwSize.X))
+            win_top = max(0, int(csbi.srWindow.Top))
+            win_bot = min(int(csbi.dwSize.Y) - 1, max(int(csbi.srWindow.Bottom), int(csbi.dwCursorPosition.Y)))
+            start_row = max(win_top, win_bot - max(8, int(max_lines)) + 1)
+            lines: list[str] = []
+            buf = ctypes.create_unicode_buffer(cols + 2)
+            n_read = ctypes.c_ulong(0)
+            for row in range(start_row, win_bot + 1):
+                coord_val = (int(row) << 16)
+                ok = k32.ReadConsoleOutputCharacterW(
+                    ctypes.c_void_p(h_out), buf, ctypes.c_ulong(cols), ctypes.c_uint(coord_val), ctypes.byref(n_read),
+                )
+                if ok:
+                    lines.append(buf.value[: int(n_read.value)].rstrip())
+            while lines and not lines[-1].strip():
+                lines.pop()
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            return "\n".join(lines)
         except Exception:
-            pass
+            return None
+        finally:
+            if close_out and h_out and int(h_out) not in (-1, 0):
+                try:
+                    k32.CloseHandle(ctypes.c_void_p(h_out))
+                except Exception:
+                    pass
+            try:
+                k32.FreeConsole()
+            except Exception:
+                pass
 
 
 def capture_console_screen_text(pid: int, hwnd: int = 0) -> str:
     """Capture the visible + scrollback text from a Windows conhost.exe tree via descendant AttachConsole + CONOUT$."""
     if not IS_WINDOWS or int(pid or 0) <= 0:
         return ""
-    k32 = ctypes.windll.kernel32
-    # Skip in-process AttachConsole if current process already has its own console (dev python.exe CLI);
-    # frozen --noconsole EXE / pythonw.exe has GetConsoleWindow() == 0 so direct attach is instant & safe.
-    if int(k32.GetConsoleWindow() or 0) != 0:
-        return ""
-    if not _attach_console_for_tree(k32, pid, hwnd):
-        return ""
-    h_out = None
-    close_out = False
-    try:
-        k32.CreateFileW.restype = ctypes.c_void_p
-        h_out = k32.CreateFileW(
-            "CONOUT$", ctypes.c_ulong(GENERIC_READ),
-            ctypes.c_ulong(FILE_SHARE_READ | FILE_SHARE_WRITE),
-            None, ctypes.c_ulong(OPEN_EXISTING), ctypes.c_ulong(0), None,
-        )
-        if h_out and int(h_out) not in (-1, 0):
-            close_out = True
-        else:
-            h_out = k32.GetStdHandle(ctypes.c_int(STD_OUTPUT_HANDLE))
-            if not h_out or int(h_out) in (-1, 0):
-                return ""
-        csbi = _CONSOLE_SCREEN_BUFFER_INFO()
-        if not k32.GetConsoleScreenBufferInfo(ctypes.c_void_p(h_out), ctypes.byref(csbi)):
+    with _CONSOLE_ATTACH_LOCK:
+        k32 = ctypes.windll.kernel32
+        # Skip in-process AttachConsole if current process already has its own console (dev python.exe CLI);
+        # frozen --noconsole EXE / pythonw.exe has GetConsoleWindow() == 0 so direct attach is instant & safe.
+        if int(k32.GetConsoleWindow() or 0) != 0:
             return ""
-        cols = max(1, int(csbi.dwSize.X))
-        max_row = min(int(csbi.dwSize.Y) - 1, max(int(csbi.dwCursorPosition.Y), int(csbi.srWindow.Bottom)) + 2)
-        start_row = max(0, max_row - 2500)
-        lines: list[str] = []
-        buf = ctypes.create_unicode_buffer(cols + 2)
-        n_read = ctypes.c_ulong(0)
-        for row in range(start_row, max_row + 1):
-            coord_val = (int(row) << 16)
-            ok = k32.ReadConsoleOutputCharacterW(
-                ctypes.c_void_p(h_out), buf, ctypes.c_ulong(cols), ctypes.c_uint(coord_val), ctypes.byref(n_read),
+        if not _attach_console_for_tree(k32, pid, hwnd):
+            return ""
+        h_out = None
+        close_out = False
+        try:
+            k32.CreateFileW.restype = ctypes.c_void_p
+            h_out = k32.CreateFileW(
+                "CONOUT$", ctypes.c_ulong(GENERIC_READ),
+                ctypes.c_ulong(FILE_SHARE_READ | FILE_SHARE_WRITE),
+                None, ctypes.c_ulong(OPEN_EXISTING), ctypes.c_ulong(0), None,
             )
-            if ok:
-                lines.append(buf.value[: int(n_read.value)].rstrip())
-        while lines and not lines[-1].strip():
-            lines.pop()
-        while lines and not lines[0].strip():
-            lines.pop(0)
-        return "\n".join(lines)
-    except Exception:
-        return ""
-    finally:
-        if close_out and h_out and int(h_out) not in (-1, 0):
+            if h_out and int(h_out) not in (-1, 0):
+                close_out = True
+            else:
+                h_out = k32.GetStdHandle(ctypes.c_int(STD_OUTPUT_HANDLE))
+                if not h_out or int(h_out) in (-1, 0):
+                    return ""
+            csbi = _CONSOLE_SCREEN_BUFFER_INFO()
+            if not k32.GetConsoleScreenBufferInfo(ctypes.c_void_p(h_out), ctypes.byref(csbi)):
+                return ""
+            cols = max(1, int(csbi.dwSize.X))
+            max_row = min(int(csbi.dwSize.Y) - 1, max(int(csbi.dwCursorPosition.Y), int(csbi.srWindow.Bottom)) + 2)
+            start_row = max(0, max_row - 2500)
+            lines: list[str] = []
+            buf = ctypes.create_unicode_buffer(cols + 2)
+            n_read = ctypes.c_ulong(0)
+            for row in range(start_row, max_row + 1):
+                coord_val = (int(row) << 16)
+                ok = k32.ReadConsoleOutputCharacterW(
+                    ctypes.c_void_p(h_out), buf, ctypes.c_ulong(cols), ctypes.c_uint(coord_val), ctypes.byref(n_read),
+                )
+                if ok:
+                    lines.append(buf.value[: int(n_read.value)].rstrip())
+            while lines and not lines[-1].strip():
+                lines.pop()
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            return "\n".join(lines)
+        except Exception:
+            return ""
+        finally:
+            if close_out and h_out and int(h_out) not in (-1, 0):
+                try:
+                    k32.CloseHandle(ctypes.c_void_p(h_out))
+                except Exception:
+                    pass
             try:
-                k32.CloseHandle(ctypes.c_void_p(h_out))
+                k32.FreeConsole()
             except Exception:
                 pass
-        try:
-            k32.FreeConsole()
-        except Exception:
-            pass
 
 
 def _get_wlong(hwnd: int, idx: int) -> int:
@@ -482,6 +639,10 @@ class EmbeddedClineHost(tk.Frame):
         self._min_autoscale_width: int = max(0, int(min_autoscale_width or 0))
         self._enable_capture: bool = bool(enable_capture)
         self._enter_inserts_newline: bool = bool(enter_inserts_newline)
+        self._cline_in_instruction_composer: bool = False
+        self._composer_poll_stop = threading.Event()
+        self._composer_poll_thread: threading.Thread | None = None
+        self._console_client_pid: list[int] = [0]
         self._was_clipped: bool = False
         self._proc: subprocess.Popen | None = None
         self._child_hwnd: int = 0
@@ -786,6 +947,46 @@ class EmbeddedClineHost(tk.Frame):
         except tk.TclError:
             pass
 
+    def _start_composer_state_poller(self) -> None:
+        """Sample visible Cline viewport in background (~180ms) so WH_KEYBOARD_LL knows whether Cline is in its composer or prompting for Enter."""
+        if not IS_WINDOWS or self._headless or not self._enter_inserts_newline:
+            return
+        self._stop_composer_state_poller()
+        self._composer_poll_stop.clear()
+        self._console_client_pid[0] = 0
+        self._cline_in_instruction_composer = False
+
+        def _worker() -> None:
+            while not self._composer_poll_stop.wait(0.18):
+                if not self._is_embedded or not self._child_hwnd or not self._enter_inserts_newline:
+                    self._cline_in_instruction_composer = False
+                    continue
+                proc = self._proc
+                if proc is None or proc.poll() is not None:
+                    self._cline_in_instruction_composer = False
+                    break
+                try:
+                    tail = capture_console_visible_tail(
+                        int(proc.pid),
+                        int(self._child_hwnd),
+                        max_lines=24,
+                        cached_pid_box=self._console_client_pid,
+                    )
+                    if tail is not None:
+                        self._cline_in_instruction_composer = is_cline_in_instruction_composer(tail)
+                except Exception:
+                    pass
+
+        th = threading.Thread(target=_worker, name="cline-composer-poll", daemon=True)
+        self._composer_poll_thread = th
+        th.start()
+
+    def _stop_composer_state_poller(self) -> None:
+        self._composer_poll_stop.set()
+        self._cline_in_instruction_composer = False
+        self._console_client_pid[0] = 0
+        self._composer_poll_thread = None
+
     def _install_clipboard_key_hook(self) -> None:
         """Install foreground-only WH_KEYBOARD_LL hook on its own dedicated Win32 message thread (immune to Tk stalls)."""
         if not IS_WINDOWS or self._headless or self._kbd_hook_handle or (self._kbd_hook_thread is not None and self._kbd_hook_thread.is_alive()):
@@ -803,6 +1004,7 @@ class EmbeddedClineHost(tk.Frame):
             tid = int(k32.GetCurrentThreadId() or 0)
             self._kbd_hook_tid = tid
             hook_h = [0]
+            swallowed_enter_down = [False]
 
             def _proc(n_code: int, w_param: int, l_param: int) -> int:
                 if n_code == 0 and self._is_embedded and self._child_hwnd:
@@ -810,13 +1012,21 @@ class EmbeddedClineHost(tk.Frame):
                         fg = int(u.GetForegroundWindow() or 0)
                         if fg == int(self._child_hwnd):
                             kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                            vk_i = int(kb.vkCode)
+                            wp_i = int(w_param)
+                            if vk_i == VK_RETURN and wp_i in (WM_KEYUP, WM_SYSKEYUP):
+                                if swallowed_enter_down[0]:
+                                    swallowed_enter_down[0] = False
+                                    return 1
+                                return int(u.CallNextHookEx(hook_h[0], n_code, w_param, l_param))
                             act = decide_embedded_key_action(
-                                int(kb.vkCode),
-                                int(w_param),
+                                vk_i,
+                                wp_i,
                                 ctrl=bool(int(u.GetAsyncKeyState(VK_CONTROL)) & 0x8000),
                                 alt=bool(int(u.GetAsyncKeyState(VK_MENU)) & 0x8000),
                                 shift=bool(int(u.GetAsyncKeyState(VK_SHIFT)) & 0x8000),
                                 enter_inserts_newline=bool(self._enter_inserts_newline),
+                                in_instruction_composer=bool(self._cline_in_instruction_composer),
                             )
                             if act == "copy":
                                 u.PostMessageW(self._child_hwnd, WM_COMMAND, CONHOST_CMD_COPY, 0)
@@ -825,15 +1035,21 @@ class EmbeddedClineHost(tk.Frame):
                                 u.PostMessageW(self._child_hwnd, WM_COMMAND, CONHOST_CMD_PASTE, 0)
                                 return 1
                             if act == "newline":
+                                swallowed_enter_down[0] = True
                                 u.PostMessageW(self._child_hwnd, WM_CHAR, 0x0A, 0x00000001)
                                 return 1
                             if act == "submit":
+                                swallowed_enter_down[0] = True
                                 u.PostMessageW(self._child_hwnd, WM_KEYDOWN, VK_RETURN, 0x001C0001)
                                 u.PostMessageW(self._child_hwnd, WM_KEYUP, VK_RETURN, 0xC01C0001)
                                 self._pending_capture_reason = "ctrl_enter"
                                 return 1
                             if act == "swallow":
                                 return 1
+                            if vk_i == VK_RETURN and wp_i in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                                swallowed_enter_down[0] = False
+                                if self._enable_capture:
+                                    self._pending_capture_reason = "enter"
                     except Exception:
                         pass
                 return int(u.CallNextHookEx(hook_h[0], n_code, w_param, l_param))
@@ -934,6 +1150,7 @@ class EmbeddedClineHost(tk.Frame):
         self.placeholder_lbl.place_forget()
         self.status_var.set(f"Cline Embedded (Interactive) — {Path(self._cwd).name if self._cwd else 'Workspace'}")
         self._install_clipboard_key_hook()
+        self._start_composer_state_poller()
         if self._proc is not None and self._proc.poll() is None:
             pid_now = int(self._proc.pid)
             threading.Thread(
@@ -1271,6 +1488,8 @@ class EmbeddedClineHost(tk.Frame):
         target = log_path or (out_dir / f"cline_{now.strftime('%Y%m%d_%H%M%S')}.log")
         pid = int(self._proc.pid) if (self._proc is not None and self._proc.poll() is None) else 0
         screen_txt = capture_console_screen_text(pid, hwnd=self._child_hwnd) if pid else ""
+        if screen_txt:
+            self._cline_in_instruction_composer = is_cline_in_instruction_composer(screen_txt)
         if not screen_txt and fallback_text:
             screen_txt = fallback_text
         ctx = {}
@@ -1398,6 +1617,7 @@ class EmbeddedClineHost(tk.Frame):
         self._launch_gen += 1
         self._is_embedded = False
         self._last_rect = None
+        self._stop_composer_state_poller()
         self._uninstall_clipboard_key_hook()
         if self._sync_job is not None:
             try:

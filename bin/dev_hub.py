@@ -54,6 +54,7 @@ import hub_playbook_ui as pb_ui  # noqa: E402
 import hub_portable_llm as pllm  # noqa: E402
 import hub_projects as proj  # noqa: E402
 import hub_project_wizard_ui as wiz_ui  # noqa: E402
+import hub_updater as app_upd  # noqa: E402
 
 
 def compute_startup_window_size(
@@ -427,6 +428,9 @@ class DevSysAdminHubApp(tk.Tk):
         self._disabled_target_slots: set[int] = set()
         self._console_hidden_llm_slots: set[int] = set()
         self._console_show_transcript: bool = False
+        self._latest_update_info: dict | None = None
+        self._app_update_checking: bool = False
+        self._app_update_job: str | None = None
         self._db_admin_tab_idx: int = 1
         self._test_admin_tab_idx: int = 1
 
@@ -526,6 +530,149 @@ class DevSysAdminHubApp(tk.Tk):
         self._ensure_portable_llm_on_startup()
         self._ensure_auto_router()
         self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
+        try:
+            self._app_update_job = self.after(3500, lambda: self.check_for_app_updates(force=False))
+        except tk.TclError:
+            pass
+
+    def _on_app_update_badge_click(self, _event=None) -> None:
+        info = self._latest_update_info
+        if isinstance(info, dict) and info.get("update_available"):
+            self.open_app_update_dialog(info)
+        else:
+            self.check_for_app_updates(force=True)
+
+    def check_for_app_updates(self, *, force: bool = False) -> bool:
+        """Check GitHub (downsway-uk/AI-Primer-Agent) in the background for a newer AI Primer Agent release."""
+        if self._closing or self._app_update_checking:
+            return False
+        if (not force) and self._start_hidden:
+            return False
+        if not force:
+            try:
+                last_ts = float(bk.get_app_kv("app_update_last_check_ts", "0", db_path=self._db_path) or "0")
+                if last_ts > 0 and (time.time() - last_ts) < app_upd.UPDATE_CHECK_COOLDOWN_SEC:
+                    return False
+            except Exception:
+                pass
+        self._app_update_checking = True
+        if hasattr(self, "app_update_badge_lbl"):
+            try:
+                self.app_update_badge_lbl.configure(text="Checking updates...", fg="#4b5563", bg=UI_BAR_BG, highlightthickness=0)
+            except tk.TclError:
+                pass
+        root = Path(IDE_ROOT)
+        db_p = self._db_path
+
+        def _worker() -> None:
+            try:
+                res = app_upd.check_for_app_update(app_root=root)
+                if res.get("ok"):
+                    try:
+                        bk.set_app_kv("app_update_last_check_ts", str(int(time.time())), db_path=db_p)
+                    except Exception:
+                        pass
+            except Exception as ex:
+                res = {"ok": False, "update_available": False, "error": str(ex), "summary": f"Update check failed: {ex}"}
+            finally:
+                self._app_update_checking = False
+            if not self._closing:
+                self._q.put(("app_update_checked", (res, bool(force))))
+
+        threading.Thread(target=_worker, name="app-update-check", daemon=True).start()
+        return True
+
+    def _apply_app_update_result(self, res: dict, *, manual: bool = False) -> None:
+        """Update bottom version/update badge and optional top notification banner from a check result."""
+        self._latest_update_info = dict(res or {})
+        avail = bool(res.get("ok") and res.get("update_available"))
+        uid = str(res.get("update_id") or "").strip()
+        skipped_id = ""
+        try:
+            skipped_id = str(bk.get_app_kv("app_update_skipped_id", "", db_path=self._db_path) or "").strip()
+        except Exception:
+            pass
+        is_skipped = bool(uid and skipped_id and uid == skipped_id)
+        if hasattr(self, "app_update_badge_lbl"):
+            try:
+                if avail:
+                    lat_v = str(res.get("latest_version") or "").strip()
+                    lbl_t = f"Update Available (v{lat_v}) \u2197" if lat_v else "Update Available \u2197"
+                    self.app_update_badge_lbl.configure(
+                        text=lbl_t, fg="#1d4ed8", bg="#e8f0fe",
+                        highlightthickness=1, highlightbackground="#93c5fd",
+                    )
+                    self._hover_tips[self.app_update_badge_lbl] = (
+                        f"Newer AI Primer Agent available on GitHub ({res.get('summary', '')}). Click to upgrade."
+                    )
+                else:
+                    self.app_update_badge_lbl.configure(
+                        text=f"v{app_upd.APP_VERSION}", fg="#4b5563", bg=UI_BAR_BG, highlightthickness=0,
+                    )
+                    self._hover_tips[self.app_update_badge_lbl] = (
+                        f"AI Primer Agent v{app_upd.APP_VERSION} — Click to check GitHub for updates."
+                    )
+            except tk.TclError:
+                pass
+        if avail and (manual or not is_skipped):
+            self._show_app_update_banner(res)
+            if manual and not self._start_hidden:
+                self.open_app_update_dialog(res)
+        elif manual:
+            self._dismiss_app_update_banner()
+            msg = str(res.get("summary") or f"AI Primer Agent v{app_upd.APP_VERSION} is up to date.")
+            if not res.get("ok") and res.get("error"):
+                msg = f"Could not check GitHub for updates: {res['error']}"
+            self.help_var.set(msg)
+            if not self._start_hidden:
+                messagebox.showinfo("AI Primer Agent Updates", msg, parent=self)
+
+    def _show_app_update_banner(self, info: dict) -> None:
+        bar = getattr(self, "_update_banner_bar", None)
+        if bar is None:
+            return
+        lat_v = str(info.get("latest_version") or "latest")
+        summ = str(info.get("summary") or "").strip()
+        self._update_banner_var.set(
+            f"AI Primer Agent v{lat_v} is available on GitHub" + (f" — {summ[:90]}" if summ else "")
+        )
+        try:
+            if not bar.winfo_manager():
+                bar.pack(fill="x", pady=(0, 3), before=self.console_paned)
+            if not self._start_hidden and hasattr(self, "_sync_split_overlays"):
+                self.after_idle(self._sync_split_overlays)
+        except tk.TclError:
+            pass
+
+    def _dismiss_app_update_banner(self) -> None:
+        bar = getattr(self, "_update_banner_bar", None)
+        if bar is None:
+            return
+        try:
+            if bar.winfo_manager():
+                bar.pack_forget()
+            if not self._start_hidden and hasattr(self, "_sync_split_overlays"):
+                self.after_idle(self._sync_split_overlays)
+        except tk.TclError:
+            pass
+
+    def _skip_app_update(self, update_id: str) -> None:
+        uid = str(update_id or "").strip()
+        if uid:
+            try:
+                bk.set_app_kv("app_update_skipped_id", uid, db_path=self._db_path)
+            except Exception:
+                pass
+        self._dismiss_app_update_banner()
+
+    def open_app_update_dialog(self, info: dict | None = None) -> app_upd.AppUpdateDialog | None:
+        eff = dict(info or self._latest_update_info or {})
+        if not eff:
+            self.check_for_app_updates(force=True)
+            return None
+        return app_upd.AppUpdateDialog(
+            self, eff, app_root=IDE_ROOT, on_skip=self._skip_app_update, on_trigger_exit=self._on_close,
+        )
 
     def _ensure_portable_llm_on_startup(self) -> None:
         """Auto-start LocalLLM on startup ONLY when configured & enabled (respects user-deactivated state across restarts)."""
@@ -723,6 +870,7 @@ class DevSysAdminHubApp(tk.Tk):
                 "_poll_queue_job",
                 "_session_sync_job",
                 "_hb_job",
+                "_app_update_job",
                 "_hover_after",
                 "_snap_after",
             ):
@@ -1014,6 +1162,17 @@ class DevSysAdminHubApp(tk.Tk):
     def _build_help_bar(self) -> None:
         bar = tk.Frame(self, bg=UI_BAR_BG, bd=1, relief="sunken", padx=8, pady=3)
         bar.pack(fill="x", side="bottom", padx=8, pady=(0, 6))
+        self.app_update_badge_lbl = tk.Label(
+            bar, text=f"v{app_upd.APP_VERSION}", bg=UI_BAR_BG, fg="#4b5563",
+            font=("Segoe UI", 8, "bold"), cursor="hand2", padx=6, pady=0,
+            highlightthickness=0, highlightbackground="#93c5fd",
+        )
+        self.app_update_badge_lbl.pack(side="right", padx=(8, 0))
+        self.app_update_badge_lbl.bind("<Button-1>", self._on_app_update_badge_click)
+        self._bind_hover(
+            self.app_update_badge_lbl,
+            f"AI Primer Agent v{app_upd.APP_VERSION} — Click to check GitHub for updates.",
+        )
         tk.Label(bar, text="Help:", bg=UI_BAR_BG, fg="#000000", font=("Segoe UI", 8, "bold")).pack(side="left")
         tk.Label(bar, textvariable=self.help_var, bg=UI_BAR_BG, fg="#000000",
                  font=("Segoe UI", 8), anchor="w").pack(side="left", fill="x", expand=True, padx=(6, 0))
@@ -1173,6 +1332,40 @@ class DevSysAdminHubApp(tk.Tk):
         )
         self.thinking_progress_lbl.pack(side="left", padx=(10, 0))
         self._bind_hover(self.thinking_progress_lbl, "Live AI reasoning progress indicator (pulsing deep navy/royal blue while Cline is thinking).")
+
+        # Hidden-by-default single-line GitHub Update notification banner (shown only when a newer build is detected)
+        self._update_banner_bar = tk.Frame(tab, bg=UI_HDR_BG, bd=1, relief="groove", padx=8, pady=3)
+        self._update_banner_var = tk.StringVar(value="")
+        tk.Label(
+            self._update_banner_bar, text="Update Available:", bg=UI_HDR_BG, fg="#1d4ed8",
+            font=("Segoe UI", 9, "bold"), anchor="w",
+        ).pack(side="left")
+        self._update_banner_later_btn = tk.Button(
+            self._update_banner_bar, text="Later", command=self._dismiss_app_update_banner,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=0,
+        )
+        self._update_banner_later_btn.pack(side="right", padx=(4, 0))
+        self._bind_hover(self._update_banner_later_btn, "Dismiss this notice for now (still accessible from the bottom-right Update badge).")
+        self._update_banner_gh_btn = tk.Button(
+            self._update_banner_bar, text="GitHub",
+            command=lambda: webbrowser.open(str((self._latest_update_info or {}).get("release_url") or app_upd.GITHUB_REPO_URL)),
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=0,
+        )
+        self._update_banner_gh_btn.pack(side="right", padx=(4, 0))
+        self._bind_hover(self._update_banner_gh_btn, f"Open {app_upd.GITHUB_REPO_URL} in your browser.")
+        self._update_banner_upgrade_btn = tk.Button(
+            self._update_banner_bar, text="Upgrade Now", command=lambda: self.open_app_update_dialog(),
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=0,
+        )
+        self._update_banner_upgrade_btn.pack(side="right", padx=(8, 0))
+        self._bind_hover(self._update_banner_upgrade_btn, "Download, verify, and upgrade to the latest AI Primer Agent from GitHub.")
+        tk.Label(
+            self._update_banner_bar, textvariable=self._update_banner_var, bg=UI_HDR_BG, fg="#000000",
+            font=("Segoe UI", 9), anchor="w", padx=6,
+        ).pack(side="left", fill="x", expand=True)
 
         # Inline overlay host inside Console parent panel (zero floating forms)
         self._console_inline_host = ttk.Frame(tab)
@@ -8056,6 +8249,9 @@ class DevSysAdminHubApp(tk.Tk):
                 elif kind == "act":
                     self._trace.append(payload)
                     self.activity_var.set(payload)
+                elif kind == "app_update_checked":
+                    res_u, manual_u = payload
+                    self._apply_app_update_result(res_u, manual=bool(manual_u))
                 elif kind == "chat":
                     ag_name, body, sig, _reset = payload
                     self._chat_turns.append(("assistant", body))
@@ -8457,9 +8653,18 @@ def main() -> None:
     parser.add_argument("--topic", default="", help="Initial platform/topic")
     parser.add_argument("--setup", action="store_true", help="Open the built-in First-Run Setup Wizard")
     parser.add_argument("--skip-setup", action="store_true", help="Skip automatic first-run setup check")
+    parser.add_argument("--post-upgrade", action="store_true", help="Refresh bundled support files after self-upgrade")
     parser.add_argument("--smoke-test", action="store_true", help="Initialize headless, verify UI/templates, and exit cleanly")
     parser.add_argument("--smoke-out", default="", help="Optional output file path for --smoke-test status")
     args, _unknown = parser.parse_known_args()
+
+    upgraded_banner = ""
+    if args.post_upgrade and not args.smoke_test:
+        try:
+            app_upd.run_post_upgrade_refresh(IDE_ROOT)
+            upgraded_banner = f"Upgraded to AI Primer Agent v{app_upd.APP_VERSION} successfully."
+        except Exception:
+            pass
 
     is_setup_exe = _hp.is_frozen() and Path(sys.executable).stem.lower().endswith("_setup")
     if is_setup_exe or args.setup:
@@ -8502,7 +8707,12 @@ def main() -> None:
                     pass
         return
     explicit = bool(args.topic)
-    DevSysAdminHubApp(initial_topic=args.topic or "IT Services", explicit_topic=explicit).mainloop()
+    app = DevSysAdminHubApp(initial_topic=args.topic or "IT Services", explicit_topic=explicit)
+    if upgraded_banner:
+        app.help_var.set(upgraded_banner)
+        if hasattr(app, "activity_var"):
+            app.activity_var.set(upgraded_banner)
+    app.mainloop()
 
 
 if __name__ == "__main__":
