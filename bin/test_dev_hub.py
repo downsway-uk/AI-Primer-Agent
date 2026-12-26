@@ -1763,13 +1763,16 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert "Hello World!" in app.chat_ui_panel.messages[1]["content"]
             rendered = app.chat_ui_panel.get_transcript_text()
             assert "Say hello" in rendered and "thinking..." in rendered and "Hello World!" in rendered and "print('hi')" in rendered, rendered
-            # Enter MUST insert a newline (never send) in Chat UI; clicking the Send button is the ONLY way to submit in Chat UI!
+            # Enter submits in Chat UI (matching Send button); Shift+Enter inserts a newline!
             class _FakeEvt:
                 state = 0
-            assert app.chat_ui_panel._on_return_key(_FakeEvt()) is None
-            for seq in ("<Return>", "<KP_Enter>", "<Control-Return>", "<Control-KP_Enter>"):
-                assert not app.chat_ui_panel.input_box._textbox.bind(seq), f"Chat UI must not bind {seq} to send!"
-            assert "Enter: new line" in app.chat_ui_panel._default_hint
+            class _FakeShiftEvt:
+                state = 0x0001
+            assert app.chat_ui_panel._on_return_key(_FakeShiftEvt()) is None
+            assert app.chat_ui_panel._on_return_key(_FakeEvt()) == "break"
+            for seq in ("<Return>", "<KP_Enter>"):
+                assert bool(app.chat_ui_panel.input_box._textbox.bind(seq)), f"Chat UI must bind {seq} to send!"
+            assert "Shift+Enter: new line" in app.chat_ui_panel._default_hint
             # Embedded Cline UI must NOT mount an extra composer bar underneath and must allow native Enter input
             assert not hasattr(app, "cline_composer"), "Cline UI must remain clean without an extra composer box underneath!"
             assert not getattr(app.cline_embed, "_block_enter_submit", False)
@@ -1990,14 +1993,14 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         assert app.cline_send_btn.cget("fg_color") == hub.chat_ui.BG_BTN_PRI
         assert app.toggle_simple_chat_ui(1) is True and (not bool(app.cline_footer_bar.winfo_manager()))
         assert app.toggle_simple_chat_ui(None) is False and bool(app.cline_footer_bar.winfo_manager())
-        # Pure key-routing matrix (Enter=newline ONLY in Cline's instruction composer; passthrough on interactive prompts!)
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=True, in_instruction_composer=True) == "newline"
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, enter_inserts_newline=True, in_instruction_composer=True) == "swallow"
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True, in_instruction_composer=True) == "submit"
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=True, in_instruction_composer=False) is None
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, enter_inserts_newline=True, in_instruction_composer=False) is None
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, shift=True, enter_inserts_newline=True) is None
-        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=False) is None
+        # Pure key-routing matrix (Shift+Enter=newline ONLY in Cline's instruction composer; plain Enter passes through to send/confirm!)
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, shift=True, enter_inserts_newline=True, in_instruction_composer=True) == "newline"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, shift=True, enter_inserts_newline=True, in_instruction_composer=True) == "swallow"
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, shift=True, enter_inserts_newline=True, in_instruction_composer=False) is None
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, shift=True, enter_inserts_newline=True, in_instruction_composer=False) is None
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, enter_inserts_newline=True, in_instruction_composer=True) is None
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYUP, enter_inserts_newline=True, in_instruction_composer=True) is None
+        assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_RETURN, _ecl_t.WM_KEYDOWN, shift=True, enter_inserts_newline=False) is None
         assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_C, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True, in_instruction_composer=False) == "copy"
         assert _ecl_t.decide_embedded_key_action(_ecl_t.VK_V, _ecl_t.WM_KEYDOWN, ctrl=True, enter_inserts_newline=True, in_instruction_composer=False) == "paste"
         # Screen-state classification: Enter MUST NOT be overridden on folder trust, approvals, questions, menus, or startup

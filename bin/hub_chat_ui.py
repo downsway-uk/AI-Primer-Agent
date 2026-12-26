@@ -92,7 +92,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
         self._llm_ready: bool = True
         self._llm_wait_badge: str = ""
         self._llm_wait_hint: str = ""
-        self._default_hint: str = "Enter: new line  \u00b7  Click Send \u27a4 to submit  \u00b7  /clear  \u00b7  /exit"
+        self._default_hint: str = "Enter / Send \u27a4: submit  \u00b7  Shift+Enter: new line  \u00b7  /clear  \u00b7  /exit"
         self._cancel_ev: threading.Event | None = None
         self._stream_q: queue.Queue = queue.Queue()
         self._drain_job: str | None = None
@@ -172,7 +172,11 @@ class NativeChatUIFrame(ctk.CTkFrame):
         )
         self.input_box.pack(side="left", fill="both", expand=True, padx=(2, 4), pady=8)
         self.input_box._textbox.configure(insertbackground=FG_ACCENT, selectbackground="#264f78")
-        # Enter naturally inserts a newline for multi-line prompts; clicking 'Send ➤' is the ONLY way to send!
+        # Enter sends the instruction (matching Send button); Shift+Enter inserts a newline.
+        self.input_box._textbox.bind("<Return>", self._on_return_key)
+        self.input_box._textbox.bind("<KP_Enter>", self._on_return_key)
+        self.input_box._textbox.bind("<Shift-Return>", lambda _e: None)
+        self.input_box._textbox.bind("<Shift-KP_Enter>", lambda _e: None)
         self.hint_lbl = ctk.CTkLabel(
             self.composer_outer, text=self._default_hint,
             text_color=FG_MUTED, font=("Segoe UI", self._fs(11)), anchor="w",
@@ -402,8 +406,12 @@ class NativeChatUIFrame(ctk.CTkFrame):
                 code_box.pack(fill="x", padx=6, pady=(4, 6))
 
     def _on_return_key(self, event: tk.Event | None = None) -> str | None:
-        """Enter always inserts a newline; clicking the Send button is the only way to submit."""
-        return None
+        """Enter submits the instruction (matching Send button); Shift+Enter inserts a newline."""
+        if event is not None and bool(getattr(event, "state", 0) & 0x0001):
+            return None
+        if not self._busy:
+            self.send_message()
+        return "break"
 
     def _on_action_btn(self) -> None:
         if self._busy:

@@ -1,0 +1,16 @@
+{
+  "title": "Standardize Enter to Send and Shift+Enter for Newline in Cline UI and Chat UI",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "created_at": "2026-12-25",
+  "closed_at": "2026-12-25",
+  "spec_refs": ["SPEC-64"],
+  "files_changed": [
+    "bin/hub_embedded_cline.py",
+    "bin/hub_chat_ui.py",
+    "bin/dev_hub.py",
+    "bin/test_dev_hub.py",
+    "Specifications.md",
+    "Testing.md"
+  ]
+}

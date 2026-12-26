@@ -1621,7 +1621,7 @@ class DevSysAdminHubApp(tk.Tk):
         self.console_split.bind("<ButtonRelease-1>", lambda _e: self._sync_split_overlays())
 
         # Slim dark-surface bottom action bar directly below Embedded Cline matching Chat UI's rounded Send ➤ aesthetic
-        self._cline_footer_default_hint = "Enter: new line  \u00b7  Click Send \u27a4 or press Ctrl+Enter to submit"
+        self._cline_footer_default_hint = "Enter / Send \u27a4: submit  \u00b7  Shift+Enter: new line"
         self.cline_footer_bar = chat_ui.ctk.CTkFrame(
             self.resp_box, fg_color=chat_ui.BG_SURFACE, corner_radius=0,
             border_width=1, border_color=chat_ui.BORDER_SUBTLE,
@@ -1640,7 +1640,7 @@ class DevSysAdminHubApp(tk.Tk):
         self.cline_send_btn.pack(side="right", padx=(6, 12), pady=6)
         self._bind_hover(
             self.cline_send_btn,
-            "Submit your typed prompt in Cline (Enter adds a new line; click Send or press Ctrl+Enter to submit).",
+            "Submit your typed prompt in Cline (Enter or Send submits; Shift+Enter adds a new line).",
         )
 
         # Native pure-Python CustomTkinter Chat UI panel (toggles instantaneously with Embedded Cline UI; zero Edge)
@@ -1708,6 +1708,10 @@ class DevSysAdminHubApp(tk.Tk):
         )
         self.chat_in = tk.Text(self._chat_in_frame, height=4, wrap="word", font=("Segoe UI", 10), bg="#ffffff", fg="#000000", insertbackground="#000000")
         self.chat_in.pack(side="left", fill="both", expand=True)
+        self.chat_in.bind("<Return>", self._on_chat_in_return)
+        self.chat_in.bind("<KP_Enter>", self._on_chat_in_return)
+        self.chat_in.bind("<Shift-Return>", lambda _e: None)
+        self.chat_in.bind("<Shift-KP_Enter>", lambda _e: None)
         self.chat_in.bind("<KeyRelease>", self._on_input_change)
         self.chat_in.bind("<<Paste>>", lambda _e: self.after(10, self._on_input_change))
         self.chat_in.bind("<<Cut>>", lambda _e: self.after(10, self._on_input_change))
@@ -1719,8 +1723,11 @@ class DevSysAdminHubApp(tk.Tk):
         self.console_paned.bind("<ButtonRelease-1>", self._on_console_sash_release)
 
     def _on_chat_in_return(self, event: tk.Event | None = None) -> str | None:
-        """Enter always inserts a newline; clicking the Send button is the only way to submit."""
-        return None
+        """Enter sends the instruction; Shift+Enter inserts a newline."""
+        if event is not None and bool(getattr(event, "state", 0) & 0x0001):
+            return None
+        self._send_chat()
+        return "break"
 
     def _on_ctx_more_click(self, _event=None) -> None:
         if hasattr(self, "ctx_canvas"):
@@ -2550,11 +2557,11 @@ class DevSysAdminHubApp(tk.Tk):
                     )
                     if hasattr(self, "cline_footer_hint_lbl"):
                         self.cline_footer_hint_lbl.configure(
-                            text=getattr(self, "_cline_footer_default_hint", "Enter: new line  \u00b7  Click Send \u27a4 or press Ctrl+Enter to submit"),
+                            text=getattr(self, "_cline_footer_default_hint", "Enter / Send \u27a4: submit  \u00b7  Shift+Enter: new line"),
                             text_color=chat_ui.FG_MUTED,
                         )
                     self._hover_tips[self.cline_send_btn] = (
-                        "Submit your typed prompt in Cline (Enter adds a new line; click Send or press Ctrl+Enter to submit)."
+                        "Submit your typed prompt in Cline (Enter or Send submits; Shift+Enter adds a new line)."
                     )
                 else:
                     self.cline_send_btn.configure(

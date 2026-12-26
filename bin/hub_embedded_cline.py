@@ -229,10 +229,8 @@ def decide_embedded_key_action(
             return "copy" if vk == VK_C else "paste"
         return "swallow"
     if vk == VK_RETURN and enter_inserts_newline and in_instruction_composer:
-        if (not ctrl) and (not alt) and (not shift):
+        if shift and (not ctrl) and (not alt):
             return "newline" if is_down else "swallow"
-        if ctrl and (not alt):
-            return "submit" if is_down else "swallow"
     return None
 
 
@@ -1232,7 +1230,7 @@ class EmbeddedClineHost(tk.Frame):
             _u32().SetForegroundWindow(self._child_hwnd)
 
     def set_enter_inserts_newline(self, enabled: bool) -> None:
-        """Toggle whether plain Enter inserts a newline (0x0A) inside the embedded Cline TUI."""
+        """Toggle whether Shift+Enter inserts a newline (0x0A) inside the embedded Cline TUI composer."""
         self._enter_inserts_newline = bool(enabled)
 
     def submit_current_input(self) -> bool:
