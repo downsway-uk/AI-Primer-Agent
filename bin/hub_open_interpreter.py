@@ -37,13 +37,13 @@ def _toml_str(value: str) -> str:
 
 def _audit_oi(action: str, detail: dict[str, Any], result: str = "OK", app_root: Path | None = None) -> None:
     try:
+        import hub_logger as _hlog
+
         root = Path(app_root) if app_root else _hp.get_app_root()
         ldir = root / "Logs"
-        ldir.mkdir(parents=True, exist_ok=True)
         safe = {k: (vault.redact_secrets(v) if isinstance(v, str) else v) for k, v in (detail or {}).items()}
-        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "action": action, "result": result, "detail": safe}
-        with (ldir / "oi_actions.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        st = "ok" if str(result or "").strip().upper() == "OK" else "error"
+        _hlog.log_event("open_interpreter", str(action or "oi"), status=st, details={"result": result, **safe}, log_dir=ldir)
     except Exception:
         pass
 

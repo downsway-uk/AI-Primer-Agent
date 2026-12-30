@@ -1502,17 +1502,31 @@ class EmbeddedClineHost(tk.Frame):
             f"Project   : {ctx.get('project') or self._cwd or '(None)'}",
             f"Workspace : {ctx.get('workspace') or 'localhost (127.0.0.1)'}",
             f"Active LLM: {ctx.get('llm') or '(Unknown)'}",
+            f"LLM Status: {ctx.get('llm_statuses') or '(Unknown)'}",
             f"Mode      : {ctx.get('mode') or 'Act'}",
             "================================================================================",
             "",
         ]
         body = _redact_screen_text(screen_txt or "(Cline screen buffer initializing — awaiting output)")
         exchanges_block = self._format_exchanges_section()
-        content = "\n".join(header_lines) + body + "\n" + exchanges_block
         with self._capture_lock:
+            root_dir = self._resolve_root_logs_dir()
+            mirror_cand = (root_dir / target.name) if (root_dir is not None and root_dir.resolve() != target.parent.resolve()) else None
+            events_block = ""
+            try:
+                import hub_logger as _hlog
+                events_block = _hlog.format_preserved_events_section([target, mirror_cand])
+            except Exception:
+                events_block = ""
+            content = "\n".join(header_lines) + body + "\n" + exchanges_block + events_block
             target.write_text(content, encoding="utf-8")
-            self._mirror_log_to_root(target, content)
+            mirror_done = self._mirror_log_to_root(target, content)
             self._active_log_path = target
+            try:
+                import hub_logger as _hlog
+                _hlog.register_active_cline_log(target, mirror_path=mirror_done)
+            except Exception:
+                pass
         return target
 
     def trigger_capture_session(self, *, reason: str = "enter", fallback_text: str = "") -> Path | None:

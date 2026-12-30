@@ -1008,6 +1008,7 @@ class SetupWizardApp(tk.Tk):
     ) -> None:
         super().__init__()
         self._start_hidden = bool(start_hidden)
+        self._measuring_layout = False
         self._closing = False
         self._busy = False
         self._cancel_ev = threading.Event()
@@ -1019,8 +1020,12 @@ class SetupWizardApp(tk.Tk):
         self._hf_results: list[dict] = []
         self._local_models_map: dict[str, dict] = {}
 
-        if start_hidden:
-            self.withdraw()
+        # Always keep the window hidden & invisible until all widgets and sizing are completely finalized (zero startup redraws/flicker)
+        self.withdraw()
+        try:
+            self.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
         self.title("AI Primer Agent — First-Run Setup")
         self.configure(bg=UI_BG)
         self.option_add("*Background", UI_BG)
@@ -1124,11 +1129,8 @@ class SetupWizardApp(tk.Tk):
 
         self._build_ui()
         self.apply_project_type(self.project_type_var.get(), subcategories=self._init_subcategories)
-        self._refresh_installed_states()
         self._refresh_dir_tip()
         self._sync_llm_mode_ui()
-        self._sync_step3_ui()
-        self._sync_step_gating()
         self.project_dir_var.trace_add("write", lambda *_a: (self._refresh_software_for_project_selection(), self._refresh_dir_tip(), self._sync_step3_defaults(), self._sync_step_gating()))
         for _s2v in (self.custom_url_var, self.existing_model_var, self.existing_local_llm_dir_var, self.existing_local_llm_model_var, self.local_model_var, self.cloud_prov_var, self.cloud_key_var, self.cloud_model_var):
             _s2v.trace_add("write", lambda *_a: self._invalidate_step2())
@@ -1136,6 +1138,13 @@ class SetupWizardApp(tk.Tk):
         self._apply_fit_minsize()
         self._poll_job = self.after(100, self._poll_queue)
         if not self._start_hidden:
+            # Reveal finished frame atomically after layout/sizing is 100% settled (zero visible control redraws)
+            self.deiconify()
+            self.update()
+            try:
+                self.attributes("-alpha", 1.0)
+            except tk.TclError:
+                pass
             self.after(150, self._start_llm_discovery)
             self.after(200, self._load_hardware_and_local_models)
             self.after(450, self._start_portable_update_check)
@@ -1433,14 +1442,23 @@ class SetupWizardApp(tk.Tk):
         ttk.Entry(dv, textvariable=self.s3_dev_tok_var, show="*").grid(row=1, column=3, sticky="ew", pady=2)
 
     def _apply_fit_minsize(self) -> None:
-        """Compute & apply minimum window size large enough to display all controls cleanly without clipping."""
+        """Compute & apply minimum window size invisibly without mutating checkboxes or triggering redundant redraws."""
         self.update_idletasks()
         max_body_w = self._scroll_body.winfo_reqwidth()
         max_body_h = self._scroll_body.winfo_reqheight()
         orig_mode = self.llm_mode_var.get()
         orig_pt = self.project_type_var.get()
-        for pt_probe in ("WordPress & Websites", "IT Services", "Software Application", orig_pt):
-            self.project_type_var.set(pt_probe)
+        self._measuring_layout = True
+        try:
+            # Measure worst-case Step 3 height across Project Types (independent of Step 2 modes)
+            for pt_probe in ("WordPress & Websites", "IT Services", "Software Application"):
+                self.project_type_var.set(pt_probe)
+                self._sync_step3_ui()
+                self.update_idletasks()
+                max_body_w = max(max_body_w, self._scroll_body.winfo_reqwidth())
+                max_body_h = max(max_body_h, self._scroll_body.winfo_reqheight())
+            # Measure worst-case Step 2 height across LLM modes (with tallest Step 3 mounted)
+            self.project_type_var.set("WordPress & Websites")
             self._sync_step3_ui()
             for m in ("existing", "existing_local_llm", "local_llm", "cloud"):
                 self.llm_mode_var.set(m)
@@ -1448,11 +1466,13 @@ class SetupWizardApp(tk.Tk):
                 self.update_idletasks()
                 max_body_w = max(max_body_w, self._scroll_body.winfo_reqwidth())
                 max_body_h = max(max_body_h, self._scroll_body.winfo_reqheight())
-        self.project_type_var.set(orig_pt)
-        self.llm_mode_var.set(orig_mode)
-        self._sync_llm_mode_ui()
-        self._sync_step3_ui()
-        self.update_idletasks()
+            self.project_type_var.set(orig_pt)
+            self.llm_mode_var.set(orig_mode)
+            self._sync_llm_mode_ui()
+            self._sync_step3_ui()
+            self.update_idletasks()
+        finally:
+            self._measuring_layout = False
 
         chrome_h = (
             self._hdr_frame.winfo_reqheight()
@@ -1475,7 +1495,9 @@ class SetupWizardApp(tk.Tk):
             self._scroll_cv.configure(height=min(max_body_h + 8, max(260, fit_h - chrome_h)))
         self._fit_minsize = (fit_w, fit_h)
         self.minsize(fit_w, fit_h)
-        self.geometry(f"{fit_w}x{fit_h}")
+        pos_x = max(10, (scr_w + 40 - fit_w) // 2)
+        pos_y = max(10, (scr_h + 40 - fit_h) // 2)
+        self.geometry(f"{fit_w}x{fit_h}+{pos_x}+{pos_y}")
 
     def _is_step1_complete(self) -> bool:
         """Return True once all required Step 1 core runtimes (Python/Thonny, Node.js, Cline) are present."""
@@ -1583,16 +1605,22 @@ class SetupWizardApp(tk.Tk):
         """Show Step 3 for specific Project Types (matching active type's fields); hide it for 'All Services'."""
         if not hasattr(self, "_step3_frame"):
             return
-        for pane in (self._s3_wp_f, self._s3_it_f, self._s3_dev_f):
-            pane.pack_forget()
         if not self._step3_required():
-            self._step3_frame.pack_forget()
+            for pane in (self._s3_wp_f, self._s3_it_f, self._s3_dev_f):
+                if pane.winfo_manager():
+                    pane.pack_forget()
+            if self._step3_frame.winfo_manager():
+                self._step3_frame.pack_forget()
             return
         if not self._step3_frame.winfo_manager():
             self._step3_frame.pack(fill="x", pady=(0, 4))
         pt = self.project_type_var.get().strip()
         active = self._s3_wp_f if pt == "WordPress & Websites" else (self._s3_it_f if pt == "IT Services" else self._s3_dev_f)
-        active.pack(fill="x", before=self._step3_act_bar)
+        for pane in (self._s3_wp_f, self._s3_it_f, self._s3_dev_f):
+            if pane is not active and pane.winfo_manager():
+                pane.pack_forget()
+        if not active.winfo_manager():
+            active.pack(fill="x", before=self._step3_act_bar)
 
     def _collect_step3_config(self) -> dict[str, str]:
         pt = self.project_type_var.get().strip()
@@ -1806,16 +1834,23 @@ class SetupWizardApp(tk.Tk):
 
     def _sync_llm_mode_ui(self) -> None:
         mode = self.llm_mode_var.get()
+        target_f = (
+            self._llm_existing_local_f if mode == "existing_local_llm"
+            else (self._llm_local_f if mode == "local_llm"
+                  else (self._llm_cloud_f if mode == "cloud" else self._llm_existing_f))
+        )
         for f in (self._llm_existing_f, self._llm_existing_local_f, self._llm_local_f, self._llm_cloud_f):
-            f.pack_forget()
+            if f is not target_f and f.winfo_manager():
+                f.pack_forget()
         act_anchor = getattr(self, "_step2_act_bar", None)
         pack_kw = {"fill": "x", "pady": (2, 2)}
         if act_anchor is not None and act_anchor.winfo_manager():
             pack_kw["before"] = act_anchor
-        if mode == "existing_local_llm":
-            self._llm_existing_local_f.pack(**pack_kw)
-        elif mode == "local_llm":
-            self._llm_local_f.pack(**pack_kw)
+        if not target_f.winfo_manager():
+            target_f.pack(**pack_kw)
+        if getattr(self, "_measuring_layout", False):
+            return
+        if mode == "local_llm":
             if "portable_llm" in self._chk_vars and not (self._existing_sw.get("portable_llm") or {}).get("installed"):
                 self._chk_vars["portable_llm"].set(True)
                 self.ptype_summary_var.set(
@@ -1825,10 +1860,6 @@ class SetupWizardApp(tk.Tk):
                         include_local_llm=True,
                     )
                 )
-        elif mode == "cloud":
-            self._llm_cloud_f.pack(**pack_kw)
-        else:
-            self._llm_existing_f.pack(**pack_kw)
         if hasattr(self, "_step2_frame"):
             self._sync_step_gating()
 

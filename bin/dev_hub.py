@@ -690,10 +690,13 @@ class DevSysAdminHubApp(tk.Tk):
                 self._style_llm_toggle(int(snum))
                 return
         if snum is not None and pllm.llama_server_exe(root).is_file():
+            self._llm_probe_gen += 1
             self._local_llm_toggle_busy = "starting"
             self._llm_slot_states[int(snum)] = ("amber", "Starting LocalLLM...")
             self._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
+            self._refresh_context_strip()
             self._style_llm_toggle(snum)
+            self._log_llm_statuses("startup_local_llm_starting")
 
         def _worker():
             code, msg = pllm.ensure_portable_llm_running_on_startup(
@@ -715,17 +718,86 @@ class DevSysAdminHubApp(tk.Tk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _audit_event(self, category: str, action: str, status: str = "ok", details: dict | None = None) -> None:
-        """Write a sanitized operational event to hub_events.jsonl (and Project/Task Logs\\ on errors)."""
+        """Write a sanitized operational event to the active Logs\\cline_*.log (and mirror to root Logs\\cline_*.log)."""
         if self._start_hidden and self._log_dir is None:
             return
         try:
+            eff_dir = self._log_dir if self._log_dir is not None else self._get_cline_logs_dir()
+            p_dir = self.topic_dir_var.get().strip() or None
             bk.log_event(
-                category, action, status=status, details=details, log_dir=self._log_dir,
-                project_dir=self.topic_dir_var.get().strip() or None,
+                category, action, status=status, details=details, log_dir=eff_dir,
+                project_dir=p_dir,
                 task_dir=self._task_dir or None,
             )
+            if self._log_dir is None:
+                root_logs = IDE_ROOT / "Logs"
+                try:
+                    if root_logs.resolve() != Path(eff_dir).resolve():
+                        bk.log_event(category, action, status=status, details=details, log_dir=root_logs)
+                except Exception:
+                    pass
         except Exception:
             pass
+
+    def _format_llm_statuses_summary(self) -> str:
+        """Return a concise single-line summary of every configured LLM * slot's current status for cline_*.log headers."""
+        parts: list[str] = []
+        for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot") or 99)):
+            sn = int(s.get("slot") or 0)
+            if sn in self._console_hidden_llm_slots:
+                continue
+            tier = str(s.get("tier") or "Local").strip()
+            name = str(s.get("name") or f"LLM {sn}").strip()
+            mdl = str(s.get("model") or "(no model)").strip()
+            en = bool(s.get("enabled", 1))
+            col, msg = self._llm_slot_states.get(sn, ("gray", "Checking, please wait..." if en else "Disabled"))
+            hmode = self._llm_slot_health_mode(sn)
+            en_tag = "ON" if en else "OFF"
+            parts.append(f"LLM {sn} [{tier}/{en_tag}] {name} ({mdl}): {col.upper()}/{hmode} - {msg}")
+        return " | ".join(parts) if parts else "(none configured)"
+
+    def _log_llm_statuses(self, trigger: str, *, prev_states: dict[int, tuple[str, str]] | None = None) -> dict | None:
+        """Log sanitized LLM * server status snapshot & transitions to Logs\\cline_*.log (deduplicated; zero poll spam)."""
+        if self._start_hidden and self._log_dir is None:
+            return None
+        slots_snap: list[dict] = []
+        sig_items: list[tuple] = []
+        changed: list[str] = []
+        has_red = False
+        has_amber = False
+        for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot") or 99)):
+            sn = int(s.get("slot") or 0)
+            if sn in self._console_hidden_llm_slots:
+                continue
+            name = str(s.get("name") or f"LLM {sn}").strip()
+            tier = str(s.get("tier") or "Local").strip()
+            mdl = str(s.get("model") or "").strip()
+            en = bool(s.get("enabled", 1))
+            col, msg = self._llm_slot_states.get(sn, ("gray", "Checking, please wait..." if en else "Disabled"))
+            hmode = self._llm_slot_health_mode(sn)
+            if col == "red":
+                has_red = True
+            elif col == "amber":
+                has_amber = True
+            slots_snap.append({
+                "slot": sn, "name": name, "tier": tier, "model": mdl,
+                "enabled": en, "health": hmode, "color": col, "status": str(msg or ""),
+            })
+            sig_items.append((sn, name, mdl, en, hmode, col, str(msg or "")))
+            if prev_states is not None:
+                p_col, p_msg = prev_states.get(sn, ("none", ""))
+                if (p_col, p_msg) != (col, str(msg or "")):
+                    changed.append(f"LLM {sn} ({name}): {p_col}({p_msg}) -> {col}({msg})")
+        sig = tuple(sig_items)
+        if sig == getattr(self, "_last_logged_llm_status_sig", None):
+            return None
+        self._last_logged_llm_status_sig = sig
+        ev_status = "warn" if (has_red or has_amber) else "ok"
+        det = {"trigger": str(trigger or "probe"), "slots": slots_snap}
+        if changed:
+            det["changed"] = changed
+        self._audit_event("llm", "llm_status", status=ev_status, details=det)
+        return det
 
     def _active_project_db_id(self) -> int | None:
         pdir = self.topic_dir_var.get().strip()
@@ -1629,13 +1701,13 @@ class DevSysAdminHubApp(tk.Tk):
         self.cline_footer_hint_lbl = chat_ui.ctk.CTkLabel(
             self.cline_footer_bar,
             text=self._cline_footer_default_hint,
-            text_color=chat_ui.FG_MUTED, font=("Segoe UI", 11), anchor="w",
+            text_color=chat_ui.FG_HINT, font=("Segoe UI", max(14, self._px(14))), anchor="w",
         )
         self.cline_footer_hint_lbl.pack(side="left", padx=(14, 10), pady=6)
         self.cline_send_btn = chat_ui.ctk.CTkButton(
-            self.cline_footer_bar, text="Send \u27a4", width=self._px(96), height=self._px(36), corner_radius=8,
+            self.cline_footer_bar, text="Send \u27a4", width=self._px(110), height=self._px(38), corner_radius=8,
             fg_color=chat_ui.BG_BTN_PRI, hover_color=chat_ui.BG_BTN_PRI_H, text_color=chat_ui.FG_WHITE,
-            font=("Segoe UI", 13, "bold"), command=self._send_embedded_cline_input,
+            font=("Segoe UI", max(15, self._px(16)), "bold"), command=self._send_embedded_cline_input,
         )
         self.cline_send_btn.pack(side="right", padx=(6, 12), pady=6)
         self._bind_hover(
@@ -2231,6 +2303,7 @@ class DevSysAdminHubApp(tk.Tk):
             "project": self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "",
             "workspace": self._format_active_workspace_summary(),
             "llm": self._format_active_llm_summary(),
+            "llm_statuses": self._format_llm_statuses_summary(),
             "mode": self.mode_var.get().strip() if hasattr(self, "mode_var") else "Act",
         }
 
@@ -2319,14 +2392,18 @@ class DevSysAdminHubApp(tk.Tk):
         """Always return a concise description of the active LLM currently in use."""
         slot_num = self._resolve_in_use_llm_slot()
         if slot_num is None:
-            if not self._llm_slot_states:
+            if not self._llm_slot_states or any(
+                self._llm_slot_health_mode(int(s.get("slot") or 0)) == "checking"
+                for s in (self._llm_slots or [])
+                if s.get("enabled", 1) and (s.get("model") or "").strip()
+            ):
                 en = sorted(
                     [s for s in (self._llm_slots or []) if s.get("enabled", 1) and (s.get("model") or "").strip()],
                     key=lambda x: int(x.get("slot", 9)),
                 )
                 if en:
                     s0 = en[0]
-                    return f"LLM {s0['slot']}: {(s0.get('name') or '').strip()} ({(s0.get('model') or '').strip()}) [Checking...]"
+                    return f"LLM {s0['slot']}: {(s0.get('name') or '').strip()} ({(s0.get('model') or '').strip()}) [Checking, please wait...]"
             return "None (Offline)"
         sc = next((s for s in (self._llm_slots or []) if int(s["slot"]) == int(slot_num)), None)
         if not sc:
@@ -2458,9 +2535,9 @@ class DevSysAdminHubApp(tk.Tk):
             return ("online" in low_m) or ("ready" in low_m)
 
         def _check_one(snum: int) -> tuple[bool, bool, str]:
-            col, msg = states.get(int(snum), ("gray", "Checking..."))
+            col, msg = states.get(int(snum), ("gray", "Checking, please wait..."))
             if self._is_slot_loading_state(int(snum), col, msg):
-                return False, True, msg or "Loading..."
+                return False, True, msg or "Checking, please wait..."
             if col == "green":
                 return True, False, msg or "Ready"
             if col == "amber" and _is_amber_online(msg):
@@ -2483,7 +2560,8 @@ class DevSysAdminHubApp(tk.Tk):
             if ok:
                 return True, "", ""
             if loading:
-                return False, "Loading...", f"LLM {slot_num} is loading ({msg}) \u2014 draft freely; Send unlocks once Ready."
+                b_txt = "Checking..." if "checking" in (msg or "").lower() else "Loading..."
+                return False, b_txt, f"LLM {slot_num}: {msg} \u2014 draft freely; Send unlocks once Ready."
             srv_lbl_1 = self._slot_display_server_name(int(slot_num), fallback=f"LLM {slot_num}")
             act_h_1 = self._offline_llm_action_hint(int(slot_num))
             return False, "LLM Offline", f"LLM {slot_num} ({srv_lbl_1}) is offline ({msg}) \u2014 {act_h_1} or select an online LLM."
@@ -2510,7 +2588,8 @@ class DevSysAdminHubApp(tk.Tk):
                 any_loading = any_loading or loading
                 last_msg = msg
             if any_loading:
-                return False, "Loading...", f"Selected LLM is loading ({last_msg}) \u2014 draft & attach freely; Send unlocks once Ready."
+                b_txt = "Checking..." if "checking" in (last_msg or "").lower() else "Loading..."
+                return False, b_txt, f"Selected LLM: {last_msg} \u2014 draft & attach freely; Send unlocks once Ready."
             sel_hint = self._offline_llm_action_hint(sel_slots[0] if len(sel_slots) == 1 else None)
             return False, "LLM Offline", f"Selected LLM is offline ({last_msg}) \u2014 {sel_hint} or pick an online LLM."
 
@@ -2520,17 +2599,22 @@ class DevSysAdminHubApp(tk.Tk):
         # If the primary enabled slot (lowest slot number) is still checking/loading, wait for it
         prim_ok, prim_loading, prim_msg = _check_one(int(enabled[0]["slot"]))
         if prim_loading:
-            return False, "Loading...", f"Primary LLM is loading ({prim_msg}) \u2014 draft & attach files freely; Send unlocks once Ready."
+            b_txt = "Checking..." if "checking" in (prim_msg or "").lower() else "Loading..."
+            return False, b_txt, f"Primary LLM: {prim_msg} \u2014 draft & attach files freely; Send unlocks once Ready."
         if prim_ok:
             return True, "", ""
         any_loading = False
+        last_ld_msg = ""
         for s in enabled[1:]:
             ok, loading, _msg = _check_one(int(s["slot"]))
             if ok:
                 return True, "", ""
-            any_loading = any_loading or loading
+            if loading:
+                any_loading = True
+                last_ld_msg = _msg
         if any_loading:
-            return False, "Loading...", "LLM server / model is loading \u2014 draft & attach files freely; Send unlocks once Ready."
+            b_txt = "Checking..." if "checking" in (last_ld_msg or "").lower() else "Loading..."
+            return False, b_txt, f"LLM server / model: {last_ld_msg or 'Checking, please wait...'} \u2014 draft & attach files freely; Send unlocks once Ready."
         return False, "LLM Offline", f"No LLM server / model is online \u2014 {self._offline_llm_action_hint()} or enable an online LLM."
 
     def _send_embedded_cline_input(self) -> bool:
@@ -2558,7 +2642,7 @@ class DevSysAdminHubApp(tk.Tk):
                     if hasattr(self, "cline_footer_hint_lbl"):
                         self.cline_footer_hint_lbl.configure(
                             text=getattr(self, "_cline_footer_default_hint", "Enter / Send \u27a4: submit  \u00b7  Shift+Enter: new line"),
-                            text_color=chat_ui.FG_MUTED,
+                            text_color=chat_ui.FG_HINT,
                         )
                     self._hover_tips[self.cline_send_btn] = (
                         "Submit your typed prompt in Cline (Enter or Send submits; Shift+Enter adds a new line)."
@@ -2573,7 +2657,7 @@ class DevSysAdminHubApp(tk.Tk):
                     if hasattr(self, "cline_footer_hint_lbl"):
                         self.cline_footer_hint_lbl.configure(
                             text=(hint_c or "LLM is loading — Send unlocks automatically once Ready."),
-                            text_color=chat_ui.FG_MUTED,
+                            text_color=chat_ui.FG_HINT,
                         )
                     self._hover_tips[self.cline_send_btn] = hint_c or "LLM is loading — Send unlocks once Ready."
             except tk.TclError:
@@ -4137,27 +4221,33 @@ class DevSysAdminHubApp(tk.Tk):
         )
 
     def _llm_slot_health_mode(self, slot_num: int) -> str:
-        """Return exact LLM health mode: 'server_offline' (Red), 'model_unavailable' (Amber), or 'online'."""
+        """Return exact LLM health mode: 'checking', 'loading', 'server_offline' (Red), 'model_unavailable' (Amber), or 'online'."""
         snum = int(slot_num)
         if snum in self._llm_slot_states and self._llm_slot_states[snum][0] == "green":
             return "online"
         if self._is_local_llm_slot(snum) and getattr(self, "_local_llm_toggle_busy", "") in ("starting", "verifying"):
-            return "model_unavailable"
+            return "loading"
         if snum not in self._llm_slot_states:
-            return "online" if getattr(self, "_start_hidden", False) else "server_offline"
-        col, msg = self._llm_slot_states.get(snum, ("red", "Offline"))
+            if getattr(self, "_start_hidden", False):
+                return "online"
+            if not self._slot_is_enabled(snum):
+                return "online"
+            return "checking"
+        col, msg = self._llm_slot_states.get(snum, ("gray", "Checking, please wait..."))
         low = (msg or "").lower()
         if col == "green":
             return "online"
         if col == "gray":
             if "disabled" in low:
                 return "online"
-            if "checking" in low and getattr(self, "_start_hidden", False):
-                return "online"
+            if "checking" in low:
+                return "online" if getattr(self, "_start_hidden", False) else "checking"
             return "server_offline"
         if col == "amber":
             if "web search" in low:
                 return "online"
+            if any(k in low for k in ("loading", "warming", "starting")):
+                return "loading"
             return "model_unavailable"
         if col == "red":
             if any(k in low for k in ("model", "not loaded", "not configured", "api key")) and not any(
@@ -4198,6 +4288,21 @@ class DevSysAdminHubApp(tk.Tk):
                     fg=BRAG_STATUS_FG["amber"], offline=True, offline_color="#d97706",
                 )
                 tip = f"LocalLLM server is {lbl_txt.lower()}"
+            elif mode == "checking":
+                btn.set_status(
+                    False, state="disabled", text="Checking...",
+                    fg="#64748b", offline=True, offline_color="#64748b",
+                )
+                srv_nm_c = self._slot_display_server_name(int(slot_num), fallback=f"LLM {slot_num}")
+                tip = f"Checking {srv_nm_c}, please wait..."
+            elif mode == "loading":
+                _c, detail = self._llm_slot_states.get(int(slot_num), ("amber", "Loading model..."))
+                btn.set_status(
+                    False, state="disabled", text="Loading...",
+                    fg=BRAG_STATUS_FG["amber"], offline=True, offline_color="#d97706",
+                )
+                srv_nm_l = self._slot_display_server_name(int(slot_num), fallback=f"LLM {slot_num}")
+                tip = f"{srv_nm_l} is online and loading model ({detail})."
             elif mode == "server_offline":
                 _c, detail = self._llm_slot_states.get(int(slot_num), ("red", "Server unreachable"))
                 btn.set_status(
@@ -4238,7 +4343,14 @@ class DevSysAdminHubApp(tk.Tk):
             if btn.caption_lbl is not None:
                 self._hover_tips[btn.caption_lbl] = tip
             return
-        if mode == "server_offline":
+        if mode == "checking":
+            btn.configure(
+                text="Checking...", bg=BTN_DIS_BG, fg="#64748b", disabledforeground="#64748b",
+                activebackground=BTN_DIS_BG, activeforeground="#64748b",
+                relief="flat", state="disabled", cursor="arrow",
+            )
+            self._hover_tips[btn] = f"Checking LLM {slot_num}, please wait..."
+        elif mode == "server_offline":
             _c, detail = self._llm_slot_states.get(int(slot_num), ("red", "Server unreachable"))
             btn.configure(
                 text="Offline", bg=BTN_DIS_BG, fg=BRAG_STATUS_FG["red"], disabledforeground=BRAG_STATUS_FG["red"],
@@ -4308,14 +4420,17 @@ class DevSysAdminHubApp(tk.Tk):
         slot_rec = next((x for x in (self._llm_slots or []) if int(x.get("slot") or 0) == snum), {}) or {}
         model_fname, slot_port = pllm.resolve_slot_local_llm_target(slot_rec, root)
 
+        self._llm_probe_gen += 1
         self._local_llm_toggle_busy = "starting" if want_start else "stopping"
         if want_start:
             self._llm_slot_states[snum] = ("amber", "Starting LocalLLM...")
             self._update_thinking_progress({"phase": "local_llm_starting", "message": "LocalLLM Starting..."})
+            self._refresh_context_strip()
         else:
             self._sync_composer_llm_readiness()
         self._style_llm_toggle(snum)
         self._sync_llm_chat_link(snum, slot_rec)
+        self._log_llm_statuses("local_llm_toggle_start" if want_start else "local_llm_toggle_stop")
         port_lbl = f" on :{slot_port}" if slot_port else ""
         act_msg = f"Starting LocalLLM server{port_lbl} (loading model)..." if want_start else f"Stopping LocalLLM server{port_lbl}..."
         self.activity_var.set(act_msg)
@@ -4441,7 +4556,7 @@ class DevSysAdminHubApp(tk.Tk):
             if self._llm_in_use_slot == snum:
                 self._llm_in_use_slot = None
         else:
-            self._llm_slot_states[snum] = ("gray", "Checking...")
+            self._llm_slot_states[snum] = ("gray", "Checking, please wait...")
         self._style_llm_toggle(snum)
         self._refresh_llm_dropdown()
         self._refresh_context_strip()
@@ -4688,6 +4803,7 @@ class DevSysAdminHubApp(tk.Tk):
         self._refresh_llm_dropdown()
         self._refresh_context_strip()
         self._refresh_llm_bar()
+        self._log_llm_statuses(f"slot_{snum}_removed")
         self.activity_var.set(f"Removed LLM {snum} ({removed_name}) from Console Active Workspace.")
         return True
 
@@ -4711,9 +4827,9 @@ class DevSysAdminHubApp(tk.Tk):
 
     def _apply_console_llm_change(
         self, slot_num: int, name: str, tier: str, provider: str, base_url: str, model: str, api_key: str = "",
-        *, ctx_choice: str = "Auto", load_mode_choice: str = "Auto",
+        *, ctx_choice: str = "Auto", load_mode_choice: str = "Auto", allowed_lan_running: list[str] | None = None,
     ) -> dict:
-        """Persist a quick Console LLM Server/Model change (enforcing localhost/Cloud-only model changes & unload-first)."""
+        """Persist a quick Console LLM Server/Model change (enforcing localhost/Cloud-only model changes & LAN running-model-only)."""
         slot = next((x for x in self._llm_slots if int(x["slot"]) == int(slot_num)), {})
         sname = (name or "").strip() or f"LLM Slot {slot_num}"
         prov = (provider or "openai").strip().lower()
@@ -4728,12 +4844,20 @@ class DevSysAdminHubApp(tk.Tk):
         cand_cfg = {"slot": int(slot_num), "name": sname, "tier": clean_tier, "provider": prov, "base_url": clean_url, "model": clean_model}
         can_change_model, lock_reason = bk.is_slot_model_changeable(cand_cfg)
         if not can_change_model and old_model and clean_model != old_model:
-            # Protect shared LAN LLM servers from model changes that would interrupt other users
-            if old_url.rstrip("/").lower() == clean_url.rstrip("/").lower() or str(slot.get("tier") or "").strip().lower() == "lan":
-                self.activity_var.set(lock_reason)
-                if not self._start_hidden:
-                    messagebox.showinfo("LAN Server Model Locked", lock_reason, parent=self)
-                clean_model = old_model
+            # LAN servers cannot have their running model changed; allow switching our local config ONLY to a model already running on the LAN server!
+            lan_running = list(allowed_lan_running) if allowed_lan_running is not None else []
+            if not lan_running and not self._start_hidden and clean_url:
+                try:
+                    lan_running = list(bk.get_running_models_on_server(cand_cfg, api_key=api_key, timeout=2.0).get("running") or [])
+                except Exception:
+                    lan_running = []
+            is_running_on_lan = bool(clean_model) and any(bk._model_id_matches(m, clean_model) for m in lan_running)
+            if not is_running_on_lan:
+                if old_url.rstrip("/").lower() == clean_url.rstrip("/").lower() or str(slot.get("tier") or "").strip().lower() == "lan":
+                    self.activity_var.set(lock_reason)
+                    if not self._start_hidden:
+                        messagebox.showinfo("LAN Server Model Locked", lock_reason, parent=self)
+                    clean_model = old_model
 
         if (api_key or "").strip():
             bk.save_llm_slot_api_key(int(slot_num), prov, api_key.strip(), vault_path=self._vault_path, server_name=sname)
@@ -4796,6 +4920,8 @@ class DevSysAdminHubApp(tk.Tk):
                     except Exception:
                         pass
                 threading.Thread(target=_unload_other_local, daemon=True).start()
+        if not self._start_hidden:
+            self._llm_slot_states[int(slot_num)] = ("gray", "Checking, please wait...")
         self._style_llm_toggle(int(slot_num))
         self._refresh_llm_dropdown()
         self._refresh_context_strip()
@@ -4928,6 +5054,8 @@ class DevSysAdminHubApp(tk.Tk):
                                 pass
                     threading.Thread(target=_bg_cu, daemon=True).start()
 
+        lan_running_holder: list[list[str]] = [[]]
+
         def _sync_model_lock(*_a) -> bool:
             cfg_now = {
                 "slot": int(slot_num), "name": name_v.get().strip(),
@@ -4938,24 +5066,33 @@ class DevSysAdminHubApp(tk.Tk):
             ok_chg, why_lock = bk.is_slot_model_changeable(cfg_now)
             if ok_chg:
                 mdl_cb.configure(state="normal")
-                fetch_btn.configure(state="normal")
+                fetch_btn.configure(state="normal", text="Fetch")
             else:
-                mdl_cb.configure(state="disabled")
-                fetch_btn.configure(state="disabled")
-                st_v.set(why_lock)
+                fetch_btn.configure(state="normal", text="Running")
+                if lan_running_holder[0]:
+                    mdl_cb.configure(values=lan_running_holder[0], state="readonly")
+                    st_v.set(
+                        f"LAN server: choose from {len(lan_running_holder[0])} currently running model(s) only (server model cannot be changed)."
+                    )
+                else:
+                    mdl_cb.configure(state="disabled")
+                    st_v.set(why_lock)
             return ok_chg
 
         def _fetch() -> None:
-            if not _sync_model_lock():
-                return
+            ok_chg = _sync_model_lock()
             if self._start_hidden:
                 return
-            st_v.set("Fetching models from server...")
+            st_v.set("Fetching models from server..." if ok_chg else "Checking currently running model(s) on LAN server...")
             cfg = {"slot": int(slot_num), "name": name_v.get().strip(), "provider": prov_v.get().strip().lower() or "openai", "base_url": url_v.get().strip(), "tier": tier_v.get().strip()}
             k = key_v.get().strip()
             def _w() -> None:
                 try:
-                    mdls = bk.fetch_slot_models(cfg, api_key=k)
+                    if ok_chg:
+                        mdls = bk.fetch_slot_models(cfg, api_key=k)
+                    else:
+                        rm = bk.get_running_models_on_server(cfg, api_key=k, timeout=2.5)
+                        mdls = list(rm.get("running") or [])
                 except Exception as exc:
                     if not self._closing:
                         try:
@@ -4965,6 +5102,17 @@ class DevSysAdminHubApp(tk.Tk):
                     return
                 def _ok() -> None:
                     if dlg.winfo_exists():
+                        if not ok_chg:
+                            lan_running_holder[0] = list(mdls)
+                            if mdls:
+                                mdl_cb.configure(values=mdls, state="readonly")
+                                if mdl_v.get().strip() not in mdls:
+                                    mdl_v.set(mdls[0])
+                                st_v.set(f"LAN server running {len(mdls)} model(s) — select one to use (server model cannot be changed).")
+                            else:
+                                mdl_cb.configure(values=[], state="disabled")
+                                st_v.set("No model currently running on this LAN server (models cannot be changed on LAN servers).")
+                            return
                         mdl_cb.configure(values=mdls)
                         if mdls and mdl_v.get().strip() not in mdls:
                             mdl_v.set(mdls[0])
@@ -5077,6 +5225,7 @@ class DevSysAdminHubApp(tk.Tk):
             self._apply_console_llm_change(
                 slot_num, name_v.get(), tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get(),
                 ctx_choice=ctx_v.get(), load_mode_choice=lm_v.get(),
+                allowed_lan_running=(lan_running_holder[0] if lan_running_holder[0] else None),
             )
             self._close_console_inline_panel()
 
@@ -5099,10 +5248,129 @@ class DevSysAdminHubApp(tk.Tk):
         dlg._local_model_picker = picker_frame  # type: ignore[attr-defined]
         _sync_adv_visibility()
         self._show_console_inline_panel(dlg)
-        if (not is_new) and _sync_model_lock():
+        if not is_new:
             _fetch()
-        elif is_new:
+        else:
             _sync_model_lock()
+
+    def _choose_lan_running_model_dialog(self, slot_num: int, srv_name: str, configured_model: str, running_models: list[str]) -> str:
+        """Ask the user whether to switch a LAN slot to one of the server's currently running model(s)."""
+        clean_run = [str(m).strip() for m in (running_models or []) if str(m).strip()]
+        if not clean_run:
+            return ""
+        if len(clean_run) == 1:
+            target_m = clean_run[0]
+            btn_sw = f"Use '{target_m}'"
+            choice = chat_ui.show_centered_dialog(
+                self,
+                f"LAN Server Running Different Model (LLM {slot_num})",
+                (
+                    f"LAN server '{srv_name}' is currently running:\n"
+                    f"  • {target_m}\n\n"
+                    f"Your configured model for LLM {slot_num} is '{configured_model or '(none)'}'.\n"
+                    f"To avoid interrupting other users, AI Primer Agent cannot change the model running on a LAN server.\n\n"
+                    f"Would you like to switch LLM {slot_num} to use '{target_m}'?"
+                ),
+                kind="info",
+                buttons=(btn_sw, "Keep Current"),
+                default_button=btn_sw,
+                cancel_value="Keep Current",
+            )
+            return target_m if choice == btn_sw else ""
+
+        # Multiple models currently running on the LAN server -> show clean centered selector dialog
+        chosen_box = [""]
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Select Running LAN Model (LLM {slot_num})")
+        dlg.configure(bg=UI_BG)
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        hdr = tk.Frame(dlg, bg=UI_HDR_BG, bd=1, relief="groove", padx=12, pady=8)
+        hdr.pack(fill="x", padx=10, pady=(10, 6))
+        tk.Label(
+            hdr, text=f"LAN Server '{srv_name}' — Currently Running Models",
+            bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 10, "bold"), anchor="w",
+        ).pack(fill="x")
+        body = tk.Frame(dlg, bg=UI_BG, padx=12, pady=4)
+        body.pack(fill="both", expand=True)
+        tk.Label(
+            body,
+            text=(
+                f"Your configured model '{configured_model or '(none)'}' is not running on '{srv_name}'.\n"
+                f"AI Primer Agent cannot change models on shared LAN servers. Choose a currently running model to use:"
+            ),
+            bg=UI_BG, fg="#000000", font=("Segoe UI", 9), justify="left", wraplength=480, anchor="w",
+        ).pack(fill="x", pady=(0, 8))
+        pick_v = tk.StringVar(value=clean_run[0])
+        cb = ttk.Combobox(body, textvariable=pick_v, values=clean_run, state="readonly", width=52)
+        cb.pack(fill="x", pady=(0, 10))
+        btns = tk.Frame(dlg, bg=UI_BG)
+        btns.pack(fill="x", padx=12, pady=(0, 10))
+
+        def _ok() -> None:
+            chosen_box[0] = pick_v.get().strip()
+            dlg.destroy()
+
+        def _cancel() -> None:
+            chosen_box[0] = ""
+            dlg.destroy()
+
+        tk.Button(btns, text="Use Selected Model", command=_ok, font=("Segoe UI", 9, "bold"), bg=BTN_EN_BG, fg=BTN_EN_FG, relief="raised", bd=1, padx=10, pady=3, cursor="hand2").pack(side="left", padx=(0, 6))
+        tk.Button(btns, text="Keep Current", command=_cancel, font=("Segoe UI", 9), bg=BTN_EN_BG, fg=BTN_EN_FG, relief="raised", bd=1, padx=10, pady=3, cursor="hand2").pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", _cancel)
+        dlg.bind("<Escape>", lambda _e: _cancel())
+        try:
+            chat_ui.center_window_over(dlg, self)
+        except Exception:
+            dlg.update_idletasks()
+        self.wait_window(dlg)
+        return chosen_box[0]
+
+    def _maybe_offer_lan_running_model_switch(
+        self, slot_num: int, running_models: list[str], *, chooser_fn=None,
+    ) -> str:
+        """When a LAN LLM server is running different model(s), ask the user once whether to switch to a running model."""
+        if self._closing:
+            return ""
+        clean_run = [str(m).strip() for m in (running_models or []) if str(m).strip()]
+        if not clean_run:
+            return ""
+        snum = int(slot_num)
+        slot = next((x for x in (self._llm_slots or []) if int(x.get("slot") or 0) == snum), None)
+        if not slot or bk.is_slot_model_changeable(slot)[0]:
+            return ""
+        cur_mdl = str(slot.get("model") or "").strip()
+        if any(bk._model_id_matches(m, cur_mdl) for m in clean_run):
+            return ""
+        seen = getattr(self, "_offered_lan_model_switches", None)
+        if not isinstance(seen, set):
+            seen = set()
+            self._offered_lan_model_switches = seen
+        key = (snum, tuple(clean_run))
+        if key in seen:
+            return ""
+        seen.add(key)
+        if chooser_fn is None and self._start_hidden:
+            return ""
+        srv_name = str(slot.get("name") or f"LLM {snum}").strip()
+        picker = chooser_fn or self._choose_lan_running_model_dialog
+        chosen = str(picker(snum, srv_name, cur_mdl, clean_run) or "").strip()
+        if not chosen or not any(bk._model_id_matches(m, chosen) for m in clean_run):
+            return ""
+        bk.invalidate_slot_inference_cache(snum)
+        self._apply_console_llm_change(
+            snum,
+            srv_name,
+            str(slot.get("tier") or "LAN"),
+            str(slot.get("provider") or "openai"),
+            str(slot.get("base_url") or ""),
+            chosen,
+            allowed_lan_running=clean_run,
+        )
+        self.activity_var.set(f"Switched LLM {snum} ({srv_name}) to currently running model '{chosen}'.")
+        return chosen
 
     def _maybe_offer_compatible_local_model(self, slot_num: int, err_msg: str) -> bool:
         """If the bundled LocalLLM fails to load a model (too large / OOM / 500 load crash), offer hardware-matched Setup."""
@@ -5272,6 +5540,7 @@ class DevSysAdminHubApp(tk.Tk):
         def worker():
             res = {}
             models_by_slot: dict[int, list[str]] = {}
+            lan_running_by_slot: dict[int, list[str]] = {}
             try:
                 for s in slots:
                     snum = int(s["slot"])
@@ -5280,6 +5549,13 @@ class DevSysAdminHubApp(tk.Tk):
                         bk.resolve_llm_chat_url(s, probe_webui=True)
                     except Exception:
                         pass
+                    if (not bk.is_slot_model_changeable(s)[0]) and res[snum][0] == "amber" and "lan running:" in (res[snum][1] or "").lower():
+                        try:
+                            rm_lan = bk.get_running_models_on_server(s, timeout=2.0)
+                            if rm_lan.get("running"):
+                                lan_running_by_slot[snum] = list(rm_lan["running"])
+                        except Exception:
+                            pass
                     was_green = (prev_snap.get(snum, ("", ""))[0] == "green")
                     if res[snum][0] != "red" and s.get("enabled", 1) and ((not periodic) or (not was_green)):
                         try:
@@ -5291,7 +5567,7 @@ class DevSysAdminHubApp(tk.Tk):
             finally:
                 for snum, m_list in models_by_slot.items():
                     self._q.put(("llm_models", (snum, m_list, "", True)))
-                self._q.put(("llm_slots_probe", (gen, res)))
+                self._q.put(("llm_slots_probe", (gen, res, lan_running_by_slot)))
 
         threading.Thread(target=worker, daemon=True).start()
         if scan_lan and not self._start_hidden:
@@ -6744,6 +7020,15 @@ class DevSysAdminHubApp(tk.Tk):
             hmode = self._llm_slot_health_mode(snum)
             is_off = (hmode != "online")
             is_on = bool(s.get("enabled", 1))
+            if hmode == "checking" and is_on:
+                mdl = (s.get("model") or "").strip() or "(no model)"
+                _, det_msg = self._llm_slot_states.get(snum, ("gray", "Checking, please wait..."))
+                self._set_led_row_visual(
+                    cv, oval, lbl, BRAG_DOT_HEX["gray"],
+                    f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})  -  {det_msg or 'Checking, please wait...'}",
+                    active=False, muted=False,
+                )
+                continue
             if not is_on or is_off:
                 dot_col = ("red" if hmode == "server_offline" else "amber") if is_off else "gray"
                 mdl = (s.get("model") or "").strip() or "(no model)"
@@ -6789,6 +7074,23 @@ class DevSysAdminHubApp(tk.Tk):
             row_txt = self._format_llm_row_text(s, col, msg, is_active, is_manual, selected_nums)
             tip_txt = f"LLM {snum} ({col.upper()}{' | Active Model' if is_active else ''}): {msg}"
             return {"col": col, "row_txt": row_txt, "tip_txt": tip_txt, "active": is_active, "muted": False, "is_on": is_on, "is_off": is_off, "hmode": hmode}
+        if hmode == "checking" and is_on:
+            _, detail_msg = self._llm_slot_states.get(snum, ("gray", "Checking, please wait..."))
+            self._led_states.pop(rkey, None)
+            mdl = (s.get("model") or "").strip() or "(no model)"
+            row_txt = f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})  -  {detail_msg or 'Checking, please wait...'}"
+            tip_txt = f"LLM {snum} (CHECKING): {detail_msg or 'Checking, please wait...'}"
+            return {"col": "gray", "row_txt": row_txt, "tip_txt": tip_txt, "active": False, "muted": False, "is_on": is_on, "is_off": True, "hmode": hmode}
+        if hmode == "loading":
+            _, detail_msg = self._llm_slot_states.get(snum, ("amber", "Loading model..."))
+            if snum in selected_nums and is_on:
+                self._led_states[rkey] = "amber"
+            else:
+                self._led_states.pop(rkey, None)
+            mdl = (s.get("model") or "").strip() or "(no model)"
+            row_txt = f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})  -  {detail_msg or 'Loading model...'}"
+            tip_txt = f"LLM {snum} (LOADING): {detail_msg or 'Loading model...'}"
+            return {"col": "amber", "row_txt": row_txt, "tip_txt": tip_txt, "active": False, "muted": False, "is_on": is_on, "is_off": True, "hmode": hmode}
         if is_off:
             col = "red" if hmode == "server_offline" else "amber"
             _, detail_msg = self._llm_slot_states.get(snum, (col, "Offline"))
@@ -7346,12 +7648,16 @@ class DevSysAdminHubApp(tk.Tk):
             snum = int(s["slot"])
             d = self._compute_llm_slot_display(s, selected_nums=selected_nums, is_manual=is_manual, in_use_slot=in_use_slot)
             t_tip = (
-                f"LLM {snum} server is OFFLINE."
-                if d["hmode"] == "server_offline"
+                f"Checking LLM {snum}, please wait..."
+                if d["hmode"] == "checking"
                 else (
-                    f"LLM {snum} server is online, but the configured model is unavailable."
-                    if d["hmode"] == "model_unavailable"
-                    else f"LLM {snum} is {'ACTIVE (Green). Toggle switch to turn off.' if d['is_on'] else 'OFF. Toggle switch to activate.'}"
+                    f"LLM {snum} server is OFFLINE."
+                    if d["hmode"] == "server_offline"
+                    else (
+                        f"LLM {snum} server is online, but the configured model is unavailable."
+                        if d["hmode"] == "model_unavailable"
+                        else f"LLM {snum} is {'ACTIVE (Green). Toggle switch to turn off.' if d['is_on'] else 'OFF. Toggle switch to activate.'}"
+                    )
                 )
             )
             llm_actions: list[tuple[str, Any, str]] = [
@@ -8395,7 +8701,10 @@ class DevSysAdminHubApp(tk.Tk):
                     self._update_send_state()
                 elif kind == "llm_slots_probe":
                     self._llm_probe_in_flight = False
-                    if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], int) and isinstance(payload[1], dict):
+                    lan_running_map: dict[int, list[str]] = {}
+                    if isinstance(payload, tuple) and len(payload) == 3 and isinstance(payload[0], int) and isinstance(payload[1], dict):
+                        probe_gen, raw_states, lan_running_map = payload[0], payload[1], dict(payload[2] or {})
+                    elif isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], int) and isinstance(payload[1], dict):
                         probe_gen, raw_states = payload
                     else:
                         probe_gen, raw_states = self._llm_probe_gen, dict(payload)
@@ -8426,6 +8735,12 @@ class DevSysAdminHubApp(tk.Tk):
                                     merged_states[int(snum)] = ("amber", "Starting LocalLLM...")
                                     self._llm_probe_pending = True
                                     continue
+                                if sc == "red" and any(k in sm_low_v for k in ("unreachable", "offline", "off-line")) and not bk.is_model_load_memory_error(sm):
+                                    _root_chk = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+                                    if pllm.is_portable_llm_process_alive(_root_chk):
+                                        merged_states[int(snum)] = ("amber", "Starting LocalLLM...")
+                                        self._llm_probe_pending = True
+                                        continue
                                 # Genuine startup/model failure preventing transition to Active (Green)
                                 self._local_llm_toggle_busy = ""
                                 local_verify_resolved = True
@@ -8442,16 +8757,28 @@ class DevSysAdminHubApp(tk.Tk):
                         if s_live and not s_live.get("enabled", 1):
                             merged_states[int(snum)] = (sc, sm) if is_off_or_model_msg else ("gray", "Disabled")
                         elif s_live and s_live.get("enabled", 1) and "disabled" in sm_low:
-                            merged_states[int(snum)] = ("gray", "Checking...")
+                            merged_states[int(snum)] = ("gray", "Checking, please wait...")
                             self._llm_probe_pending = True
                         else:
                             merged_states[int(snum)] = (sc, sm)
+                    any_loading_now = any(
+                        st_c == "amber" and any(k in (st_m or "").lower() for k in ("loading", "warming"))
+                        for st_c, st_m in merged_states.values()
+                    )
+                    if any_loading_now:
+                        self._llm_probe_pending = True
                     if self._llm_probe_applied_once and merged_states == prev_states and (not local_verify_resolved):
                         for s in self._llm_slots:
                             self._sync_llm_chat_link(int(s["slot"]), s)
+                        for sn_l, rm_l in lan_running_map.items():
+                            if not self._start_hidden:
+                                self.after(150, lambda n=int(sn_l), rm=list(rm_l): self._maybe_offer_lan_running_model_switch(n, rm))
                         if self._llm_probe_pending and not self._start_hidden:
                             self._llm_probe_pending = False
-                            delay_ms = 2000 if str(getattr(self, "_local_llm_toggle_busy", "") or "") == "verifying" else 200
+                            delay_ms = (
+                                2000 if str(getattr(self, "_local_llm_toggle_busy", "") or "") == "verifying"
+                                else (3000 if any_loading_now else 200)
+                            )
                             self.after(delay_ms, self._probe_all_llm_slots)
                         continue
                     came_online = any(
@@ -8459,11 +8786,14 @@ class DevSysAdminHubApp(tk.Tk):
                         for sn, st in merged_states.items()
                     )
                     self._llm_slot_states = merged_states
+                    self._log_llm_statuses("health_probe", prev_states=prev_states)
                     for sn_chk, (st_c, st_m) in merged_states.items():
                         if st_c == "red" and (not self._start_hidden) and bk.is_model_load_memory_error(st_m):
                             self._maybe_offer_compatible_local_model(int(sn_chk), str(st_m))
                         elif st_c == "green" and prev_states.get(sn_chk, ("red", ""))[0] != "green" and self._is_local_llm_slot(int(sn_chk)):
                             self._schedule_local_kv_prewarm(delay_ms=1200)
+                        elif int(sn_chk) in lan_running_map and not self._start_hidden:
+                            self.after(150, lambda n=int(sn_chk), rm=list(lan_running_map[int(sn_chk)]): self._maybe_offer_lan_running_model_switch(n, rm))
                     for s in self._llm_slots:
                         self._sync_llm_chat_link(int(s["slot"]), s)
                     self._llm_probe_applied_once = True
@@ -8517,6 +8847,7 @@ class DevSysAdminHubApp(tk.Tk):
                     snum_s, code, msg = payload if (isinstance(payload, tuple) and len(payload) == 3) else (None, payload[0], payload[1])
                     self._audit_event("llm", "startup_local_llm", "ok" if code != "error" else "warn", {"state": code})
                     if snum_s is not None and code in ("started", "already_running"):
+                        self._llm_probe_gen += 1
                         bk.invalidate_slot_inference_cache(int(snum_s))
                         # Stay in Amber 'Starting...' during verification — never flash Red 'Offline' before Active (Green)
                         self._local_llm_toggle_busy = "verifying"
@@ -8535,6 +8866,7 @@ class DevSysAdminHubApp(tk.Tk):
                         self._refresh_context_strip()
                         self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_s))
+                        self._log_llm_statuses(f"portable_llm_startup_{code}")
                         self._sync_embedded_cline_llm(restart_if_running=False)
                         if hasattr(self, "activity_var"):
                             self.activity_var.set(f"LocalLLM starting — verifying model ({msg})...")
@@ -8548,6 +8880,7 @@ class DevSysAdminHubApp(tk.Tk):
                                 self._llm_slot_states[int(snum_s)] = ("red", f"Offline: {short_err}")
                             self._refresh_context_strip()
                             self._style_llm_toggle(int(snum_s))
+                            self._log_llm_statuses(f"portable_llm_startup_{code}")
                             if code == "error" and (not self._start_hidden):
                                 self._maybe_offer_compatible_local_model(int(snum_s), str(msg))
                     if not self._start_hidden:
@@ -8557,6 +8890,7 @@ class DevSysAdminHubApp(tk.Tk):
                     bk.invalidate_slot_inference_cache(int(snum_t))
                     final_msg = ""
                     if ok_t and action_t == "started":
+                        self._llm_probe_gen += 1
                         self._started_portable_llm = True
                         try:
                             bk.set_app_kv("local_llm_user_stopped", "0", db_path=self._db_path)
@@ -8605,6 +8939,7 @@ class DevSysAdminHubApp(tk.Tk):
                         self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_t))
                     self._sync_embedded_cline_llm(restart_if_running=False)
+                    self._log_llm_statuses(f"local_llm_toggle_{action_t}_{'ok' if ok_t else 'err'}")
                     if final_msg:
                         self.activity_var.set(final_msg)
                         self.help_var.set(final_msg)

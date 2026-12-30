@@ -23,6 +23,8 @@ MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MB per rotated file
 MAX_BACKUPS = 3
 
 _LOCK = threading.Lock()
+_ACTIVE_CLINE_LOGS: dict[str, Path] = {}
+_EVENT_PREFIX = "[EVENT] "
 _SENSITIVE_USERS: set[str] = set()
 _SENSITIVE_KEY_RE = re.compile(r"(?i)(pass|pwd|secret|api[_-]?key|token|cred|auth|user(name)?)")
 _WIN_USER_PATH_RE = re.compile(r"(?i)([A-Z]:\\Users\\)([^\\/:*?\"<>|\s]+)")
@@ -60,8 +62,83 @@ def default_log_dir() -> Path:
     return Path(base) / "DevHub" / "logs"
 
 
+def register_active_cline_log(log_path: str | Path, mirror_path: str | Path | None = None) -> None:
+    """Register the active cline_*.log path for its Logs\\ folder so all operational/error/audit events write into it."""
+    with _LOCK:
+        for cand in (log_path, mirror_path):
+            if not cand:
+                continue
+            try:
+                p = Path(cand).resolve()
+                key = str(p.parent).lower()
+                _ACTIVE_CLINE_LOGS[key] = p
+            except Exception:
+                pass
+
+
 def events_log_path(log_dir: Path | None = None) -> Path:
-    return (log_dir or default_log_dir()) / "hub_events.jsonl"
+    """Return the active Logs\\cline_*.log file for log_dir (never creating separate .jsonl files)."""
+    base = Path(log_dir) if log_dir is not None else default_log_dir()
+    try:
+        key = str(base.resolve()).lower()
+    except Exception:
+        key = str(base).lower()
+    with _LOCK:
+        active = _ACTIVE_CLINE_LOGS.get(key)
+        if active is not None:
+            return active
+        if base.is_dir():
+            try:
+                existing = sorted(
+                    [p for p in base.glob("cline_*.log") if p.is_file()],
+                    key=lambda x: x.stat().st_mtime,
+                    reverse=True,
+                )
+                if existing and existing[0].stat().st_size < MAX_LOG_BYTES:
+                    _ACTIVE_CLINE_LOGS[key] = existing[0]
+                    return existing[0]
+            except Exception:
+                pass
+        stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        target = base / f"cline_{stamp}.log"
+        _ACTIVE_CLINE_LOGS[key] = target
+        return target
+
+
+def extract_event_lines(log_path: str | Path | None) -> list[str]:
+    """Return existing [EVENT] {...} lines already stored in log_path so screen-capture rewrites preserve them."""
+    if not log_path:
+        return []
+    p = Path(log_path)
+    if not p.is_file():
+        return []
+    try:
+        return [
+            ln.rstrip("\r\n") for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.startswith(_EVENT_PREFIX)
+        ]
+    except Exception:
+        return []
+
+
+def format_preserved_events_section(log_paths: list[Path | None]) -> str:
+    """Merge & deduplicate preserved [EVENT] lines from active/mirror cline_*.log files for clean rewrite preservation."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for lp in log_paths:
+        for ln in extract_event_lines(lp):
+            if ln not in seen:
+                seen.add(ln)
+                ordered.append(ln)
+    if not ordered:
+        return ""
+    header = [
+        "",
+        "================================================================================",
+        f"Application Events & Audit Log ({len(ordered)} event(s))",
+        "================================================================================",
+    ]
+    return "\n".join(header + ordered) + "\n"
 
 
 def sanitize_text(text: str, extra_usernames: list[str] | set[str] | None = None) -> str:
@@ -113,13 +190,13 @@ def _rotate_if_needed(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
 
 
 def _append_jsonl(path: Path, rec: dict, max_bytes: int = MAX_LOG_BYTES) -> None:
-    """Thread-safe sanitized JSONL append with size-based rotation and user-only ACL."""
+    """Thread-safe sanitized event append into cline_*.log with user-only ACL (zero separate .jsonl files)."""
     with _LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
         _rotate_if_needed(path, max_bytes=max_bytes)
         is_new = not path.is_file()
         with path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=True) + "\n")
+            fh.write(_EVENT_PREFIX + json.dumps(rec, ensure_ascii=True) + "\n")
         if is_new:
             vault.tighten_file_acl(path)
 
@@ -136,7 +213,7 @@ def log_event(
     project_dir: str | Path | None = None,
     task_dir: str | Path | None = None,
 ) -> dict:
-    """Append one sanitized JSONL event record to hub_events.jsonl (and Project/Task Logs\\ on errors)."""
+    """Append one sanitized event record to the active Logs\\cline_*.log (and mirror to Project/Task Logs\\cline_*.log on errors)."""
     rec = {
         "ts": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "level": "error" if status == "error" else ("warn" if status == "warn" else "info"),
@@ -147,9 +224,12 @@ def log_event(
     }
     if duration_ms is not None:
         rec["duration_ms"] = round(float(duration_ms), 1)
-    _append_jsonl(events_log_path(log_dir), rec, max_bytes=max_bytes)
+    primary_target = events_log_path(log_dir)
+    _append_jsonl(primary_target, rec, max_bytes=max_bytes)
     if rec["level"] == "error":
-        mirror_error_to_workspace_logs(rec, project_dir=project_dir, task_dir=task_dir, max_bytes=max_bytes)
+        mirror_error_to_workspace_logs(
+            rec, project_dir=project_dir, task_dir=task_dir, max_bytes=max_bytes, skip_path=primary_target,
+        )
     return rec
 
 
@@ -158,18 +238,27 @@ def mirror_error_to_workspace_logs(
     project_dir: str | Path | None = None,
     task_dir: str | Path | None = None,
     max_bytes: int = MAX_LOG_BYTES,
+    skip_path: Path | None = None,
 ) -> list[Path]:
-    """Automatically mirror a sanitized error record to <Task>\\Logs\\errors.jsonl and <Project>\\Logs\\errors.jsonl."""
+    """Mirror a sanitized error record into <Task>\\Logs\\cline_*.log and <Project>\\Logs\\cline_*.log (zero errors.jsonl)."""
     written: list[Path] = []
     seen: set[str] = set()
+    if skip_path is not None:
+        try:
+            seen.add(str(skip_path.resolve()).lower())
+        except Exception:
+            seen.add(str(skip_path).lower())
     for d in (task_dir, project_dir):
         if not d or not str(d).strip():
             continue
         base = Path(d)
         if not base.is_dir():
             continue
-        target = base / "Logs" / "errors.jsonl"
-        key = str(target).lower()
+        target = events_log_path(base / "Logs")
+        try:
+            key = str(target.resolve()).lower()
+        except Exception:
+            key = str(target).lower()
         if key in seen:
             continue
         seen.add(key)
@@ -212,7 +301,7 @@ def read_recent_events(
     category: str = "",
     log_dir: Path | None = None,
 ) -> list[dict]:
-    """Read newest sanitized JSONL log entries filtered optionally by level/category."""
+    """Read newest sanitized event records from Logs\\cline_*.log filtered optionally by level/category."""
     p = events_log_path(log_dir)
     if not p.is_file():
         return []
@@ -224,11 +313,18 @@ def read_recent_events(
     lv = (level or "").strip().lower()
     cat = (category or "").strip().lower()
     for ln in reversed(lines):
-        if not ln.strip():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith(_EVENT_PREFIX.strip()):
+            s = s[len(_EVENT_PREFIX.strip()):].strip()
+        if not s.startswith("{"):
             continue
         try:
-            obj = json.loads(ln)
+            obj = json.loads(s)
         except Exception:
+            continue
+        if not isinstance(obj, dict):
             continue
         if lv and lv != "all" and str(obj.get("level", "")).lower() != lv:
             continue
@@ -241,17 +337,24 @@ def read_recent_events(
 
 
 def clear_logs(log_dir: Path | None = None) -> int:
-    """Delete active and rotated hub_events.jsonl files cleanly."""
-    p = events_log_path(log_dir)
+    """Delete active and rotated cline_*.log (and any legacy .jsonl) files cleanly."""
+    base = Path(log_dir) if log_dir is not None else default_log_dir()
     removed = 0
     with _LOCK:
-        for cand in [p] + [p.with_name(f"{p.name}.{i}") for i in range(1, MAX_BACKUPS + 2)]:
-            if cand.is_file():
-                try:
-                    cand.unlink()
-                    removed += 1
-                except OSError:
-                    pass
+        try:
+            key = str(base.resolve()).lower()
+        except Exception:
+            key = str(base).lower()
+        _ACTIVE_CLINE_LOGS.pop(key, None)
+        if base.is_dir():
+            for pat in ("cline_*.log*", "hub_events.jsonl*", "errors.jsonl*", "remote_actions.jsonl*", "oi_actions.jsonl*"):
+                for cand in base.glob(pat):
+                    if cand.is_file():
+                        try:
+                            cand.unlink()
+                            removed += 1
+                        except OSError:
+                            pass
     return removed
 
 

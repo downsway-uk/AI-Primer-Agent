@@ -1,0 +1,11 @@
+{
+  "title": "Fix First-Run Setup Form Multiple Startup Control Redraws",
+  "item_type": "Error",
+  "status": "Completed",
+  "created_at": "2026-12-25",
+  "closed_at": "2026-12-25",
+  "files_changed": [
+    "bin/hub_setup_ui.py",
+    "bin/test_dev_hub.py"
+  ]
+}

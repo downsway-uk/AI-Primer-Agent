@@ -752,6 +752,20 @@ C:\Development\AI\AI Agents\AI Primer Agent\
   - Tightens `is_portable_llm_slot()` to match managed `LocalLLM` (`llama-server`) ports strictly and exclude external local servers (`LM Studio`, `Strata`, `Ollama`, `Jan`, `vLLM`, `Local LLM (:1234)`).
   - Replaces hardcoded `"LocalLLM"` status/readiness/context messages (`Context ready (<Server Name>)`, offline readiness hints, Auto-Router unavailability/context guidance) with the actual configured server name (reserving `"LocalLLM"` exclusively for managed portable `llama-server` slots) and labels detected/known localhost ports (`:1234` -> `LM Studio (:1234)`, `:11434` -> `Ollama (:11434)`, `:1337` -> `Jan (:1337)`) clearly in First-Run Setup.
 
+### SPEC-66: LAN Running-Model Protection & Switch Prompt, Loading-Model Amber Status, Windowed Gemini Handle Fix & Unified `Logs\cline_*.log`
+- **LAN LLM Server Model Lock & Running-Model Switch Prompt (`bin\hub_backend.py`, `bin\hub_auto_router.py`, `bin\dev_hub.py`):**
+  - Adds read-only `get_running_models_on_server()` inspecting Ollama `/api/ps`, LM Studio `/api/v0/models`, and `llama-server`/OpenAI `/v1/models` without ever triggering model loads.
+  - Strictly prevents `probe_llm_slot()` and `hub_auto_router` from sending `/chat/completions` for an unloaded model to any shared LAN server; prompts the user once per running-model set (`_maybe_offer_lan_running_model_switch()` / `_choose_lan_running_model_dialog()`) to switch their slot configuration to the currently running model (or choose among multiple running models), and restricts `Setup` on LAN slots to a readonly dropdown of currently running models only.
+- **Loading-Model Amber Status (`bin\hub_backend.py`, `bin\dev_hub.py`):**
+  - Checks `get_model_load_state()` prior to `fetch_openai_models()` in `probe_llm_slot()` so servers busy loading a model return `("amber", "Loading model...")` instead of `Offline` / `unreachable`, rendered with first-class `"loading"` health mode (Amber `Loading...` badge + automatic 3s re-probe until ready).
+- **Windowed Process Safe `stdin=subprocess.DEVNULL` for Gemini & Subprocess Probes (`bin\hub_backend.py`, `bin\gemini_relay.py`):**
+  - Passes explicit `stdin=subprocess.DEVNULL` on all non-piped `subprocess.run`/`Popen` calls (eliminating `[WinError 6] The handle is invalid` in `--windowed` EXEs when `AttachConsole`/`FreeConsole` runs), resolves bundled `Software\NodeJS\node.exe` first in `_probe_gemini_live()`, and falls back to AV-safe `_curl_json_request` on `OSError`.
+- **Consolidated `Logs\cline_*.log` Logging (`bin\hub_logger.py`, `bin\hub_embedded_cline.py`, `bin\hub_remote_ops.py`, `bin\hub_open_interpreter.py`):**
+  - Routes all operational, error, remote-ops, and Open Interpreter log entries directly into the active `Logs\cline_*.log` file as sanitized `[EVENT] {...}` lines (eliminating separate `hub_events.jsonl`, `errors.jsonl`, `remote_actions.jsonl`, and `oi_actions.jsonl` files) and preserves all `[EVENT]` records across `capture_to_log_file()` screen-capture updates.
+- **LLM `*` Pre-Probe Startup Status & Logging (`bin\dev_hub.py`, `bin\hub_embedded_cline.py`):**
+  - Displays `"Checking, please wait..."` (neutral gray indicator, `"checking"` health mode, `"Checking..."` toggle/composer badge — never `"Offline"`) for every enabled LLM `*` slot at startup and on add/edit/re-enable until its first live health probe completes.
+  - Records deduplicated LLM 1–3 server status snapshots and state transitions (`action="llm_status"`, including `slot`, `name`, `tier`, `model`, `enabled`, `health`, `color`, `status`, and `changed`) into `Logs\cline_*.log` whenever any LLM status changes (startup, loading, ready, offline, LAN mismatch, toggle, remove, or error) without spamming steady-state 30s polls, and stamps a concise `LLM Status:` line into every `cline_*.log` capture header.
+
 ---
 
 ## 4. Key Data & Configuration Paths

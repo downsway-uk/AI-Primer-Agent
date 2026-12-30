@@ -1215,7 +1215,7 @@ def format_user_friendly_router_error(
         )
     return (
         f"{sname} could not complete that request right now. "
-        "Please try again, click 'Clear Cline' to start a fresh chat, or check Logs\\errors.jsonl for technical details."
+        "Please try again, click 'Clear Cline' to start a fresh chat, or check the active Logs\\cline_*.log for technical details."
     )
 
 
@@ -2554,6 +2554,10 @@ class AutoRouterServer:
             try:
                 slot_name = str(slot.get("name") or f"LLM {snum}")
                 load_info = self._probe_slot_load_state(slot, model_id, api_key) if not is_cloud_slot else {"online": True, "available": True, "state": "loaded", "backend": "cloud"}
+                if (not is_cloud_slot) and (not bk.is_slot_model_changeable(slot)[0]) and str(load_info.get("state") or "").lower() == "unloaded":
+                    last_err = f"LAN server {slot_name} is not currently running '{model_id}' (model changes are disabled on LAN servers)."
+                    self._emit_status(last_err)
+                    continue
                 eff_timeout, is_cold_load = self._compute_slot_wait_budget(
                     load_info, is_cloud=is_cloud_slot, has_backup=(idx < len(queue_slots)),
                 )

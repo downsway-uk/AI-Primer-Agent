@@ -230,7 +230,7 @@ class GeminiRelayServer:
         env.pop("NODE_TLS_REJECT_UNAUTHORIZED", None)
         with dll_ctx:
             proc = subprocess.Popen(
-                cmd, cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cmd, cwd=work_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", env=env,
                 close_fds=True, creationflags=no_win,
             )

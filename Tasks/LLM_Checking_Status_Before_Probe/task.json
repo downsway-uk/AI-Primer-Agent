@@ -1,0 +1,14 @@
+{
+  "title": "Show Checking, please wait... for Unchecked LLMs on Startup",
+  "item_type": "Bug",
+  "status": "Completed",
+  "created_at": "2026-12-25",
+  "closed_at": "2026-12-25",
+  "spec_refs": ["SPEC-66"],
+  "files_changed": [
+    "bin/dev_hub.py",
+    "bin/test_dev_hub.py",
+    "Specifications.md",
+    "Testing.md"
+  ]
+}

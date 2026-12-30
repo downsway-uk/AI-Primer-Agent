@@ -747,7 +747,7 @@ def _ping_host(host: str) -> bool:
     try:
         res = subprocess.run(
             ["ping", flag, "1", wflag, wval, host],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5, creationflags=_NO_WIN,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5, creationflags=_NO_WIN,
         )
         return res.returncode == 0
     except Exception:
@@ -914,7 +914,7 @@ def _fetch_models_via_node(url: str, api_key: str = "", timeout: float = 8.0) ->
     env["HUB_M_URL"] = url
     env["HUB_M_KEY"] = api_key or ""
     res = subprocess.run(
-        [node, "-e", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+        [node, "-e", script], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
         timeout=timeout, env=env, creationflags=_NO_WIN,
     )
     if res.returncode == 0 and res.stdout.strip():
@@ -1243,10 +1243,16 @@ def _curl_json_request(
         args.append(url)
 
         if cancel_event is None:
-            res = subprocess.run(
-                args, input=body_bytes, capture_output=True,
-                timeout=max(5, int(timeout) + 5), creationflags=_NO_WIN,
-            )
+            run_kw: dict[str, Any] = {
+                "capture_output": True,
+                "timeout": max(5, int(timeout) + 5),
+                "creationflags": _NO_WIN,
+            }
+            if body_bytes is not None:
+                run_kw["input"] = body_bytes
+            else:
+                run_kw["stdin"] = subprocess.DEVNULL
+            res = subprocess.run(args, **run_kw)
             rc, out_b, err_b = res.returncode, res.stdout or b"", res.stderr or b""
         else:
             proc = subprocess.Popen(
@@ -1407,24 +1413,44 @@ def is_model_load_memory_error(msg: str) -> bool:
 
 
 def _probe_gemini_live(model: str, api_key: str, timeout: float = 10.0) -> tuple[bool, str]:
-    """Verify Gemini model reachability via hidden node.exe TLS."""
-    node = shutil.which("node")
-    if not node or not api_key:
-        return bool(api_key), ("Key present" if api_key else "Missing Gemini API key")
-    env = os.environ.copy()
-    env["HUB_G_URL"] = f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
-    env["HUB_G_KEY"] = api_key
-    script = (
-        "fetch(process.env.HUB_G_URL + '?key=' + encodeURIComponent(process.env.HUB_G_KEY))"
-        ".then(async r => { const t = await r.text(); if (!r.ok) { console.error('HTTP ' + r.status + ': ' + t.slice(0,180)); process.exit(2); } console.log('OK'); })"
-        ".catch(e => { console.error(String(e)); process.exit(3); });"
-    )
+    """Verify Gemini model reachability via hidden node.exe TLS (with stdin=DEVNULL & AV-safe curl.exe fallback)."""
+    if not api_key:
+        return False, "Missing Gemini API key"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}"
+    node = ""
     try:
-        res = subprocess.run(
-            [node, "-e", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, env=env, creationflags=_NO_WIN,
+        cand_node = _hp.resolve_software_path(IDE_ROOT, r"NodeJS\node.exe")
+        if cand_node.is_file():
+            node = str(cand_node)
+    except Exception:
+        pass
+    if not node:
+        node = shutil.which("node") or ""
+    if node:
+        env = _hp.clean_subprocess_env()
+        env["HUB_G_URL"] = url
+        env["HUB_G_KEY"] = api_key
+        script = (
+            "fetch(process.env.HUB_G_URL + '?key=' + encodeURIComponent(process.env.HUB_G_KEY))"
+            ".then(async r => { const t = await r.text(); if (!r.ok) { console.error('HTTP ' + r.status + ': ' + t.slice(0,180)); process.exit(2); } console.log('OK'); })"
+            ".catch(e => { console.error(String(e)); process.exit(3); });"
         )
-        return (res.returncode == 0), ("Gemini online" if res.returncode == 0 else (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:180])
+        try:
+            with _hp.isolated_child_dll_dir():
+                res = subprocess.run(
+                    [node, "-e", script], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=timeout, env=env, creationflags=_NO_WIN,
+                )
+            return (res.returncode == 0), ("Gemini online" if res.returncode == 0 else (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:180])
+        except OSError:
+            pass
+        except Exception as ex:
+            return False, str(ex)[:180]
+    try:
+        code, raw = _curl_json_request(url, body_bytes=None, headers={"x-goog-api-key": api_key, "Accept": "application/json"}, timeout=timeout)
+        if 200 <= code < 300:
+            return True, "Gemini online"
+        return False, f"HTTP {code}: {raw.strip()[:160]}" if raw.strip() else f"HTTP {code}"
     except Exception as ex:
         return False, str(ex)[:180]
 
@@ -1691,6 +1717,124 @@ def _probe_ollama_load_state(origin: str, want: str, hdrs: dict[str, str], timeo
         return {"online": False, "available": False, "state": "unknown", "backend": "ollama"}
 
 
+def get_running_models_on_server(
+    slot: dict | None, *, api_key: str = "", timeout: float = 2.0,
+) -> dict[str, Any]:
+    """Pure read-only query returning currently running/loaded and loading model IDs on an LLM server (never loads/changes models)."""
+    out: dict[str, Any] = {"online": False, "running": [], "loading": [], "all_models": [], "backend": "openai"}
+    if not isinstance(slot, dict):
+        return out
+    url = str(slot.get("base_url") or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(url) if url else None
+    host = (parsed.hostname or "") if parsed else ""
+    if not host or parsed is None:
+        return out
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    origin = f"{parsed.scheme or 'http'}://{host}:{port}"
+    hdrs: dict[str, str] = {"Accept": "application/json"}
+    if api_key and api_key.lower() != "none":
+        hdrs["Authorization"] = f"Bearer {api_key}"
+
+    if is_ollama_slot(slot):
+        out["backend"] = "ollama"
+        try:
+            c_ps, r_ps = _http_json_request(f"{origin}/api/ps", headers=hdrs, timeout=timeout)
+            if 200 <= c_ps < 300 and r_ps.strip():
+                out["online"] = True
+                for m in (json.loads(r_ps).get("models") or []):
+                    nm = str((m or {}).get("name") or (m or {}).get("model") or "").strip()
+                    if nm and nm not in out["running"]:
+                        out["running"].append(nm)
+        except Exception:
+            pass
+        try:
+            c_t, r_t = _http_json_request(f"{origin}/api/tags", headers=hdrs, timeout=timeout)
+            if 200 <= c_t < 300 and r_t.strip():
+                out["online"] = True
+                for m in (json.loads(r_t).get("models") or []):
+                    nm = str((m or {}).get("name") or (m or {}).get("model") or "").strip()
+                    if nm and nm not in out["all_models"]:
+                        out["all_models"].append(nm)
+        except Exception:
+            pass
+        return out
+
+    if port == 1234 or "lm studio" in str(slot.get("name") or "").lower():
+        try:
+            c0, r0 = _http_json_request(f"{origin}/api/v0/models", headers=hdrs, timeout=min(timeout, 2.0))
+            if 200 <= c0 < 300 and r0.strip():
+                out["online"] = True
+                out["backend"] = "lmstudio"
+                for m0 in (json.loads(r0).get("data") or []):
+                    if not isinstance(m0, dict):
+                        continue
+                    mid = str(m0.get("id") or "").strip()
+                    st0 = str(m0.get("state") or "").strip().lower()
+                    if mid:
+                        if mid not in out["all_models"]:
+                            out["all_models"].append(mid)
+                        if st0 == "loaded" and mid not in out["running"]:
+                            out["running"].append(mid)
+                        elif st0 == "loading" and mid not in out["loading"]:
+                            out["loading"].append(mid)
+                return out
+        except Exception:
+            pass
+
+    models_url = url if url.endswith("/models") else f"{url}/models"
+    try:
+        c_m, r_m = _http_json_request(models_url, headers=hdrs, timeout=timeout)
+        if 200 <= c_m < 300 and r_m.strip():
+            out["online"] = True
+            doc_m = json.loads(r_m)
+            items = doc_m.get("data") if isinstance(doc_m, dict) else (doc_m if isinstance(doc_m, list) else [])
+            has_explicit_status = False
+            for item in (items if isinstance(items, list) else []):
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or item.get("name") or "").strip()
+                if not mid:
+                    continue
+                if mid not in out["all_models"]:
+                    out["all_models"].append(mid)
+                sv = str(((item.get("status") or {}).get("value") if isinstance(item.get("status"), dict) else "") or "").strip().lower()
+                st_raw = str(item.get("state") or "").strip().lower()
+                if sv in ("loaded", "loading", "unloaded"):
+                    has_explicit_status = True
+                    out["backend"] = "llama-server"
+                    if sv == "loaded" and mid not in out["running"]:
+                        out["running"].append(mid)
+                    elif sv == "loading" and mid not in out["loading"]:
+                        out["loading"].append(mid)
+                elif st_raw in ("loaded", "loading", "unloaded", "not-loaded"):
+                    has_explicit_status = True
+                    out["backend"] = "lmstudio"
+                    if st_raw == "loaded" and mid not in out["running"]:
+                        out["running"].append(mid)
+                    elif st_raw == "loading" and mid not in out["loading"]:
+                        out["loading"].append(mid)
+            if not has_explicit_status:
+                if _probe_llama_health_loading(origin, hdrs, min(timeout, 1.5)):
+                    out["loading"] = list(out["all_models"])
+                else:
+                    out["running"] = list(out["all_models"])
+            return out
+        if c_m == 503 and "loading" in (r_m or "").lower():
+            out["online"] = True
+            out["backend"] = "llama-server"
+            want_m = str(slot.get("model") or "").strip()
+            out["loading"] = [want_m] if want_m else ["model"]
+            return out
+    except Exception:
+        pass
+    if _probe_llama_health_loading(origin, hdrs, min(timeout, 1.5)):
+        out["online"] = True
+        out["backend"] = "llama-server"
+        want_m = str(slot.get("model") or "").strip()
+        out["loading"] = [want_m] if want_m else ["model"]
+    return out
+
+
 def get_model_load_state(
     slot: dict | None, model: str = "", *, api_key: str = "", timeout: float = 1.5,
 ) -> dict[str, Any]:
@@ -1829,17 +1973,34 @@ def probe_llm_slot(
             parsed = urllib.parse.urlparse(base_url)
             host = parsed.hostname or ""
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            if not host or not sb._test_tcp(host, port, timeout=1.0):
+            if not host or not sb._test_tcp(host, port, timeout=2.0):
                 return "red", f"Offline: {_server_friendly_name(host or '127.0.0.1', port)} unreachable"
             if not model:
                 return "amber", "Model unavailable: no model configured"
             key = get_llm_slot_api_key(slot_num, prov, vault_path=vault_path, server_name=str(slot.get("name") or ""))
-            try:
-                models = fetch_openai_models(base_url, key, timeout=2.0)
-                if not models or model not in models:
-                    return "amber", f"Model unavailable: '{model}' not loaded on server"
-            except Exception:
-                return "amber", f"Model unavailable: could not verify '{model}' on server"
+            load_st_dis = get_model_load_state(slot, model, api_key=key, timeout=1.5)
+            if str((load_st_dis or {}).get("state") or "").strip().lower() == "loading":
+                return "amber", "Loading model..."
+            if not is_slot_model_changeable(slot)[0]:
+                rm_dis = get_running_models_on_server(slot, api_key=key, timeout=2.0)
+                if rm_dis.get("loading") and not any(_model_id_matches(m, model) for m in (rm_dis.get("running") or [])):
+                    return "amber", f"Loading model ({', '.join(rm_dis['loading'][:2])})..."
+                run_dis = list(rm_dis.get("running") or [])
+                if not any(_model_id_matches(m, model) for m in run_dis):
+                    if run_dis:
+                        return "amber", f"LAN running: {', '.join(run_dis)} (configured: {model})"
+                    if rm_dis.get("online"):
+                        return "amber", f"No model currently running on LAN server (configured: {model})"
+                    return "amber", "Loading model..."
+            else:
+                try:
+                    models = fetch_openai_models(base_url, key, timeout=2.0)
+                    if not models or not any(_model_id_matches(m, model) for m in models):
+                        return "amber", f"Model unavailable: '{model}' not loaded on server"
+                except Exception:
+                    if sb._test_tcp(host, port, timeout=1.0):
+                        return "amber", "Loading model..."
+                    return "amber", f"Model unavailable: could not verify '{model}' on server"
         elif base_url:
             parsed = urllib.parse.urlparse(base_url)
             host = parsed.hostname or ""
@@ -1859,27 +2020,52 @@ def probe_llm_slot(
         parsed = urllib.parse.urlparse(base_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if not sb._test_tcp(host, port, timeout=1.0):
+        if not sb._test_tcp(host, port, timeout=2.0):
             return "red", f"Offline: {_server_friendly_name(host, port)} unreachable"
         if not model:
             return "amber", "Model unavailable: set Model ID on LLMs tab"
         key = get_llm_slot_api_key(slot_num, prov, vault_path=vault_path, server_name=str(slot.get("name") or ""))
-        try:
-            models = fetch_openai_models(base_url, key, timeout=2.0)
-            if not models or model not in models:
-                return "amber", f"Model unavailable: '{model}' not loaded on server"
-        except Exception:
-            return "amber", f"Model unavailable: could not verify '{model}' on server"
+        is_lan_locked = not is_slot_model_changeable(slot)[0]
+
+        # Check live load / running state FIRST so actively loading servers NEVER report Offline/unavailable,
+        # and LAN servers NEVER receive a /chat/completions probe that would swap their running model!
+        load_st = get_model_load_state(slot, model, api_key=key, timeout=2.0)
+        if str((load_st or {}).get("state") or "").strip().lower() == "loading":
+            return "amber", "Loading model..."
+
+        if is_lan_locked:
+            rm = get_running_models_on_server(slot, api_key=key, timeout=2.5)
+            if rm.get("loading") and not any(_model_id_matches(m, model) for m in (rm.get("running") or [])):
+                return "amber", f"Loading model ({', '.join(rm['loading'][:2])})..."
+            running_lan = list(rm.get("running") or [])
+            if not any(_model_id_matches(m, model) for m in running_lan):
+                if running_lan:
+                    return "amber", f"LAN running: {', '.join(running_lan)} (configured: {model})"
+                if rm.get("online"):
+                    return "amber", f"No model currently running on LAN server (configured: {model})"
+                return "amber", "Loading model..."
+        else:
+            try:
+                models = fetch_openai_models(base_url, key, timeout=2.5)
+                if not models or not any(_model_id_matches(m, model) for m in models):
+                    load_st2 = get_model_load_state(slot, model, api_key=key, timeout=1.5)
+                    if str((load_st2 or {}).get("state") or "").strip().lower() == "loading":
+                        return "amber", "Loading model..."
+                    return "amber", f"Model unavailable: '{model}' not loaded on server"
+            except Exception:
+                load_st2 = get_model_load_state(slot, model, api_key=key, timeout=1.5)
+                if str((load_st2 or {}).get("state") or "").strip().lower() == "loading":
+                    return "amber", "Loading model..."
+                if sb._test_tcp(host, port, timeout=1.0):
+                    return "amber", "Loading model..."
+                return "amber", f"Model unavailable: could not verify '{model}' on server"
+
         live_ctx = detect_server_context_window(base_url, model, timeout=1.0)
         if slot_num:
             if live_ctx > 0:
                 _LIVE_CTX_CACHE[slot_num] = live_ctx
             else:
                 _LIVE_CTX_CACHE.pop(slot_num, None)
-        # If llama-server router reports the model is actively loading, stay Amber (never fail/OOM prematurely)
-        load_st = get_model_load_state(slot, model, api_key=key, timeout=1.5)
-        if str((load_st or {}).get("state") or "").strip().lower() == "loading":
-            return "amber", "Loading model..."
         cache_k = (int(slot_num or 0), base_url.rstrip("/").lower(), model.lower())
         cached = _LIVE_INFERENCE_CACHE.get(cache_k)
         now_t = time.monotonic()
@@ -1892,7 +2078,7 @@ def probe_llm_slot(
         if need_inf:
             ok_inf, inf_msg = _probe_openai_inference(base_url, model, key, timeout=(180.0 if is_local else 15.0))
             if not ok_inf and _TIMEOUT_LOAD_RE.search(str(inf_msg or "")) and not _HARD_OOM_RE.search(str(inf_msg or "")):
-                if sb._test_tcp(host, port, timeout=0.8):
+                if sb._test_tcp(host, port, timeout=1.0):
                     return "amber", "Loading model (warming up)..."
             _LIVE_INFERENCE_CACHE[cache_k] = (ok_inf, inf_msg, now_t)
             if not ok_inf:
@@ -2179,7 +2365,7 @@ def _discover_lan_arp_hosts(extra_hosts: list[str] | None = None, max_hosts: int
         _add_ip(h)
     try:
         res = subprocess.run(
-            ["arp", "-a"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            ["arp", "-a"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=2.0, creationflags=_NO_WIN,
         )
         for m in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", res.stdout or ""):
@@ -2746,7 +2932,7 @@ def _call_llm_diagnostician(
         )
         try:
             res = subprocess.run(
-                [node, "-e", script], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                [node, "-e", script], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=timeout, env=env, creationflags=_NO_WIN,
             )
             if res.returncode == 0 and res.stdout.strip():

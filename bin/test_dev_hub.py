@@ -85,10 +85,21 @@ def test_02_dpapi_vault_sanitized_logger_and_golden_cases() -> str:
         assert secret not in vp.read_bytes().decode("latin-1", errors="ignore")
         red = bk.vault.redact_secrets("Bearer tok_xyz_999 password=SuperSecret!123")
         assert "SuperSecret!123" not in red and "tok_xyz_999" not in red
-        ldir = Path(td) / "logs"
+        ldir = Path(td) / "Logs"
         bk.log_event("system", "t02", "ok", {"password": "HiddenPassword!9", "token": "Bearer secret_tok_88"}, log_dir=ldir)
-        raw_log = bk.hlog.events_log_path(ldir).read_text(encoding="utf-8")
+        bk.log_error("t02_err", RuntimeError("boom"), log_dir=ldir, project_dir=Path(td))
+        import hub_remote_ops as _hro_l
+        import hub_open_interpreter as _hoi_l
+        _hro_l._audit_remote("test_conn", {"host": "127.0.0.1"}, app_root=Path(td))
+        _hoi_l._audit_oi("probe", {"host": "127.0.0.1"}, app_root=Path(td))
+        log_p = bk.hlog.events_log_path(ldir)
+        assert log_p.name.startswith("cline_") and log_p.suffix == ".log", f"Expected cline_*.log, got {log_p.name}"
+        assert not list(ldir.glob("*.jsonl")), f"Separate .jsonl files must NOT be created in Logs\\: {list(ldir.glob('*'))}"
+        raw_log = log_p.read_text(encoding="utf-8")
         assert "HiddenPassword!9" not in raw_log and "secret_tok_88" not in raw_log
+        assert "remote_ops" in raw_log and "open_interpreter" in raw_log and "t02_err" in raw_log
+        ev_recs = bk.hlog.read_recent_events(limit=20, log_dir=ldir)
+        assert len(ev_recs) >= 4, ev_recs
     gdoc = json.loads((BIN_DIR / "regression_cases.json").read_text(encoding="utf-8"))
     cases = gdoc.get("cases", []) if isinstance(gdoc, dict) else gdoc
     assert len(cases) >= 10
@@ -2440,12 +2451,20 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         _orig_busy = app._local_llm_toggle_busy
         _orig_st_s = dict(app._llm_slot_states)
         try:
+            stale_startup_gen = app._llm_probe_gen
             app._local_llm_toggle_busy = "starting"
             app._q.put(("portable_llm_startup", (_loc_s, "started", "Started on :11438")))
             app._poll_queue()
             assert app._local_llm_toggle_busy == "verifying", app._local_llm_toggle_busy
+            assert app._llm_probe_gen > stale_startup_gen, "portable_llm_startup must bump _llm_probe_gen to discard stale pre-launch Offline probes!"
             assert app._llm_slot_states[_loc_s][0] == "amber", app._llm_slot_states[_loc_s]
-            assert app._llm_slot_health_mode(_loc_s) != "server_offline", "Must NOT flash Red Offline during verification!"
+            assert app._llm_slot_health_mode(_loc_s) == "loading", "Must report 'loading' (NEVER 'server_offline') during verification!"
+            assert app.thinking_progress_var.get() == "LocalLLM Starting..."
+            # Stale t=0 probe returning 'Offline... unreachable' MUST be discarded — never flashing Offline before Active!
+            app._q.put(("llm_slots_probe", (stale_startup_gen, {_loc_s: ("red", "Offline: LocalLLM (127.0.0.1:11438) unreachable")})))
+            app._poll_queue()
+            assert app._local_llm_toggle_busy == "verifying", "Stale pre-launch probe must NOT clear verifying state!"
+            assert app._llm_slot_states[_loc_s] == ("amber", "Starting LocalLLM..."), app._llm_slot_states[_loc_s]
             assert app.thinking_progress_var.get() == "LocalLLM Starting..."
             sw_loc = app._console_llm_toggle_switches.get(_loc_s)
             if sw_loc is not None and sw_loc.caption_lbl is not None:
@@ -2491,6 +2510,139 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         import hub_auto_router as _ar_nm
         _lad, _rsn, _et, _sn = _ar_nm.build_failover_ladder({"messages": [{"role": "user", "content": "hi"}]}, app._llm_slots, app._llm_slot_states)
         assert (not _lad) and "LM Studio" in _rsn and "LocalLLM" not in _rsn, _rsn
+
+        # Verify Regression #2: loading model stays Amber 'Loading...' (NEVER 'Offline' or 'unreachable')!
+        app._llm_slot_states = {1: ("amber", "Loading model...")}
+        assert app._llm_slot_health_mode(1) == "loading"
+        d_ld = app._compute_llm_slot_display(app._llm_slots[0], selected_nums={1}, is_manual=False, in_use_slot=None)
+        assert d_ld["col"] == "amber" and d_ld["hmode"] == "loading" and "Loading model" in d_ld["row_txt"] and "OFFLINE" not in d_ld["tip_txt"], d_ld
+        class _LoadMockH(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                b = json.dumps({"error": {"message": "Loading model"}}).encode()
+                self.send_response(503); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        ld_srv = ThreadingHTTPServer(("127.0.0.1", 0), _LoadMockH)
+        threading.Thread(target=ld_srv.serve_forever, daemon=True).start()
+        try:
+            ld_slot = {"slot": 98, "name": "LM Studio", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{ld_srv.server_address[1]}/v1", "model": "qwen-loading", "enabled": 1}
+            c_ldm, m_ldm = bk.probe_llm_slot(ld_slot, False)
+            assert c_ldm == "amber" and "loading" in m_ldm.lower() and "offline" not in m_ldm.lower() and "unreachable" not in m_ldm.lower(), (c_ldm, m_ldm)
+        finally:
+            ld_srv.shutdown(); ld_srv.server_close()
+
+        # Verify Regression #3: _probe_gemini_live passes stdin=DEVNULL (no WinError 6) & falls back cleanly on OSError!
+        _orig_run_g, _orig_curl_g = bk.subprocess.run, bk._curl_json_request
+        _seen_stdin = []
+        try:
+            def _fake_run_oserr(*a, **kw):
+                _seen_stdin.append(kw.get("stdin"))
+                raise OSError(6, "The handle is invalid")
+            bk.subprocess.run = _fake_run_oserr
+            bk._curl_json_request = lambda u, **kw: (200, '{"name":"models/gemini-2.5-flash"}')
+            ok_g_fb, msg_g_fb = bk._probe_gemini_live("gemini-2.5-flash", "AIzaFakeTestKey12345")
+            assert ok_g_fb is True and "online" in msg_g_fb.lower(), (ok_g_fb, msg_g_fb)
+            if _seen_stdin:
+                assert _seen_stdin[0] == bk.subprocess.DEVNULL, f"_probe_gemini_live must pass stdin=DEVNULL, got {_seen_stdin}"
+        finally:
+            bk.subprocess.run, bk._curl_json_request = _orig_run_g, _orig_curl_g
+
+        # Verify Error #1: LAN LLM Server NEVER receives /chat/completions for non-running model & asks user to switch to running model(s)!
+        lan_posts = [0]
+        class _LanMockH(BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                if self.path.startswith("/api/ps"):
+                    b = json.dumps({"models": [{"name": "lan-running-a"}, {"name": "lan-running-b"}]}).encode()
+                elif self.path.startswith("/api/tags"):
+                    b = json.dumps({"models": [{"name": "lan-running-a"}, {"name": "lan-running-b"}, {"name": "lan-unloaded-x"}]}).encode()
+                else:
+                    b = json.dumps({"data": [{"id": "lan-running-a"}, {"id": "lan-running-b"}, {"id": "lan-unloaded-x"}]}).encode()
+                self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            def do_POST(self):
+                lan_posts[0] += 1
+                self.send_response(500); self.end_headers()
+        lan_srv = ThreadingHTTPServer(("127.0.0.1", 0), _LanMockH)
+        threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
+        try:
+            lan_slot = {"slot": 2, "name": "LAN Ollama", "tier": "LAN", "provider": "ollama", "base_url": f"http://127.0.0.1:{lan_srv.server_address[1]}/v1", "model": "lan-unloaded-x", "enabled": 1}
+            _orig_is_chg = bk.is_slot_model_changeable
+            try:
+                bk.is_slot_model_changeable = lambda sl: (False, "LAN locked") if str((sl or {}).get("tier") or "").lower() == "lan" else _orig_is_chg(sl)
+                rm_lan = bk.get_running_models_on_server(lan_slot)
+                assert rm_lan["running"] == ["lan-running-a", "lan-running-b"], rm_lan
+                c_lan, m_lan = bk.probe_llm_slot(lan_slot, False)
+                assert c_lan == "amber" and "lan running:" in m_lan.lower() and lan_posts[0] == 0, (c_lan, m_lan, lan_posts)
+                app._llm_slots = [app._llm_slots[0], dict(lan_slot)]
+                app._offered_lan_model_switches = set()
+                app._apply_console_llm_change(2, "LAN Ollama", "LAN", "ollama", lan_slot["base_url"], "lan-unloaded-y", allowed_lan_running=["lan-running-a", "lan-running-b"])
+                assert next(x for x in app._llm_slots if int(x["slot"]) == 2)["model"] == "lan-unloaded-x"
+                picked_lan = app._maybe_offer_lan_running_model_switch(
+                    2, ["lan-running-a", "lan-running-b"], chooser_fn=lambda _n, _s, _c, run: run[1],
+                )
+                assert picked_lan == "lan-running-b"
+                assert next(x for x in app._llm_slots if int(x["slot"]) == 2)["model"] == "lan-running-b"
+            finally:
+                bk.is_slot_model_changeable = _orig_is_chg
+        finally:
+            lan_srv.shutdown(); lan_srv.server_close()
+
+        # Verify LLM * server statuses are logged into Logs\cline_*.log (deduplicated + in capture header)
+        with tempfile.TemporaryDirectory(prefix="t11_llm_log_") as llog_td:
+            llog_dir = Path(llog_td) / "Logs"
+            _orig_ld_app = app._log_dir
+            _orig_sig_app = getattr(app, "_last_logged_llm_status_sig", None)
+            try:
+                app._log_dir = llog_dir
+                app._last_logged_llm_status_sig = None
+                app._llm_slot_states = {1: ("amber", "Loading model...")}
+                det1 = app._log_llm_statuses("test_probe")
+                assert det1 is not None and det1["slots"][0]["health"] == "loading", det1
+                # Identical consecutive status must be deduplicated (zero steady-state poll spam)
+                assert app._log_llm_statuses("test_probe_dup") is None
+                # Status transition logs cleanly with 'changed' list
+                prev_m = dict(app._llm_slot_states)
+                app._llm_slot_states = {1: ("green", "Ready (openai/qwen)")}
+                det2 = app._log_llm_statuses("test_probe_ready", prev_states=prev_m)
+                assert det2 is not None and det2.get("changed"), det2
+                lp_u = bk.hlog.events_log_path(llog_dir)
+                assert lp_u.name.startswith("cline_") and not list(llog_dir.glob("*.jsonl"))
+                raw_u = lp_u.read_text(encoding="utf-8")
+                assert '"action": "llm_status"' in raw_u and "Loading model..." in raw_u and "Ready (openai/qwen)" in raw_u
+                hdr_ctx = app._get_cline_capture_context()
+                assert "LLM 1" in hdr_ctx.get("llm_statuses", "") and "GREEN/online" in hdr_ctx.get("llm_statuses", ""), hdr_ctx
+            finally:
+                app._log_dir = _orig_ld_app
+                app._last_logged_llm_status_sig = _orig_sig_app
+
+        # Verify unchecked LLMs at startup show 'Checking, please wait...' (NEVER 'Offline') before first probe completes
+        _orig_sh_chk = app._start_hidden
+        try:
+            app._start_hidden = False
+            app._llm_slot_states = {}
+            assert app._llm_slot_health_mode(1) == "checking", app._llm_slot_health_mode(1)
+            d_chk = app._compute_llm_slot_display(app._llm_slots[0], selected_nums={1}, is_manual=False, in_use_slot=None)
+            assert d_chk["hmode"] == "checking" and d_chk["col"] == "gray", d_chk
+            assert "Checking, please wait..." in d_chk["row_txt"] and "Offline" not in d_chk["row_txt"], d_chk
+            _can_s_chk, _bdg_chk, _hint_chk = app._evaluate_llm_readiness(slot_num=None)
+            assert (not _can_s_chk) and _bdg_chk == "Checking..." and "Checking, please wait..." in _hint_chk, (_can_s_chk, _bdg_chk, _hint_chk)
+            assert "Checking, please wait..." in app._format_active_llm_summary()
+            assert "Checking, please wait..." in app._format_llm_statuses_summary()
+            con_sw1 = app._console_llm_toggle_switches.get(1)
+            if con_sw1 is not None:
+                app._style_llm_toggle_widget(con_sw1, 1, True, offline=True, health_mode="checking")
+                assert getattr(con_sw1, "_text", "") == "Checking..." and getattr(con_sw1, "_text", "") != "Offline"
+            # Verify Cline UI Send button & footer hint caption font sizes are enlarged & DPI-scaled
+            _sf = app.cline_send_btn.cget("font")
+            _sf_sz = int(_sf[1]) if isinstance(_sf, (tuple, list)) else int(getattr(_sf, "cget", lambda _k: 0)("size"))
+            assert _sf_sz >= max(15, app._px(16)), f"Expected larger Cline Send font, got {_sf!r}"
+            _hf = app.cline_footer_hint_lbl.cget("font")
+            _hf_sz = int(_hf[1]) if isinstance(_hf, (tuple, list)) else int(getattr(_hf, "cget", lambda _k: 0)("size"))
+            assert _hf_sz >= max(14, app._px(14)), f"Expected larger Cline footer hint font, got {_hf!r}"
+            _chf = app.chat_ui_panel.hint_lbl.cget("font")
+            _chf_sz = int(_chf[1]) if isinstance(_chf, (tuple, list)) else int(getattr(_chf, "cget", lambda _k: 0)("size"))
+            assert _chf_sz >= app.chat_ui_panel._fs(14), f"Expected larger Chat UI footer hint font, got {_chf!r}"
+        finally:
+            app._start_hidden = _orig_sh_chk
     finally:
         app._llm_slots = _orig_nm_slots
         app._llm_slot_states = _orig_nm_states
@@ -3594,10 +3746,12 @@ def test_15_cli_smoke_test_gate() -> str:
             assert not (dl_sim / "Software").exists() and not (dl_sim / "Data").exists()
             _mw, _mh = _wiz_sz._fit_minsize
             assert _mw >= _wiz_sz._scroll_body.winfo_reqwidth() and _mw >= 1000 and _mh >= 760, (_mw, _mh, _wiz_sz._scroll_body.winfo_reqwidth(), _wiz_sz._scroll_body.winfo_reqheight())
-            # Verify First-Run Setup progress bar moving indicator is styled blue
+            # Verify First-Run Setup progress bar moving indicator is styled blue & _apply_fit_minsize has zero side effects
             assert str(_wiz_sz.progress.cget("style")) == hsu.PROGRESS_BAR_STYLE
             _pb_bg = str(hsu.ttk.Style(_wiz_sz).lookup(hsu.PROGRESS_BAR_STYLE, "background") or "").lower()
             assert _pb_bg == hsu.PROGRESS_BAR_BLUE.lower(), f"Expected blue progress bar, got: {_pb_bg!r}"
+            assert _wiz_sz._measuring_layout is False
+            assert _wiz_sz._chk_vars["portable_llm"].get() is False, "_apply_fit_minsize must not side-effect-check portable_llm!"
             # Same high-level Project Type + 'All Services' + '+' custom type + Project Focus Areas as Project Explorer (NO superfluous Portable App Folder row)!
             assert list(_wiz_sz.project_type_cb["values"])[:3] == list(_hp_su.HIGH_LEVEL_PROJECT_TYPES), list(_wiz_sz.project_type_cb["values"])
             assert "All Services" in list(_wiz_sz.project_type_cb["values"])

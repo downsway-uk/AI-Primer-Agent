@@ -42,7 +42,7 @@ BG_BTN_PRI, BG_BTN_PRI_H = "#1f6feb", "#388bfd"
 BG_BTN_STOP, BG_BTN_STOP_H = "#b91c1c", "#dc2626"
 BG_BTN_DIS, BORDER_DIS, FG_BTN_DIS = "#30363d", "#484f58", "#8b949e"
 BORDER_SUBTLE, BORDER_USER = "#30363d", "#1f3a5f"
-FG_PRIMARY, FG_WHITE, FG_MUTED = "#e6edf3", "#ffffff", "#8b949e"
+FG_PRIMARY, FG_WHITE, FG_HINT, FG_MUTED = "#e6edf3", "#ffffff", "#c9d1d9", "#8b949e"
 FG_ACCENT, FG_GREEN, FG_AMBER, FG_RED = "#58a6ff", "#3fb950", "#d29922", "#f85149"
 
 _CODE_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```", re.M)
@@ -179,7 +179,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
         self.input_box._textbox.bind("<Shift-KP_Enter>", lambda _e: None)
         self.hint_lbl = ctk.CTkLabel(
             self.composer_outer, text=self._default_hint,
-            text_color=FG_MUTED, font=("Segoe UI", self._fs(11)), anchor="w",
+            text_color=FG_HINT, font=("Segoe UI", self._fs(14)), anchor="w",
         )
         self.hint_lbl.pack(fill="x", padx=16, pady=(0, 6))
 
@@ -438,7 +438,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
                     fg_color=BG_BTN_PRI, hover_color=BG_BTN_PRI_H, text_color=FG_WHITE,
                     border_width=0,
                 )
-                self.hint_lbl.configure(text=self._default_hint, text_color=FG_MUTED)
+                self.hint_lbl.configure(text=self._default_hint, text_color=FG_HINT)
                 if str(self.status_pill.cget("text") or "") in ("Loading...", "LLM Offline", "Checking...", "Not Ready"):
                     self._set_status("Ready", FG_GREEN)
             else:
@@ -451,7 +451,7 @@ class NativeChatUIFrame(ctk.CTkFrame):
                 )
                 self.hint_lbl.configure(
                     text=(self._llm_wait_hint or "Draft freely — Send unlocks automatically once the LLM server & model are Ready."),
-                    text_color=FG_MUTED,
+                    text_color=FG_HINT,
                 )
                 self._set_status(btxt, FG_MUTED)
         except tk.TclError:
