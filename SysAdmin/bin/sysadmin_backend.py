@@ -19,14 +19,19 @@ from pathlib import Path
 from typing import Callable
 
 IS_WINDOWS = platform.system() == "Windows"
+try:
+    import hub_paths as _sb_hp
+except Exception:
+    _sb_hp = None
 if getattr(sys, "frozen", False):
-    IDE_ROOT = Path(sys.executable).resolve().parent
-    SYSADMIN_DIR = IDE_ROOT / "SysAdmin"
-    _meipass = Path(getattr(sys, "_MEIPASS", IDE_ROOT))
+    _install_root = Path(sys.executable).resolve().parent
+    IDE_ROOT = _sb_hp.get_app_root() if _sb_hp is not None else _install_root
+    SYSADMIN_DIR = (IDE_ROOT / "SysAdmin") if (IDE_ROOT / "SysAdmin").is_dir() else (_install_root / "SysAdmin")
+    _meipass = Path(getattr(sys, "_MEIPASS", _install_root))
     BIN_DIR = (SYSADMIN_DIR / "bin") if (SYSADMIN_DIR / "bin" / "sysadmin-run.ps1").is_file() else (_meipass / "SysAdmin" / "bin")
 else:
     SYSADMIN_DIR = Path(__file__).resolve().parent.parent
-    IDE_ROOT = SYSADMIN_DIR.parent
+    IDE_ROOT = _sb_hp.get_app_root() if _sb_hp is not None else SYSADMIN_DIR.parent
     BIN_DIR = SYSADMIN_DIR / "bin"
 MAX_SLOTS = 3
 
@@ -118,9 +123,11 @@ LLM_PRESETS = [
 
 
 def cline_home_dir(override: Path | None = None) -> Path:
-    """Return the isolated portable Cline config root (<IDE_ROOT>\\Software\\Cline or legacy <IDE_ROOT>\\Cline)."""
+    """Return the isolated portable Cline config root for the active workspace (<WORK_ROOT>\\Software\\Cline or Data\\cline_data)."""
     if override is not None:
         return override
+    if _sb_hp is not None:
+        return _sb_hp.get_portable_cline_home(_sb_hp.get_app_root())
     sw = IDE_ROOT / "Software" / "Cline"
     if sw.exists():
         return sw
@@ -129,8 +136,12 @@ def cline_home_dir(override: Path | None = None) -> Path:
 
 
 def cline_data_dir(override: Path | None = None) -> Path:
-    """Return the isolated portable Cline data dir (<IDE_ROOT>\\Cline\\data) — 100% independent of ~/.cline."""
-    return override if override is not None else (cline_home_dir() / "data")
+    """Return the isolated portable Cline data dir for the active workspace — 100% independent of ~/.cline."""
+    if override is not None:
+        return override
+    if _sb_hp is not None:
+        return _sb_hp.get_portable_cline_data_dir(_sb_hp.get_app_root())
+    return cline_home_dir() / "data"
 
 
 def _read_json(path: Path) -> dict:

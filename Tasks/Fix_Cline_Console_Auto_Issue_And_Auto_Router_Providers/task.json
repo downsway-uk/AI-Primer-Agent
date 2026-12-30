@@ -1,0 +1,15 @@
+{
+  "title": "Fix Embedded Cline Console Error Auto-Issue Detection & Shortcut Auto-Router providers.json Target",
+  "item_type": "Issue",
+  "priority": "High",
+  "status": "Closed",
+  "created_date": "2026-12-30",
+  "actual_date": "2026-12-30",
+  "project_name": "AI Primer Agent",
+  "project_type": "Software Application",
+  "app_area": "Auto-Issue & Auto-Router",
+  "regression_case_ids": [
+    "reg_fix_cline_console_error_detection",
+    "reg_fix_auto_router_shortcut_cline_data_dir"
+  ]
+}

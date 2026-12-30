@@ -150,6 +150,7 @@ def activate_auto_router_for_cline(
     max_tokens: int = 16384,
 ) -> dict:
     """Point isolated portable <APP_ROOT>\\Cline\\data at the Hub's in-process Auto-Router loopback proxy."""
+    eff_dd = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
     return set_active_llm(
         "openai",
         AUTO_ROUTER_MODEL_ID,
@@ -157,7 +158,7 @@ def activate_auto_router_for_cline(
         api_key="auto-router-local",
         context_window=max(8192, int(context_window or 65536)),
         max_tokens=max(2048, int(max_tokens or 16384)),
-        data_dir=data_dir,
+        data_dir=eff_dd,
     )
 
 log_event = hlog.log_event
@@ -279,8 +280,16 @@ def _build_protocols_by_os() -> dict[str, list[tuple[str, str]]]:
 
 PROTOCOLS_BY_OS = _build_protocols_by_os()
 
-get_active_llm = sb.get_active_llm
-get_saved_llm_profiles = sb.get_saved_llm_profiles
+def get_active_llm(data_dir: Path | None = None) -> dict:
+    eff_dd = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+    return sb.get_active_llm(data_dir=eff_dd)
+
+
+def get_saved_llm_profiles(data_dir: Path | None = None) -> dict:
+    eff_dd = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+    return sb.get_saved_llm_profiles(data_dir=eff_dd)
+
+
 fetch_openai_models = sb.fetch_openai_models
 sanitize_alias = sb.sanitize_alias
 
@@ -298,12 +307,21 @@ def set_active_llm(
     eff_key = (api_key or "").strip()
     if data_dir is None and not eff_key:
         eff_key = vault.get_api_key(provider)
-    info = sb.set_active_llm(provider, model, base_url, eff_key, context_window, max_tokens, data_dir=data_dir)
+    eff_dd = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+    info = sb.set_active_llm(provider, model, base_url, eff_key, context_window, max_tokens, data_dir=eff_dd)
     if data_dir is None and eff_key:
         vault.save_api_key(provider, eff_key)
     return info
-get_web_search_enabled = sb.get_web_search_enabled
-set_web_search_enabled = sb.set_web_search_enabled
+
+
+def get_web_search_enabled(data_dir: Path | None = None) -> bool:
+    eff_dd = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+    return sb.get_web_search_enabled(data_dir=eff_dd)
+
+
+def set_web_search_enabled(enabled: bool, data_dir: Path | None = None) -> bool:
+    eff_dd = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+    return sb.set_web_search_enabled(enabled, data_dir=eff_dd)
 
 
 def get_show_thinking_enabled(db_path: Path | None = None) -> bool:

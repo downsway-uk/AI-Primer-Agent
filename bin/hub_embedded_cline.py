@@ -607,6 +607,45 @@ def _list_console_hwnds() -> set[int]:
     return out
 
 
+_CLINE_TUI_ERR_BULLET_RE = re.compile(
+    r"^\s*[\*\u2022\u2716\u2715\u2717\u274c]\s+"
+    r"((?:Error|API Request Failed|Request failed|Connection error|Fatal error|Unhandled error|Provider error)\s*[:\-].+)$",
+    re.I,
+)
+_CLINE_TUI_ERR_PLAIN_RE = re.compile(
+    r"^\s*(Error:\s*(?:model\s+'.+?'\s+not found|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|"
+    r"401|403|404|429|500|502|503|504|Invalid API|Rate limit|Context (?:length|limit)).+)$",
+    re.I,
+)
+_CLINE_DIFF_LINE_RE = re.compile(r"^\s*\d+\s+[+\-|]\s+")
+_CLINE_PROMPT_RULE_RE = re.compile(r"^\s*[\u2500\u2501\-]{20,}\s*$")
+
+
+def extract_cline_console_errors(screen_text: str) -> list[str]:
+    """Extract Cline TUI error banner lines (e.g. '* Error: model ... not found') above the composer prompt box."""
+    if not screen_text:
+        return []
+    raw_lines = str(screen_text).splitlines()
+    # Stop before the bottom composer divider ('────' + '❯ Ask anything...' / '❯ Plan something...')
+    cut = len(raw_lines)
+    for idx in range(len(raw_lines) - 1, -1, -1):
+        if _CLINE_PROMPT_RULE_RE.match(raw_lines[idx]):
+            tail_join = "\n".join(raw_lines[idx:idx + 4])
+            if "\u276f" in tail_join or "Ask anything" in tail_join or "Plan something" in tail_join or "Plan" in tail_join:
+                cut = idx
+                break
+    found: list[str] = []
+    for ln in raw_lines[:cut]:
+        if _CLINE_DIFF_LINE_RE.match(ln):
+            continue
+        m = _CLINE_TUI_ERR_BULLET_RE.match(ln) or _CLINE_TUI_ERR_PLAIN_RE.match(ln)
+        if m:
+            msg = re.sub(r"\s+", " ", m.group(1)).strip()
+            if msg:
+                found.append(msg)
+    return found
+
+
 class EmbeddedClineHost(tk.Frame):
     """Tkinter frame hosting an embedded interactive Cline TUI window with Pop-Out / Re-Embed / Restart."""
 
@@ -625,10 +664,12 @@ class EmbeddedClineHost(tk.Frame):
         placeholder_text: str = "",
         enable_capture: bool = True,
         enter_inserts_newline: bool = False,
+        on_console_error: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__(parent, bg="#1e1e1e")
         self._cmd_builder = command_builder
         self._on_status = on_status or (lambda _m: None)
+        self._on_console_error = on_console_error
         self._hover = hover_binder
         self._logs_dir_provider = logs_dir_provider
         self._root_logs_dir_provider = root_logs_dir_provider
@@ -638,6 +679,8 @@ class EmbeddedClineHost(tk.Frame):
         self._enable_capture: bool = bool(enable_capture)
         self._enter_inserts_newline: bool = bool(enter_inserts_newline)
         self._cline_in_instruction_composer: bool = False
+        self._console_error_counts: dict[str, int] = {}
+        self._console_error_baseline_done: bool = False
         self._composer_poll_stop = threading.Event()
         self._composer_poll_thread: threading.Thread | None = None
         self._console_client_pid: list[int] = [0]
@@ -804,6 +847,8 @@ class EmbeddedClineHost(tk.Frame):
 
     def start(self, cwd: str, conv_id: str | None = None, *, force_restart: bool = False) -> bool:
         self._cwd, self._conv_id = cwd, conv_id
+        self._console_error_counts.clear()
+        self._console_error_baseline_done = False
         if self._headless:
             self.status_var.set(f"Embedded Cline ready (cwd: {Path(cwd).name if cwd else 'default'})")
             return False
@@ -972,6 +1017,11 @@ class EmbeddedClineHost(tk.Frame):
                     )
                     if tail is not None:
                         self._cline_in_instruction_composer = is_cline_in_instruction_composer(tail)
+                        self._scan_console_errors(
+                            tail,
+                            log_path=str(self._active_log_path or ""),
+                            is_baseline=(not self._console_error_baseline_done),
+                        )
                 except Exception:
                     pass
 
@@ -1471,6 +1521,31 @@ class EmbeddedClineHost(tk.Frame):
         except Exception:
             return target
 
+    def _scan_console_errors(self, screen_text: str, *, log_path: str = "", is_baseline: bool = False) -> list[str]:
+        """Detect newly appearing Cline TUI error lines and invoke on_console_error callback."""
+        errs = extract_cline_console_errors(screen_text)
+        counts: dict[str, int] = {}
+        for e in errs:
+            counts[e] = counts.get(e, 0) + 1
+        newly_detected: list[str] = []
+        with self._capture_lock:
+            if is_baseline and not self._console_error_baseline_done:
+                self._console_error_counts = dict(counts)
+                self._console_error_baseline_done = True
+                return []
+            self._console_error_baseline_done = True
+            for e, cnt in counts.items():
+                if cnt > int(self._console_error_counts.get(e, 0)):
+                    self._console_error_counts[e] = cnt
+                    newly_detected.append(e)
+        if newly_detected and callable(self._on_console_error):
+            for e in newly_detected:
+                try:
+                    self._on_console_error(e, log_path)
+                except Exception:
+                    pass
+        return newly_detected
+
     def capture_to_log_file(
         self,
         logs_dir: str | Path | None = None,
@@ -1527,6 +1602,8 @@ class EmbeddedClineHost(tk.Frame):
                 _hlog.register_active_cline_log(target, mirror_path=mirror_done)
             except Exception:
                 pass
+        if screen_txt:
+            self._scan_console_errors(screen_txt, log_path=str(target), is_baseline=False)
         return target
 
     def trigger_capture_session(self, *, reason: str = "enter", fallback_text: str = "") -> Path | None:

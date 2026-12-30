@@ -32,6 +32,7 @@ READONLY_MCP_TOOLS: tuple[str, ...] = (
 
 _ALLOWED_CALLABLE_PREFIXES: tuple[str, ...] = (
     "hub_backend.",
+    "hub_embedded_cline.",
     "hub_paths.",
     "hub_portable_llm.",
     "hub_auto_router.",

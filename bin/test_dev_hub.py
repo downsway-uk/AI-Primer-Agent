@@ -2870,6 +2870,33 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
                     })
                     assert ok_ft and isinstance(meta_ft.get("auto_issue"), dict) and meta_ft["auto_issue"]["task_title"] == "Deploy SSL Cert", meta_ft
                     assert Path(meta_ft["auto_issue"]["md_path"]).is_file()
+                    # Verify Embedded Cline TUI '* Error: ...' screen capture triggers on_console_error -> auto-creates Issue
+                    _cap_errs: list[tuple[str, str]] = []
+                    _orig_ce_cb = app.cline_embed._on_console_error
+                    try:
+                        app.cline_embed._console_error_counts.clear()
+                        app.cline_embed._console_error_baseline_done = True
+                        app.cline_embed._on_console_error = lambda m, lp: (_cap_errs.append((m, lp)), app._on_embedded_cline_console_error(m, lp))
+                        _tui_sample = (
+                            " \u276f Can you start the xampp MySQL and apache Servers?\n\n"
+                            " * Error: model 'auto-router' not found\n"
+                            + ("\u2500" * 30) + "\n\u276f Ask anything...\n"
+                        )
+                        _det = app.cline_embed._scan_console_errors(_tui_sample, log_path=str(_ai_proj / "Logs" / "cline_test.log"))
+                        assert _det == ["Error: model 'auto-router' not found"], _det
+                        assert len(_cap_errs) == 1
+                        app._poll_queue()
+                        _tui_iss_dirs = list((_ai_proj / "Tasks").glob("*Issue*cline_console_error*"))
+                        assert len(_tui_iss_dirs) >= 1, list((_ai_proj / "Tasks").iterdir())
+                        assert "model 'auto-router' not found" in (_tui_iss_dirs[0] / "task.md").read_text(encoding="utf-8")
+                    finally:
+                        app.cline_embed._on_console_error = _orig_ce_cb
+                    # Verify activate_auto_router_for_cline writes baseUrl + auto-router strictly to active shortcut WORK_ROOT providers.json
+                    _sc_cline_d = _ai_proj / "Software" / "Cline" / "data"
+                    bk.activate_auto_router_for_cline("http://127.0.0.1:59123/v1", data_dir=_sc_cline_d)
+                    _prov_j = json.loads((_sc_cline_d / "settings" / "providers.json").read_text(encoding="utf-8"))
+                    _oai_s = _prov_j["providers"]["openai-compatible"]["settings"]
+                    assert _oai_s["model"] == bk.AUTO_ROUTER_MODEL_ID and _oai_s["baseUrl"] == "http://127.0.0.1:59123/v1", _oai_s
                 finally:
                     app._db_path, app._log_dir = _orig_db_i, _orig_ld_i
                     app.topic_dir_var.set(_orig_pd_i)

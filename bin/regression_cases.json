@@ -156,6 +156,30 @@
       "prompt": "Trigger login prompt for target1",
       "expected_actionable": true,
       "expect_caption_contains": ["Cline", "LLM 1"]
+    },
+    {
+      "id": "reg_fix_cline_console_error_detection",
+      "kind": "callable_assert",
+      "title": "Detect Embedded Cline TUI '* Error:' banner lines above composer box",
+      "issue_id": "cline-console-auto-issue",
+      "callable": "hub_embedded_cline.extract_cline_console_errors",
+      "args": [
+        " \u276f Can you start the xampp MySQL and apache Servers?\n\n * Error: model 'auto-router' not found\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\u276f Ask anything..."
+      ],
+      "expected": [
+        "Error: model 'auto-router' not found"
+      ]
+    },
+    {
+      "id": "reg_fix_auto_router_shortcut_cline_data_dir",
+      "kind": "regex_file_assert",
+      "title": "sysadmin_backend cline_data_dir routes via hub_paths active WORK_ROOT",
+      "issue_id": "auto-router-shortcut-providers",
+      "path": "SysAdmin/bin/sysadmin_backend.py",
+      "must_match": [
+        "get_portable_cline_data_dir",
+        "get_portable_cline_home"
+      ]
     }
   ]
 }

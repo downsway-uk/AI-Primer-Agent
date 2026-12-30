@@ -871,6 +871,16 @@ class DevSysAdminHubApp(tk.Tk):
         except Exception:
             pass
 
+    def _on_embedded_cline_console_error(self, error_line: str, log_path: str = "") -> None:
+        """Thread-safe callback invoked by EmbeddedClineHost when Cline prints a new TUI error banner."""
+        msg = str(error_line or "").strip()
+        if not msg:
+            return
+        try:
+            self._q.put(("cline_console_error", (msg, str(log_path or ""))))
+        except Exception:
+            pass
+
     def _auto_record_issue(
         self,
         source: str,
@@ -928,6 +938,15 @@ class DevSysAdminHubApp(tk.Tk):
                 log_dir=eff_ld,
                 mirror_to_admin_root=(self._db_path is None),
             )
+            if isinstance(res, dict) and res.get("ok"):
+                try:
+                    if hasattr(self, "activity_var"):
+                        self.activity_var.set(f"Auto-Issue created: {str(res.get('title') or '')[:95]}")
+                    gf = getattr(self, "_cline_gate_frame", None)
+                    if gf is not None and gf.winfo_exists() and hasattr(gf, "_reload_hierarchy_tree"):
+                        gf._reload_hierarchy_tree()
+                except Exception:
+                    pass
             return res
         except Exception:
             return None
@@ -1799,6 +1818,7 @@ class DevSysAdminHubApp(tk.Tk):
             self.console_split,
             command_builder=self._build_embedded_cline_cmd,
             on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
+            on_console_error=self._on_embedded_cline_console_error,
             hover_binder=self._bind_hover,
             logs_dir_provider=self._get_cline_logs_dir,
             root_logs_dir_provider=lambda: IDE_ROOT / "Logs",
@@ -2963,7 +2983,11 @@ class DevSysAdminHubApp(tk.Tk):
                 )
                 en_slots = [s for s in (self._llm_slots or []) if s.get("enabled", 1) and (s.get("model") or "").strip()]
                 pool_ctx = max((int(bk._effective_slot_context(s) or 32768) for s in en_slots), default=65536)
-                bk.activate_auto_router_for_cline(self._auto_router.base_url, context_window=pool_ctx)
+                bk.activate_auto_router_for_cline(
+                    self._auto_router.base_url,
+                    data_dir=bk.portable_cline_data_dir(),
+                    context_window=pool_ctx,
+                )
                 if hasattr(self._auto_router, "reset_cooldowns"):
                     self._auto_router.reset_cooldowns()
             else:
@@ -9519,6 +9543,15 @@ class DevSysAdminHubApp(tk.Tk):
                     self._sync_console_toolbar_visibility()
                 elif kind in ("llm_known_servers", "llm_known_servers_scan"):
                     self._known_llm_servers = list(payload or [])
+                elif kind == "cline_console_error":
+                    err_line, err_log_p = payload if isinstance(payload, tuple) else (str(payload or ""), "")
+                    if err_line:
+                        self._audit_event("cline", "cline_console_error", "error", {"error": err_line[:320], "log_file": str(err_log_p or "")})
+                        self._auto_record_issue(
+                            "cline_console_error",
+                            str(err_line),
+                            extra={"log_file": str(err_log_p or ""), "source_view": "embedded_cline_tui"},
+                        )
                 elif kind == "auto_route_exchange":
                     rec = payload if isinstance(payload, dict) else {}
                     if hasattr(self, "cline_embed") and self.cline_embed is not None:
