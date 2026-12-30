@@ -34,6 +34,7 @@ import hub_debug_tools as dbg_tools
 import hub_installer as inst
 import hub_paths as hp
 import hub_regression_llm_matrix as hrlm
+import hub_self_repair as hsr
 
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TestSpec = tuple[str, str, Callable[[], tuple[str, str]]]
@@ -705,6 +706,58 @@ def _test_ui_layout_snapshot(ui_snapshot: dict[str, Any] | None) -> tuple[str, s
     return "Fail", f"UI snapshot mismatch: {ui_snapshot}"
 
 
+def _test_self_repair_regression_replay(root: Path) -> tuple[str, str]:
+    res = hsr.run_declarative_regression_cases(app_root=root)
+    if res["failed"] > 0:
+        first = res["failures"][0]
+        return "Fail", f"{res['failed']}/{res['total']} regression case(s) failed — first: {first['id']}: {first['detail']}"
+    if res["total"] < 10:
+        return "Fail", f"Too few regression cases loaded ({res['total']})"
+    return "Pass", f"Replayed {res['passed']}/{res['total']} golden + learned fixed-error regression cases (0 failures, {res['na']} N/A)"
+
+
+def _test_self_repair_skill_mcp_and_lifecycle(root: Path) -> tuple[str, str]:
+    import hub_skills as hsk
+    sk_file = (root / "Skills" / "self-repair-ops" / "SKILL.md")
+    if not sk_file.is_file():
+        sk_file = hp.get_bundle_root() / "Skills" / "self-repair-ops" / "SKILL.md"
+    if not sk_file.is_file() or "self-repair-ops" not in hsk.BASE_DEFAULT_SKILLS:
+        return "Fail", "Missing self-repair-ops skill or BASE_DEFAULT_SKILLS registration"
+    with tempfile.TemporaryDirectory(prefix="reg_sr_") as td:
+        tp = Path(td)
+        mcp_p = hsr.register_portable_self_repair_mcp(tp, data_dir=tp / "cline_data")
+        srv = json.loads(mcp_p.read_text(encoding="utf-8"))["mcpServers"].get("self-repair") or {}
+        if set(srv.get("autoApprove") or []) != set(hsr.READONLY_MCP_TOOLS):
+            return "Fail", f"autoApprove must contain ONLY read-only diagnostic tools, got {srv.get('autoApprove')}"
+        pdir = tp / "ProjSR"
+        pdir.mkdir(parents=True, exist_ok=True)
+        iss = bk.record_auto_issue(
+            project_dir=pdir, error_message="Error with Bearer secret_sr_123 in hub_backend.py",
+            source="reg_self_repair", project_name="ProjSR",
+            db_path=tp / "Data" / "hub.db", log_dir=tp / "Logs", mirror_to_admin_root=False,
+        )
+        iss_dir = iss["issue_dir"]
+        insp = hsr.inspect_issue(iss_dir, app_root=tp)
+        if not insp.get("ok") or "secret_sr_123" in insp.get("task_md", ""):
+            return "Fail", "inspect_issue failed or leaked secret"
+        prop = hsr.propose_fix(issue_ref=iss_dir, root_cause="Probe test", remedial_plan="Add regression guard", files_to_change=["bin/hub_backend.py"], app_root=tp)
+        if not prop.get("ok") or not Path(prop["md_path"]).is_file():
+            return "Fail", f"propose_fix failed: {prop}"
+        bad_add = hsr.add_regression_case(case_id="reg_bad_probe", kind="sanitize_alias", spec={"input": "A", "expected": "WRONG"}, target="learned", app_root=tp)
+        if bad_add.get("ok"):
+            return "Fail", "add_regression_case must reject failing assertions"
+        good_add = hsr.add_regression_case(case_id="reg_fix_probe_ok", kind="sanitize_alias", spec={"input": "My-Host", "expected": "my-host"}, issue_id="1", target="learned", app_root=tp)
+        if not good_add.get("ok"):
+            return "Fail", f"add_regression_case failed: {good_add}"
+        no_reg_close = hsr.resolve_issue(issue_ref=iss_dir, resolution_summary="Fixed", regression_case_id="", app_root=tp)
+        if no_reg_close.get("ok"):
+            return "Fail", "resolve_issue must require regression_case_id"
+        closed = hsr.resolve_issue(issue_ref=iss_dir, resolution_summary="Fixed & guarded", regression_case_id="reg_fix_probe_ok", app_root=tp)
+        if not closed.get("ok") or hsr.rebuild_exe_guarded(confirm_admin_approved=False, app_root=tp).get("ok"):
+            return "Fail", f"resolve_issue or rebuild_exe guard failed: {closed}"
+    return "Pass", "self-repair-ops skill, read-only autoApprove MCP, auto-regression pack update & admin-gated lifecycle verified"
+
+
 def build_regression_suite(
     portable_root: Path | None = None,
     db_path: Path | None = None,
@@ -760,6 +813,8 @@ def build_regression_suite(
         ("REG-OPS-02", "Software — Catalog Grouping & Portable Status Probing", lambda r=root: _test_software_catalog_and_groups(r)),
         ("REG-OPS-03", "UI — 3-Tab Layout, Unified Software Pane & Zero Floating Forms", lambda snap=ui_snapshot: _test_ui_layout_snapshot(snap)),
         ("REG-OPS-04", "UI — Console LLM -> Workspace -> Project Order & Terminology", lambda snap=ui_snapshot: _test_console_order_and_terminology(snap)),
+        ("REG-REPAIR-01", "Self-Repair — Golden & Learned Fixed-Error Regression Pack Replay", lambda r=root: _test_self_repair_regression_replay(r)),
+        ("REG-REPAIR-02", "Self-Repair — Skill, Read-Only MCP Guard & Issue-to-Regression Lifecycle", lambda r=root: _test_self_repair_skill_mcp_and_lifecycle(r)),
     ])
     return suite
 

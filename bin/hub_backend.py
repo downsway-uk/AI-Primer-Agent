@@ -44,6 +44,7 @@ import hub_github as hgh  # noqa: E402
 import hub_remote_ops as hrem  # noqa: E402
 import hub_open_interpreter as hoi  # noqa: E402
 import hub_child_builder as hcb  # noqa: E402
+import hub_self_repair as hsr  # noqa: E402
 
 detect_git_and_github_tools = hgh.detect_git_and_github_tools
 get_github_repo_status = hgh.get_repo_status
@@ -56,6 +57,9 @@ test_remote_connectivity = hrem.test_remote_connectivity
 open_remote_session = hrem.open_remote_session
 run_remote_command = hrem.run_remote_command
 register_portable_remote_ops_mcp = hrem.register_portable_remote_ops_mcp
+register_portable_self_repair_mcp = hsr.register_portable_self_repair_mcp
+run_declarative_regression_cases = hsr.run_declarative_regression_cases
+add_self_repair_regression_case = hsr.add_regression_case
 find_local_open_interpreter = hoi.find_local_open_interpreter
 read_oi_config = hoi.read_oi_config
 set_oi_instance_llm = hoi.set_oi_instance_llm
@@ -278,6 +282,7 @@ PROTOCOLS_BY_OS = _build_protocols_by_os()
 get_active_llm = sb.get_active_llm
 get_saved_llm_profiles = sb.get_saved_llm_profiles
 fetch_openai_models = sb.fetch_openai_models
+sanitize_alias = sb.sanitize_alias
 
 
 def set_active_llm(
@@ -878,12 +883,26 @@ def get_llm_slot_api_key(
     vault_path: Path | None = None,
     server_name: str = "",
 ) -> str:
-    skey = _server_vault_key(server_name)
-    if skey:
-        val = vault.get_api_key(skey, vault_path=vault_path)
-        if val:
-            return val
-    return vault.get_api_key(_slot_vault_key(slot_num), vault_path=vault_path) or vault.get_api_key(provider, vault_path=vault_path)
+    def _lookup(vp: Path | None) -> str:
+        skey = _server_vault_key(server_name)
+        if skey:
+            val = vault.get_api_key(skey, vault_path=vp)
+            if val:
+                return val
+        return vault.get_api_key(_slot_vault_key(slot_num), vault_path=vp) or vault.get_api_key(provider, vault_path=vp)
+
+    found = _lookup(vault_path)
+    if found or vault_path is not None:
+        return found
+    try:
+        inst_root = _hp.get_install_root().resolve()
+        if inst_root != _hp.get_app_root().resolve():
+            inst_vp = _hp.get_default_vault_path(inst_root)
+            if inst_vp.is_file():
+                return _lookup(inst_vp)
+    except Exception:
+        pass
+    return ""
 
 
 def _cline_saved_api_key(provider: str, data_dir: Path | None = None) -> str:
@@ -4168,6 +4187,178 @@ def load_task_cline_session(
 
     msg_count = _count_session_messages(dst_sess_dir / f"{sid}.messages.json") or int(meta.get("message_count") or 0)
     return {"ok": True, "session_id": sid, "message_count": msg_count, "hydrated": hydrated}
+
+
+def _render_auto_issue_md(brief_md: str, ctx: dict, clean_err: str, safe_extra: dict) -> str:
+    lines = [
+        brief_md.rstrip(), "", "## Issue Triggering Context",
+        f"- **Item Type:** `Issue` | **Priority:** `High` | **Status:** `Open` | **Source:** `{ctx['source']}`",
+        f"- **Detected At:** `{ctx['now_iso']}`",
+        f"- **Triggering Project:** `{ctx['pname']}` (`{ctx['ptype']}`) — `{ctx['pdir']}`",
+        f"- **Triggering Task:** `{ctx['t_title']}`" + (f" (DB ID: `{ctx['t_id']}`)" if ctx.get("t_id") else ""),
+    ]
+    if ctx.get("t_dir"):
+        lines.append(f"- **Triggering Task Folder:** `{ctx['t_dir']}`")
+    if ctx.get("llm_info"):
+        lines.append(f"- **Active LLM:** `{vault.redact_secrets(str(ctx['llm_info']))}`")
+    lines.extend([
+        f"- **Workspace:** `{ctx['ws_summary']}`", f"- **Log File:** `{ctx['log_file']}`",
+        "", "## Error / Failure Details", "```text", clean_err, "```",
+    ])
+    if safe_extra:
+        lines.extend(["", "## Additional Context", "```json", json.dumps(safe_extra, indent=2, ensure_ascii=False), "```"])
+    return "\n".join(lines) + "\n"
+
+
+def _alloc_auto_issue_dir(project_dir: Path, today: str, slug: str) -> Path:
+    tasks_root = project_dir / proj.TASKS_DIR_NAME
+    tasks_root.mkdir(parents=True, exist_ok=True)
+    base_name = f"{today} - Issue - {slug}"
+    issue_dir, idx = tasks_root / base_name, 2
+    while issue_dir.exists():
+        issue_dir = tasks_root / f"{base_name} ({idx})"
+        idx += 1
+    issue_dir.mkdir(parents=True, exist_ok=True)
+    (issue_dir / proj.LOGS_DIR_NAME).mkdir(parents=True, exist_ok=True)
+    return issue_dir
+
+
+def _persist_and_log_auto_issue(
+    *,
+    pdir: Path, issue_dir: Path, issue_title: str, ptype: str, issue_desc: str,
+    src_lbl: str, pname: str, t_title: str, trigger_task_id: int | None, t_dir_s: str,
+    one_line_err: str, eff_log_dir: Path, db_path: Path | None, install_root: Path | None,
+    mirror_to_admin_root: bool,
+) -> tuple[dict | None, bool]:
+    active_db = Path(db_path).resolve() if db_path is not None else _hp.get_default_db_path().resolve()
+    ui_el = f"{pname} / {t_title}"[:120]
+    t_rec = upsert_task_db(
+        str(pdir), str(issue_dir), issue_title, ptype, description=issue_desc, status="Open",
+        comments=f"Auto-created from {src_lbl} | Project: {pname} | Task: {t_title}",
+        parent_task_id=trigger_task_id, item_type="Issue", priority="High",
+        app_area=src_lbl, ui_element=ui_el, db_path=active_db,
+    )
+    admin_mirrored = False
+    admin_root = Path(install_root).resolve() if install_root is not None else _hp.get_install_root().resolve()
+    admin_db = _hp.get_default_db_path(admin_root).resolve()
+    if mirror_to_admin_root and admin_db != active_db:
+        try:
+            upsert_task_db(
+                str(pdir), str(issue_dir), issue_title, ptype, description=issue_desc, status="Open",
+                comments=f"Mirrored Issue from {pdir} | Project: {pname} | Task: {t_title}",
+                parent_task_id=None, item_type="Issue", priority="High",
+                app_area=src_lbl, ui_element=ui_el, db_path=admin_db,
+            )
+            admin_mirrored = True
+        except Exception:
+            admin_mirrored = False
+    ev_details = {
+        "issue_id": int(t_rec["id"]) if isinstance(t_rec, dict) and t_rec.get("id") else None,
+        "issue_title": issue_title, "issue_dir": str(issue_dir), "source": src_lbl,
+        "project_name": pname, "project_dir": str(pdir), "project_type": ptype,
+        "task_title": t_title, "task_id": trigger_task_id, "task_dir": t_dir_s,
+        "error": one_line_err[:360], "admin_mirrored": admin_mirrored,
+    }
+    try:
+        log_event("issue", "auto_issue_created", status="error", details=ev_details, log_dir=eff_log_dir, project_dir=str(pdir), task_dir=str(issue_dir))
+    except Exception:
+        pass
+    if mirror_to_admin_root:
+        admin_logs = admin_root / proj.LOGS_DIR_NAME
+        try:
+            if admin_logs.resolve() != eff_log_dir.resolve():
+                log_event("issue", "auto_issue_created", status="error", details=ev_details, log_dir=admin_logs)
+        except Exception:
+            pass
+    return t_rec, admin_mirrored
+
+
+def record_auto_issue(
+    *,
+    project_dir: str | Path,
+    error_message: str,
+    source: str = "error",
+    project_name: str = "",
+    project_type: str = "IT Services",
+    trigger_task_title: str = "",
+    trigger_task_id: int | None = None,
+    trigger_task_dir: str = "",
+    workspace: dict | None = None,
+    llm_info: str = "",
+    extra_details: dict | None = None,
+    db_path: Path | None = None,
+    log_dir: Path | None = None,
+    install_root: Path | None = None,
+    mirror_to_admin_root: bool = True,
+) -> dict:
+    """Create an 'Issue' under <project_dir>\\Tasks\\ (Task template), log to Logs\\cline_*.log, and mirror to master install root."""
+    import hub_playbooks as hpb
+
+    pdir = Path(project_dir).expanduser().resolve() if str(project_dir or "").strip() else _hp.get_app_root().resolve()
+    pdir.mkdir(parents=True, exist_ok=True)
+    pname = (project_name or "").strip() or pdir.name or "Project"
+    ptype = normalize_project_type(project_type or "IT Services")
+    src_lbl = str(source or "error").strip() or "error"
+    t_title = (trigger_task_title or "").strip() or "(Active Session / No Specific Task)"
+    t_dir_s = str(trigger_task_dir or "").strip()
+    clean_err = vault.redact_secrets(str(error_message or "Unknown error")).strip() or "Unknown error"
+    one_line_err = re.sub(r"\s+", " ", clean_err).strip()
+    short_err = (one_line_err[:62] + "...") if len(one_line_err) > 65 else one_line_err
+    now_iso, today = _dt.datetime.now().isoformat(timespec="seconds"), _dt.date.today().isoformat()
+
+    issue_title = f"[{pname} / {t_title}] {src_lbl}: {short_err}"[:140]
+    safe_slug = re.sub(r"\s+", " ", re.sub(r'[<>:"/\\|?*]+', "_", f"{pname}_{t_title}_{src_lbl}")).strip(" ._")[:68] or "Auto_Issue"
+    issue_dir = _alloc_auto_issue_dir(pdir, today, safe_slug)
+    eff_log_dir = Path(log_dir) if log_dir is not None else (pdir / proj.LOGS_DIR_NAME)
+    active_log_file = str(hlog.events_log_path(eff_log_dir))
+    ws_dict = dict(workspace or {})
+    ws_summary = str(ws_dict.get("name") or ws_dict.get("host") or "localhost (127.0.0.1)")
+    safe_extra = hlog.sanitize_value(extra_details) if isinstance(extra_details, dict) else {}
+
+    brief = hpb.compile_structured_brief(
+        entity_type="task", title=issue_title, project_type=ptype, workspace=ws_dict, template=None,
+        values={"project": f"{pname} ({pdir})", "triggering_task": t_title, "error_source": src_lbl, "summary": one_line_err[:240]},
+        folders=[str(pdir)] + ([t_dir_s] if t_dir_s else []),
+    )
+    issue_desc = (
+        f"Auto-created Issue triggered by '{src_lbl}'.\nProject: {pname} ({ptype}) — {pdir}\n"
+        f"Task: {t_title}" + (f" (ID: {trigger_task_id})" if trigger_task_id else "")
+        + (f"\nTask Folder: {t_dir_s}" if t_dir_s else "") + (f"\nActive LLM: {llm_info}" if llm_info else "")
+        + f"\nWorkspace: {ws_summary}\nDetected At: {now_iso}\nLog File: {active_log_file}\n\nError Details:\n{clean_err}"
+    )
+    md_text = _render_auto_issue_md(
+        brief["brief_markdown"],
+        {"source": src_lbl, "now_iso": now_iso, "pname": pname, "ptype": ptype, "pdir": pdir,
+         "t_title": t_title, "t_id": trigger_task_id, "t_dir": t_dir_s, "llm_info": llm_info,
+         "ws_summary": ws_summary, "log_file": active_log_file},
+        clean_err, safe_extra,
+    )
+    brief.update({
+        "item_type": "Issue", "priority": "High", "status": "Open", "app_area": src_lbl,
+        "ui_element": f"{pname} / {t_title}"[:120], "description": issue_desc,
+        "comments": f"Auto-detected from {src_lbl} at {now_iso}", "created_at": now_iso,
+        "parent_kind": "project", "parent_iid": "project",
+        "trigger_project_name": pname, "trigger_project_dir": str(pdir), "trigger_project_type": ptype,
+        "trigger_task_title": t_title, "trigger_task_id": trigger_task_id, "trigger_task_dir": t_dir_s,
+        "error_source": src_lbl, "error_message": clean_err, "log_file": active_log_file, "extra": safe_extra,
+        "folders": [str(pdir)] + ([t_dir_s] if t_dir_s else []),
+    })
+    md_path, json_path = issue_dir / proj.TASK_MD_NAME, issue_dir / proj.TASK_JSON_NAME
+    md_path.write_text(md_text, encoding="utf-8", newline="\n")
+    json_path.write_text(json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+
+    t_rec, admin_mirrored = _persist_and_log_auto_issue(
+        pdir=pdir, issue_dir=issue_dir, issue_title=issue_title, ptype=ptype, issue_desc=issue_desc,
+        src_lbl=src_lbl, pname=pname, t_title=t_title, trigger_task_id=trigger_task_id, t_dir_s=t_dir_s,
+        one_line_err=one_line_err, eff_log_dir=eff_log_dir, db_path=db_path, install_root=install_root,
+        mirror_to_admin_root=mirror_to_admin_root,
+    )
+    return {
+        "ok": True, "issue_id": (int(t_rec["id"]) if isinstance(t_rec, dict) and t_rec.get("id") else None),
+        "title": issue_title, "issue_dir": str(issue_dir), "md_path": str(md_path), "json_path": str(json_path),
+        "project_name": pname, "project_dir": str(pdir), "task_title": t_title,
+        "admin_mirrored": admin_mirrored, "record": t_rec,
+    }
 
 
 def get_cline_session(session_id: str | None = None, cwd: str = "") -> dict | None:

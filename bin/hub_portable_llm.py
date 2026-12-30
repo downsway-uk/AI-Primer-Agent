@@ -98,8 +98,8 @@ def local_llm_path_override_file(portable_root: Path) -> Path:
     return Path(portable_root) / "Data" / "local_llm_path.txt"
 
 
-def portable_llm_dir(portable_root: Path) -> Path:
-    root = Path(portable_root)
+def _resolve_local_llm_in_root(root: Path) -> Path | None:
+    """Check one root directory for Data\\local_llm_path.txt, LocalLLM\\ dir/junction, or LocalLLM*.lnk shortcut."""
     ptr = local_llm_path_override_file(root)
     if ptr.is_file():
         try:
@@ -110,6 +110,37 @@ def portable_llm_dir(portable_root: Path) -> Path:
                     return cand
         except OSError:
             pass
+    direct = root / PORTABLE_LLM_DIRNAME
+    if direct.is_dir():
+        return direct
+    if IS_WINDOWS and root.is_dir():
+        try:
+            lnk_cands = [root / f"{PORTABLE_LLM_DIRNAME}.lnk", root / f"{PORTABLE_LLM_DIRNAME} - Shortcut.lnk"]
+            for p_extra in sorted(root.glob("*.lnk"), key=lambda x: x.name.lower()):
+                if p_extra.name.lower().startswith("localllm") and p_extra not in lnk_cands:
+                    lnk_cands.append(p_extra)
+            for lp in lnk_cands:
+                if lp.is_file():
+                    tgt = _hp.resolve_windows_lnk_target(lp)
+                    if tgt is not None and tgt.is_dir():
+                        return tgt
+        except OSError:
+            pass
+    return None
+
+
+def portable_llm_dir(portable_root: Path) -> Path:
+    root = Path(portable_root)
+    hit = _resolve_local_llm_in_root(root)
+    if hit is not None:
+        return hit
+    try:
+        if _hp.is_shortcut_work_root(root):
+            hit_inst = _resolve_local_llm_in_root(_hp.get_install_root().resolve())
+            if hit_inst is not None:
+                return hit_inst
+    except Exception:
+        pass
     return root / PORTABLE_LLM_DIRNAME
 
 
@@ -176,6 +207,20 @@ def clear_existing_local_llm_dir(portable_root: Path) -> None:
             ptr.unlink()
     except OSError:
         pass
+
+
+def set_local_llm_dir_override(portable_root: Path, folder: str | Path) -> Path:
+    """Persist a custom LocalLLM folder override (clears override if equal to <portable_root>\\LocalLLM)."""
+    root = Path(portable_root).resolve()
+    target = Path(folder).expanduser().resolve()
+    default_dir = (root / PORTABLE_LLM_DIRNAME).resolve()
+    ptr = local_llm_path_override_file(root)
+    ptr.parent.mkdir(parents=True, exist_ok=True)
+    if target == default_dir:
+        clear_existing_local_llm_dir(root)
+    else:
+        ptr.write_text(str(target), encoding="utf-8")
+    return target
 
 
 def inspect_existing_local_llm_dir(folder: str | Path) -> dict:

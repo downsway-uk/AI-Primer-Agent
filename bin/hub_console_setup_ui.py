@@ -33,7 +33,7 @@ PANE_EN_FG = "#000000"
 PANE_DIS_FG = "#666666"
 BRAG_HEX = {"green": "#1e7a46", "amber": "#b45309", "red": "#c62828"}
 PLATFORMS = tuple(sorted(proj.PLATFORM_TEMPLATE_DIRS.keys(), key=lambda s: s.lower()))
-WORK_ITEM_TYPES = ("Task", "Error Report", "Enhancement Request")
+WORK_ITEM_TYPES = ("Task", "Issue", "Error Report", "Enhancement Request")
 WORK_ITEM_PRIORITIES = ("High", "Medium", "Low")
 WORK_ITEM_STATUSES = ("Open", "Scheduled", "In Progress", "Failed", "Completed", "Closed")
 TASK_SCHEDULE_TYPES = ("One-Off", "Scheduled")
@@ -752,6 +752,8 @@ class SharedConsoleSetupForm(tk.Frame):
     @staticmethod
     def _work_item_prefix(item_type: str) -> tuple[str, str]:
         it = str(item_type or "Task").strip()
+        if it == "Issue":
+            return "Issue", "error"
         if it == "Error Report":
             return "Error", "error"
         if it == "Enhancement Request":
@@ -793,7 +795,7 @@ class SharedConsoleSetupForm(tk.Frame):
             if sched_type == "scheduled":
                 col_st = f"{sched_cad or 'Scheduled'} · {status or 'Scheduled'}"
                 tag_st = "item_closed" if status in ("Closed", "Completed") else ("item_error" if status == "Failed" else tg_t)
-            elif item_type == "Error Report":
+            elif item_type in ("Issue", "Error Report"):
                 col_st = f"{prio} · {status or 'Open'}"
                 tag_st = "item_closed" if status in ("Closed", "Completed") else "item_error"
             elif item_type == "Enhancement Request":
@@ -1006,6 +1008,7 @@ class SharedConsoleSetupForm(tk.Frame):
         it = self.t_type_v.get().strip() or "Task"
         cap_map = {
             "Task": "Task Details",
+            "Issue": "Issue Details",
             "Error Report": "Error Details",
             "Enhancement Request": "Enhancement Details",
         }
@@ -1016,6 +1019,9 @@ class SharedConsoleSetupForm(tk.Frame):
         if hasattr(self, "task_close_reopen_btn") and self.task_close_reopen_btn.winfo_exists():
             is_closed = self.t_status_v.get().strip() in ("Closed", "Completed")
             self.task_close_reopen_btn.configure(text=("Reopen" if is_closed else "Mark Closed"))
+        if hasattr(self, "send_to_cline_btn") and self.send_to_cline_btn.winfo_exists():
+            is_issue = it in ("Issue", "Error Report")
+            self.send_to_cline_btn.configure(text=("Diagnose & Repair" if is_issue else "Send to Cline"))
 
     def _load_task_record_into_form(self, t_rec: dict[str, Any]) -> None:
         prev_l = self._loading
@@ -1201,7 +1207,7 @@ class SharedConsoleSetupForm(tk.Frame):
         try:
             self.tt_v.set("")
             self.t_type_v.set(norm_type)
-            self.t_prio_v.set("High" if norm_type == "Error Report" else "Medium")
+            self.t_prio_v.set("High" if norm_type in ("Issue", "Error Report") else "Medium")
             self.t_sched_type_v.set(default_sched_mode)
             self.t_sched_cad_v.set("Daily")
             self.t_sched_time_v.set("")
@@ -2368,7 +2374,7 @@ class SharedConsoleSetupForm(tk.Frame):
         self._sync_task_schedule_row(auto_status=False)
 
         t_bw, t_bh = self._measure_uniform_btn_size(
-            ("Add Folder", "Check / Test", "Verify / Save", "Mark Closed", "Reopen", "Send to Cline"),
+            ("Add Folder", "Check / Test", "Verify / Save", "Mark Closed", "Reopen", "Send to Cline", "Diagnose & Repair"),
             min_w=116,
             min_h=30,
         )

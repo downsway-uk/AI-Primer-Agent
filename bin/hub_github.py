@@ -64,7 +64,7 @@ SYNC_EXCLUDE_ANY_DIRS = {
     ".git", "__pycache__", "node_modules", "__archive", "archive", "logs", "history", "backups", "tmp", "cline_session",
 }
 SYNC_EXCLUDE_SUFFIXES = (
-    ".exe", ".msi", ".7z", ".zip", ".dpapi", ".db", ".db-wal", ".db-shm",
+    ".exe", ".msi", ".7z", ".zip", ".lnk", ".dpapi", ".db", ".db-wal", ".db-shm",
     ".bak", ".pyc", ".pyo", ".log", ".gguf", ".gguf.part", ".pem", ".key", ".pfx",
 )
 SYNC_EXCLUDE_FILENAMES = {

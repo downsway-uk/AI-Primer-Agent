@@ -113,10 +113,10 @@ def compute_file_sha256(file_path: str | Path) -> str:
 
 
 def resolve_target_exe_path(app_root: Path | None = None) -> Path:
-    """Return the installed AI_Primer_Agent.exe path (sys.executable when frozen, else <root>\\AI_Primer_Agent.exe)."""
+    """Return the installed AI_Primer_Agent.exe path (sys.executable when frozen, else <install_root>\\AI_Primer_Agent.exe)."""
     if _hp.is_frozen():
         return Path(sys.executable).resolve()
-    root = Path(app_root).resolve() if app_root is not None else _hp.get_app_root()
+    root = Path(app_root).resolve() if app_root is not None else _hp.get_install_root()
     return root / "AI_Primer_Agent.exe"
 
 
@@ -658,11 +658,14 @@ def apply_downloaded_upgrade(
 
 def run_post_upgrade_refresh(app_root: Path | None = None, db_path: Path | None = None) -> dict:
     """Non-destructively refresh bundled Templates, Skills, SysAdmin & helper scripts after self-upgrade."""
-    root = Path(app_root).resolve() if app_root is not None else _hp.get_app_root()
+    root = Path(app_root).resolve() if app_root is not None else _hp.get_install_root()
     notes: list[str] = []
     try:
         import hub_setup_ui as hsu
         hsu.stage_core_suite_files(root, lambda m: notes.append(str(m)))
+        lnk_u = _hp.ensure_app_launch_shortcut(root)
+        if lnk_u is not None:
+            notes.append(f"Refreshed copyable shortcut: {lnk_u.name}")
     except Exception as ex:
         notes.append(f"Refresh note: {ex}")
     try:

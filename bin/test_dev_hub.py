@@ -103,7 +103,9 @@ def test_02_dpapi_vault_sanitized_logger_and_golden_cases() -> str:
     gdoc = json.loads((BIN_DIR / "regression_cases.json").read_text(encoding="utf-8"))
     cases = gdoc.get("cases", []) if isinstance(gdoc, dict) else gdoc
     assert len(cases) >= 10
-    return f"DPAPI vault (zero plaintext), sanitized logging & {len(cases)} golden regression cases verified"
+    replay = bk.run_declarative_regression_cases(app_root=IDE_ROOT)
+    assert replay["failed"] == 0 and replay["passed"] >= 10, replay
+    return f"DPAPI vault (zero plaintext), sanitized logging & {replay['passed']}/{replay['total']} golden+learned regression cases replayed PASS"
 
 
 def test_03_core_6_table_sqlite_schema_and_migration() -> str:
@@ -539,6 +541,38 @@ def _verify_phases_1_2_3(tmp: Path) -> None:
     assert hoi.talk_to_open_interpreter("wipe disk now", host="localhost", readonly=True, app_root=tmp)["ok"] is False
     assert "open-interpreter" in json.loads(hoi.register_portable_open_interpreter_mcp(IDE_ROOT, data_dir=fake_cd).read_text(encoding="utf-8"))["mcpServers"]
     assert _mcp_tools("hub_open_interpreter.py", "ai-primer-agent-open-interpreter") == {"oi_list_instances", "oi_probe_instance", "oi_configure_llm", "oi_talk", "oi_deploy_workspace"}
+
+    # Phase 2b: Self-Repair Skill, MCP Server (read-only autoApprove), Auto-Regression Pack & Admin-Gated Lifecycle
+    import hub_self_repair as hsr
+    assert (IDE_ROOT / "Skills" / "self-repair-ops" / "SKILL.md").is_file()
+    sr_mcp = json.loads(hsr.register_portable_self_repair_mcp(IDE_ROOT, data_dir=fake_cd).read_text(encoding="utf-8"))["mcpServers"]["self-repair"]
+    assert set(sr_mcp["autoApprove"]) == set(hsr.READONLY_MCP_TOOLS), sr_mcp
+    assert _mcp_tools("hub_self_repair.py", "ai-primer-agent-self-repair") == {
+        "self_repair_list_issues", "self_repair_inspect_issue", "self_repair_diagnose_environment",
+        "self_repair_propose_fix", "self_repair_add_regression_case", "self_repair_run_tests",
+        "self_repair_resolve_issue", "self_repair_rebuild_exe",
+    }
+    sr_root = tmp / "sr_ws"
+    sr_proj = sr_root / "DemoProj"
+    sr_proj.mkdir(parents=True, exist_ok=True)
+    sr_iss = bk.record_auto_issue(
+        project_dir=sr_proj, error_message="Bearer sr_tok_secret_999 boom in hub_backend.py",
+        source="unit_test", project_name="DemoProj",
+        db_path=sr_root / "Data" / "hub.db", log_dir=sr_root / "Logs", mirror_to_admin_root=False,
+    )
+    sr_dir = sr_iss["issue_dir"]
+    sr_insp = hsr.inspect_issue(sr_dir, app_root=sr_root)
+    assert sr_insp["ok"] is True and "sr_tok_secret_999" not in sr_insp["task_md"] and "hub_backend.py" in sr_insp["mentioned_source_files"], sr_insp
+    assert hsr.add_regression_case(case_id="reg_bad", kind="sanitize_alias", spec={"input": "X", "expected": "NO"}, target="learned", app_root=sr_root)["ok"] is False
+    sr_add = hsr.add_regression_case(case_id="reg_fix_demo", kind="callable_assert", spec={"callable": "hub_backend.sanitize_alias", "args": ["Test-Host"], "expected": "test-host"}, issue_id="1", target="learned", app_root=sr_root)
+    assert sr_add["ok"] is True and any(Path(p).is_file() for p in sr_add["written_paths"]), sr_add
+    assert hsr.run_declarative_regression_cases(app_root=sr_root, include_golden=False, case_id="reg_fix_demo")["passed"] == 1
+    assert hsr.resolve_issue(issue_ref=sr_dir, resolution_summary="Fixed", regression_case_id="", app_root=sr_root)["ok"] is False
+    sr_closed = hsr.resolve_issue(issue_ref=sr_dir, resolution_summary="Fixed & guarded", files_changed=["bin/hub_backend.py"], regression_case_id="reg_fix_demo", app_root=sr_root)
+    assert sr_closed["ok"] is True and "Closed" in Path(sr_iss["md_path"]).read_text(encoding="utf-8"), sr_closed
+    assert hsr.rebuild_exe_guarded(confirm_admin_approved=False, app_root=sr_root)["ok"] is False
+    sr_exp = db.export_work_item_for_cline(Path(sr_dir), {"item_type": "Issue", "title": "Simulated Crash", "task_dir": sr_dir})
+    assert "self-repair-ops" in sr_exp["prompt"] and "self_repair_add_regression_case" in Path(sr_exp["md_path"]).read_text(encoding="utf-8")
     # Dry-run remote deployment plans for Linux (SSH+SCP), macOS (SSH+SCP), Windows 11 (WinRM) & unsupported OS/device rejection
     dr_lin = hoi.deploy_oi_to_workspace("192.168.0.50", os_type="Linux", protocol="ssh-dpapi", model="qwen4:35b", base_url="http://192.168.0.16:11434/v1", dry_run=True, app_root=IDE_ROOT)
     assert dr_lin["ok"] is True and dr_lin["dry_run"] is True and "deploy_open_interpreter.sh" in dr_lin["script"] and "SCP" in dr_lin["stdout"], dr_lin
@@ -2641,6 +2675,204 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             _chf = app.chat_ui_panel.hint_lbl.cget("font")
             _chf_sz = int(_chf[1]) if isinstance(_chf, (tuple, list)) else int(getattr(_chf, "cget", lambda _k: 0)("size"))
             assert _chf_sz >= app.chat_ui_panel._fs(14), f"Expected larger Chat UI footer hint font, got {_chf!r}"
+
+            # Verify LLM * Setup form: LocalLLM-only Folder/Browse row & 4 structured LLM Server dropdown modes (i-iv)
+            app._change_console_llm_slot(1)
+            dlg_s1 = app._console_active_inline
+            assert dlg_s1 is not None
+            srv_opts = list(dlg_s1._srv_cb.cget("values") or ())
+            for req_opt in hub.LLM_SRV_SPECIAL_OPTS:
+                assert req_opt in srv_opts, f"Missing required LLM Server option {req_opt!r} in {srv_opts!r}"
+            # (i) Deploy LocalLLM -> shows LocalLLM Folder + Browse + Deploy + Model Picker
+            dlg_s1._srv_choice_v.set(hub.LLM_SRV_OPT_DEPLOY_LOCAL)
+            dlg_s1._srv_pick_fn()
+            assert bool(dlg_s1._local_dir_lbl.winfo_manager()) and bool(dlg_s1._browse_local_btn.winfo_manager())
+            assert bool(dlg_s1._deploy_local_btn.winfo_manager()) and bool(dlg_s1._local_model_picker.winfo_manager())
+            assert not bool(dlg_s1._cloud_sub_cb.winfo_manager()) and not bool(dlg_s1._manual_name_ent.winfo_manager())
+            # Browsing a custom LocalLLM folder updates the displayed path & discovers existing llama-server + GGUF
+            import hub_portable_llm as _pllm_f
+            with tempfile.TemporaryDirectory(prefix="t11_localllm_dir_") as _lfd:
+                _fake_ll = Path(_lfd) / "MyLocalLLM"
+                (_fake_ll / "llama").mkdir(parents=True, exist_ok=True)
+                (_fake_ll / "models").mkdir(parents=True, exist_ok=True)
+                (_fake_ll / "llama" / "llama-server.exe").write_bytes(b"MZ")
+                (_fake_ll / "models" / "demo-q4.gguf").write_bytes(b"GGUF" + b"\x00" * 64)
+                _orig_pdir = app.port_dir_v.get()
+                with tempfile.TemporaryDirectory(prefix="t11_proot_") as _prd:
+                    try:
+                        app.port_dir_v.set(_prd)
+                        app._close_console_inline_panel()
+                        app._change_console_llm_slot(1)
+                        dlg_s1 = app._console_active_inline
+                        res_bf = dlg_s1._apply_local_llm_folder_fn(_fake_ll)
+                        assert res_bf.get("ok") and str(_fake_ll.resolve()) == str(Path(dlg_s1._local_llm_dir_v.get()).resolve()), res_bf
+                        assert dlg_s1._mdl_v.get() == "demo-q4", dlg_s1._mdl_v.get()
+                    finally:
+                        app.port_dir_v.set(_orig_pdir)
+            # (ii) Manual Local / LAN LLM Server -> hides LocalLLM Folder & Major Provider, shows Server Name, auto-detects LAN URL
+            dlg_s1._srv_choice_v.set(hub.LLM_SRV_OPT_MANUAL_LOCAL_LAN)
+            dlg_s1._srv_pick_fn()
+            assert not bool(dlg_s1._local_dir_lbl.winfo_manager()), "LocalLLM Folder must be hidden for non-LocalLLM!"
+            assert not bool(dlg_s1._cloud_sub_cb.winfo_manager()) and bool(dlg_s1._manual_name_ent.winfo_manager())
+            assert dlg_s1._tier_v.get() == "Local"
+            dlg_s1._url_v.set("http://192.168.1.50:1234/v1")
+            assert dlg_s1._tier_v.get() == "LAN", f"Expected auto-LAN tier, got {dlg_s1._tier_v.get()!r}"
+            # (iii) Internet Hosted LLM Provider (Major Providers) -> shows curated Major Provider sub-list, hides LocalLLM Folder
+            dlg_s1._srv_choice_v.set(hub.LLM_SRV_OPT_MAJOR_CLOUD)
+            dlg_s1._srv_pick_fn()
+            assert not bool(dlg_s1._local_dir_lbl.winfo_manager()) and bool(dlg_s1._cloud_sub_cb.winfo_manager())
+            maj_list = list(dlg_s1._cloud_sub_cb.cget("values") or ())
+            assert 5 <= len(maj_list) <= 10 and "OpenAI" in maj_list and "Anthropic (Claude)" in maj_list and "Google Gemini" in maj_list, maj_list
+            dlg_s1._cloud_sub_v.set("Anthropic (Claude)")
+            dlg_s1._cloud_pick_fn()
+            assert dlg_s1._tier_v.get() == "Cloud" and dlg_s1._prov_v.get() == "anthropic" and "anthropic.com" in dlg_s1._url_v.get()
+            assert "Credentials" in str(dlg_s1._api_key_lbl.cget("text"))
+            # (iv) Manual Internet Hosted LLM Provider (Custom) -> shows Server Name + Credentials label, hides LocalLLM Folder & Major sub-list
+            dlg_s1._srv_choice_v.set(hub.LLM_SRV_OPT_MANUAL_CLOUD)
+            dlg_s1._srv_pick_fn()
+            assert not bool(dlg_s1._local_dir_lbl.winfo_manager()) and not bool(dlg_s1._cloud_sub_cb.winfo_manager())
+            assert bool(dlg_s1._manual_name_ent.winfo_manager()) and dlg_s1._tier_v.get() == "Cloud"
+            assert "Credentials" in str(dlg_s1._api_key_lbl.cget("text"))
+            app._close_console_inline_panel()
+
+            # Verify Windows .lnk shortcut launch resolves working folder to shortcut's directory while keeping exe APP_ROOT
+            import hub_paths as _hp_sc
+            with tempfile.TemporaryDirectory(prefix="t11_shortcut_wd_") as _sc_td:
+                _sc_sub = Path(_sc_td) / "ClientProject"
+                _sc_sub.mkdir()
+                _lnk_fake = _sc_sub / "AI_Primer_Agent.lnk"
+                assert _hp_sc.resolve_shortcut_dir_from_startup(_hp_sc.STARTF_TITLEISLINKNAME | 0x1, str(_lnk_fake)) == _sc_sub.resolve()
+                assert _hp_sc.resolve_shortcut_dir_from_startup(0x1, str(_lnk_fake)) is None
+                assert _hp_sc.resolve_shortcut_dir_from_startup(_hp_sc.STARTF_TITLEISLINKNAME, str(_sc_sub / "app.exe")) is None
+                _orig_env_sc = os.environ.get("AI_PRIMER_SHORTCUT_DIR")
+                try:
+                    os.environ["AI_PRIMER_SHORTCUT_DIR"] = str(_sc_sub)
+                    assert _hp_sc.get_launch_shortcut_dir(refresh=True) == _sc_sub.resolve()
+                finally:
+                    if _orig_env_sc is None:
+                        os.environ.pop("AI_PRIMER_SHORTCUT_DIR", None)
+                    else:
+                        os.environ["AI_PRIMER_SHORTCUT_DIR"] = _orig_env_sc
+                # Verify open_project_dir(..., exact_dir=True) keeps shortcut folder even if parent has Project.md
+                _sc_parent = Path(_sc_td) / "ParentWithProj"
+                _sc_child = _sc_parent / "ShortcutSubfolder"
+                _sc_child.mkdir(parents=True)
+                (_sc_parent / "Project.md").write_text("# Parent\n", encoding="utf-8")
+                _orig_pdir_sc, _orig_pnm_sc = app.topic_dir_var.get(), app._project_name
+                app._start_hidden = _orig_sh_chk
+                try:
+                    app.open_project_dir(str(_sc_child), prompt_init=False, exact_dir=True)
+                    assert Path(app.topic_dir_var.get()).resolve() == _sc_child.resolve(), app.topic_dir_var.get()
+                    assert app.port_dir_v.get() == str(hub.IDE_ROOT), "Portable Software/Data root must stay at exe folder!"
+                finally:
+                    app.topic_dir_var.set(_orig_pdir_sc)
+                    app._project_name = _orig_pnm_sc
+                # Verify ensure_app_launch_shortcut() creates a copyable 'AI_Primer_Agent.lnk' alongside AI_Primer_Agent.exe
+                _sc_app_dir = Path(_sc_td) / "FakeInstall"
+                _sc_app_dir.mkdir()
+                (_sc_app_dir / "AI_Primer_Agent.exe").write_bytes(b"MZ")
+                _created_lnk = _hp_sc.ensure_app_launch_shortcut(_sc_app_dir)
+                assert _created_lnk is not None and _created_lnk.is_file() and _created_lnk.name == "AI_Primer_Agent.lnk", _created_lnk
+                # Verify two-root resolution: WORK_ROOT owns Data\hub.db & Cline data while Software/LocalLLM fall back to EXE_ROOT,
+                # and LocalLLM*.lnk resolves cleanly without requiring an NTFS Junction
+                _lnk_tgt_llm = Path(_sc_td) / "SharedLocalLLM"
+                (_lnk_tgt_llm / "llama").mkdir(parents=True)
+                (_lnk_tgt_llm / "llama" / "llama-server.exe").write_bytes(b"MZ")
+                _lnk_proj = Path(_sc_td) / "ProjWithLnk"
+                _lnk_proj.mkdir()
+                _ps_mk_lnk = (
+                    "$w=New-Object -ComObject WScript.Shell;"
+                    f"$s=$w.CreateShortcut('{_lnk_proj / 'LocalLLM - Shortcut.lnk'}');"
+                    f"$s.TargetPath='{_lnk_tgt_llm}';$s.Save()"
+                )
+                subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _ps_mk_lnk],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                assert _pllm_f.portable_llm_dir(_lnk_proj).resolve() == _lnk_tgt_llm.resolve(), _pllm_f.portable_llm_dir(_lnk_proj)
+                _wp_existing = Path(_sc_td) / "ExistingProj"
+                (_wp_existing / "Software" / "Cline" / "data").mkdir(parents=True)
+                (_wp_existing / "Data").mkdir(parents=True)
+                _orig_env_sc2 = os.environ.get("AI_PRIMER_SHORTCUT_DIR")
+                try:
+                    os.environ["AI_PRIMER_SHORTCUT_DIR"] = str(_wp_existing)
+                    assert _hp_sc.get_app_root().resolve() == _wp_existing.resolve()
+                    assert _hp_sc.get_install_root().resolve() == hub.IDE_ROOT.resolve()
+                    assert _hp_sc.get_portable_cline_data_dir().resolve() == (_wp_existing / "Software" / "Cline" / "data").resolve()
+                    assert _hp_sc.resolve_software_path(Path("Thonny") / "python.exe").is_file()
+                    assert _pllm_f.portable_llm_dir(_wp_existing).resolve() == _pllm_f.portable_llm_dir(hub.IDE_ROOT).resolve()
+                    # Brand-new project folder (no Software\Cline\data yet) uses Data\cline_data & seeds LLMs from install root
+                    _wp_brandnew = Path(_sc_td) / "BrandNewProj"
+                    _wp_brandnew.mkdir()
+                    os.environ["AI_PRIMER_SHORTCUT_DIR"] = str(_wp_brandnew)
+                    assert _hp_sc.get_portable_cline_data_dir().resolve() == (_wp_brandnew / "Data" / "cline_data").resolve()
+                    import hub_setup_ui as _hsu_sc
+                    assert _hsu_sc.needs_first_run_setup(_wp_brandnew) is False
+                    assert (_wp_brandnew / "Data" / "hub.db").is_file()
+                finally:
+                    if _orig_env_sc2 is None:
+                        os.environ.pop("AI_PRIMER_SHORTCUT_DIR", None)
+                    else:
+                        os.environ["AI_PRIMER_SHORTCUT_DIR"] = _orig_env_sc2
+
+            # Verify automatic 'Issue' creation (Task template) on errors / failed tasks, logging, and SysAdmin cross-project aggregation
+            with tempfile.TemporaryDirectory(prefix="t11_auto_issue_") as _ai_td:
+                _ai_proj = Path(_ai_td) / "ClientWP"
+                _ai_admin = Path(_ai_td) / "AdminInstall"
+                (_ai_proj / "Data").mkdir(parents=True)
+                (_ai_admin / "Data").mkdir(parents=True)
+                (_ai_admin / ".portable_install").write_text("1", encoding="utf-8")
+                _ai_proj_db = _ai_proj / "Data" / "hub.db"
+                _ai_admin_db = _ai_admin / "Data" / "hub.db"
+                bk.init_db(_ai_proj_db)
+                bk.init_db(_ai_admin_db)
+                _res_iss = bk.record_auto_issue(
+                    project_dir=_ai_proj,
+                    error_message="WP-CLI failed with exit 1 while running secret=sk-test1234567890abcdef",
+                    source="task_failed",
+                    project_name="ClientWP",
+                    project_type="WordPress & Websites",
+                    trigger_task_title="Prints Heading Edit",
+                    trigger_task_id=None,
+                    trigger_task_dir=str(_ai_proj / "Tasks" / "Prints Heading Edit"),
+                    db_path=_ai_proj_db,
+                    log_dir=_ai_proj / "Logs",
+                    install_root=_ai_admin,
+                    mirror_to_admin_root=True,
+                )
+                assert _res_iss["ok"] and _res_iss["admin_mirrored"] is True, _res_iss
+                _iss_md = Path(_res_iss["md_path"]).read_text(encoding="utf-8")
+                _iss_js = json.loads(Path(_res_iss["json_path"]).read_text(encoding="utf-8"))
+                assert "ClientWP" in _iss_md and "Prints Heading Edit" in _iss_md and "sk-test1234567890abcdef" not in _iss_md
+                assert _iss_js["item_type"] == "Issue" and _iss_js["trigger_project_name"] == "ClientWP" and _iss_js["trigger_task_title"] == "Prints Heading Edit"
+                assert Path(_res_iss["issue_dir"]).parent == (_ai_proj / "Tasks").resolve()
+                # Verify recorded in BOTH project Logs\cline_*.log and master admin Logs\cline_*.log
+                _proj_log = bk.hlog.events_log_path(_ai_proj / "Logs").read_text(encoding="utf-8")
+                _adm_log = bk.hlog.events_log_path(_ai_admin / "Logs").read_text(encoding="utf-8")
+                assert '"action": "auto_issue_created"' in _proj_log and "Prints Heading Edit" in _proj_log
+                assert '"action": "auto_issue_created"' in _adm_log and "ClientWP" in _adm_log
+                # Verify SysAdmin running AI_Primer_Agent.exe from install root sees mirrored Issue in admin DB
+                _adm_projs = bk.query_projects_db(db_path=_ai_admin_db)
+                _adm_issues = [t for pr in _adm_projs for t in (pr.get("tasks") or []) if t.get("item_type") == "Issue"]
+                assert len(_adm_issues) == 1 and "ClientWP" in _adm_issues[0]["title"] and "Prints Heading Edit" in _adm_issues[0]["title"], _adm_issues
+                # Verify _pro_verify_task_cb auto-creates an Issue when a Task is saved with status='Failed'
+                _orig_db_i, _orig_ld_i, _orig_pd_i = app._db_path, app._log_dir, app.topic_dir_var.get()
+                try:
+                    app._db_path = _ai_proj_db
+                    app._log_dir = _ai_proj / "Logs"
+                    app.topic_dir_var.set(str(_ai_proj))
+                    app._project_name = "ClientWP"
+                    app._auto_issue_dedup = {}
+                    ok_ft, _msg_ft, meta_ft = app._pro_verify_task_cb({
+                        "title": "Deploy SSL Cert", "item_type": "Task", "status": "Failed",
+                        "description": "Cert renewal timed out", "project_folder": str(_ai_proj), "project_type": "WordPress & Websites",
+                    })
+                    assert ok_ft and isinstance(meta_ft.get("auto_issue"), dict) and meta_ft["auto_issue"]["task_title"] == "Deploy SSL Cert", meta_ft
+                    assert Path(meta_ft["auto_issue"]["md_path"]).is_file()
+                finally:
+                    app._db_path, app._log_dir = _orig_db_i, _orig_ld_i
+                    app.topic_dir_var.set(_orig_pd_i)
         finally:
             app._start_hidden = _orig_sh_chk
     finally:
@@ -3918,6 +4150,8 @@ def test_15_cli_smoke_test_gate() -> str:
             _wiz_sz.s3_wp_db_pw_var.set("DbSecret#772")
             _wiz_sz._apply_step3_access()
             assert _wiz_sz._step3_complete is True and str(_wiz_sz.launch_btn.cget("state")) == "normal"
+            # Verify AI_Primer_Agent.lnk is created ONLY after all first-time setup/config tasks complete successfully
+            assert (Path(inst_root) / "AI_Primer_Agent.lnk").is_file(), "First-time setup completion must create AI_Primer_Agent.lnk alongside AI_Primer_Agent.exe!"
             # Verify metadata in hub.db, ALL secrets encrypted in DPAPI vault, and ZERO plaintext secret leaks in hub.db!
             import hub_db as _hdb_s3, hub_vault as _hv_s3
             s3_db_path = app_ptr_root / "Data" / "hub.db"

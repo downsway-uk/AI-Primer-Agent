@@ -249,12 +249,54 @@ def is_downloads_or_temp_dir(path: Path) -> bool:
     return "\\appdata\\local\\temp" in low
 
 
+def seed_workspace_from_install_root(work_root: Path) -> bool:
+    """When launched via a shortcut into a new project folder without Data\\hub.db, seed LLMs from install root."""
+    import hub_db as hdb
+
+    root = Path(work_root).resolve()
+    inst = _hp.get_install_root().resolve()
+    if root == inst:
+        return False
+    dst_db = root / "Data" / "hub.db"
+    src_db = inst / "Data" / "hub.db"
+    if dst_db.is_file() or (not src_db.is_file()):
+        return False
+    try:
+        src_slots = hdb.load_llm_slots(db_path=src_db, seed_defaults=False)
+    except Exception:
+        return False
+    usable = [s for s in src_slots if bool(s.get("enabled", 1)) and str(s.get("model") or "").strip()]
+    if not usable:
+        return False
+    try:
+        dst_db.parent.mkdir(parents=True, exist_ok=True)
+        hdb.init_db(dst_db)
+        for s in src_slots:
+            hdb.save_llm_slot(
+                int(s["slot"]),
+                str(s.get("name") or f"LLM {s['slot']}"),
+                str(s.get("tier") or "Local"),
+                str(s.get("provider") or "openai"),
+                str(s.get("base_url") or ""),
+                str(s.get("model") or ""),
+                int(s.get("context_window") or 32768),
+                int(s.get("max_tokens") or 16384),
+                bool(s.get("enabled", 1)),
+                db_path=dst_db,
+            )
+        return True
+    except Exception:
+        return False
+
+
 def needs_first_run_setup(app_root: Path | None = None) -> bool:
     """Return True when core tools (Python, Node, Cline) or primary LLM 1 are not yet configured."""
     import hub_db as hdb
     import hub_installer as inst
 
     root = Path(app_root).resolve() if app_root is not None else _hp.get_app_root()
+    is_sc = _hp.is_shortcut_work_root(root)
+    inst_root = _hp.get_install_root().resolve()
     by_id = {str(it["id"]): it for it in inst.CATALOG}
     for req_id in ("thonny", "nodejs", "cline"):
         item = by_id.get(req_id)
@@ -262,12 +304,17 @@ def needs_first_run_setup(app_root: Path | None = None) -> bool:
             continue
         if is_component_installed_portable(item, root):
             continue
+        if is_sc and is_component_installed_portable(item, inst_root):
+            continue
         if req_id == "nodejs" and shutil.which("node"):
             continue
         return True
     db_path = root / "Data" / "hub.db"
     if not db_path.is_file():
-        return True
+        if is_sc and seed_workspace_from_install_root(root):
+            pass
+        else:
+            return True
     try:
         slots = hdb.load_llm_slots(db_path=db_path, seed_defaults=False)
     except Exception:
@@ -965,14 +1012,22 @@ def run_setup_install(
                 on_item_state(cid, "Failed")
 
     finalize_portable_mcp_wiring(dst, log)
+    ok_all = len(failed) == 0 and not (cancel_event and cancel_event.is_set())
+    shortcut_path = ""
+    if ok_all and not dry_run:
+        lnk_out = _hp.ensure_app_launch_shortcut(dst)
+        if lnk_out is not None:
+            shortcut_path = str(lnk_out)
+            log(f"  [+] Created copyable project shortcut: {lnk_out.name} (copy to any project folder)")
     summary = (
         f"Setup finished: {len(installed)} installed, {len(skipped)} already present, {len(failed)} failed."
     )
     log(f"\n=== {summary} ===")
     return {
-        "ok": len(failed) == 0 and not (cancel_event and cancel_event.is_set()),
+        "ok": ok_all,
         "target_dir": str(dst),
         "exe_path": stage_info["exe_path"],
+        "shortcut_path": shortcut_path,
         "plan": plan,
         "installed": installed,
         "skipped": skipped,
@@ -1710,8 +1765,16 @@ class SetupWizardApp(tk.Tk):
                         self.step3_status_var.set(f"Auto-detected from {', '.join(det_srcs[:4])} — review & Save or Skip.")
                     elif self.step3_status_var.get().startswith("Complete Steps"):
                         self.step3_status_var.set("Enter access details & click '3. Save Access Config', or 'Skip for Now'.")
+            all_ready = bool(s1_done and s2_done and s3_done and not self._busy)
             if hasattr(self, "launch_btn"):
-                self.launch_btn.configure(state=("normal" if (s1_done and s2_done and s3_done and not self._busy) else "disabled"))
+                self.launch_btn.configure(state=("normal" if all_ready else "disabled"))
+            if all_ready and not getattr(self, "_measuring_layout", False):
+                tdir_sc = Path(self.dir_var.get().strip() or str(default_install_dir())).resolve()
+                if str(tdir_sc) != getattr(self, "_shortcut_created_for", "") and (tdir_sc / "AI_Primer_Agent.exe").is_file():
+                    self._shortcut_created_for = str(tdir_sc)
+                    lnk_sc = _hp.ensure_app_launch_shortcut(tdir_sc)
+                    if lnk_sc is not None:
+                        self._append_log(f"[+] Created copyable shortcut: {lnk_sc.name} (copy to any project folder).")
         except tk.TclError:
             pass
 
@@ -2395,6 +2458,10 @@ class SetupWizardApp(tk.Tk):
                 detected_tools=detected_paths or None,
             )
             finalize_portable_mcp_wiring(tdir, self._append_log)
+            lnk_fin = _hp.ensure_app_launch_shortcut(tdir)
+            if lnk_fin is not None and str(tdir) != getattr(self, "_shortcut_created_for", ""):
+                self._shortcut_created_for = str(tdir)
+                self._append_log(f"[+] Created copyable shortcut: {lnk_fin.name} (copy to any project folder).")
         except Exception as ex:
             messagebox.showerror("Setup Error", f"Could not finalize setup:\n\n{ex}", parent=self)
             return
@@ -2914,12 +2981,14 @@ def run_setup_wizard(argv: list[str] | None = None, *, return_to_app_on_complete
     parser.add_argument("--silent", action="store_true", help="Run non-interactive CLI install")
     parser.add_argument("--dry-run", action="store_true", help="Stage core files and simulate component downloads")
     args, _unknown = parser.parse_known_args(argv)
+    sc_proj_dir = _hp.get_launch_shortcut_dir()
+    eff_proj_dir = args.project_dir or (str(sc_proj_dir) if sc_proj_dir is not None else "")
 
     if args.smoke_test:
         app = SetupWizardApp(
             initial_dir=args.install_dir,
             initial_project_type=args.project_type,
-            initial_project_dir=args.project_dir,
+            initial_project_dir=eff_proj_dir,
             start_hidden=True,
         )
         try:
@@ -2948,7 +3017,7 @@ def run_setup_wizard(argv: list[str] | None = None, *, return_to_app_on_complete
     app = SetupWizardApp(
         initial_dir=args.install_dir,
         initial_project_type=args.project_type,
-        initial_project_dir=args.project_dir,
+        initial_project_dir=eff_proj_dir,
     )
     app.mainloop()
     if return_to_app_on_complete and app.launch_in_place:

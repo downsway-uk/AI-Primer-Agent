@@ -245,6 +245,7 @@ $hidden_mods = @(
     "hub_regression_runner",
     "hub_remote_ops",
     "hub_router_guards",
+    "hub_self_repair",
     "hub_skills",
     "hub_setup_ui",
     "hub_access_discovery",
@@ -263,6 +264,7 @@ $data_pairs = @(
     "$(Join-Path $bin_dir 'hub_web_search.py');bin",
     "$(Join-Path $bin_dir 'hub_docs_mcp.py');bin",
     "$(Join-Path $bin_dir 'hub_remote_ops.py');bin",
+    "$(Join-Path $bin_dir 'hub_self_repair.py');bin",
     "$(Join-Path $bin_dir 'hub_open_interpreter.py');bin",
     "$(Join-Path $bin_dir 'regression_cases.json');bin",
     "$(Join-Path $root_dir 'Scripts\relocate_suite.ps1');Scripts",
@@ -412,6 +414,40 @@ $built_exe = Join-Path $out_dir "AI_Primer_Agent.exe"
 if ((Test-Path -LiteralPath $built_exe) -and ($built_exe -ine $root_exe)) {
     Copy-Item -LiteralPath $built_exe -Destination $root_exe -Force
     Write-Host "[PASS] Synced single unified $built_exe -> $root_exe." -ForegroundColor Green
+}
+
+# Create copyable project-folder shortcut alongside AI_Primer_Agent.exe (WorkingDirectory blank -> opens shortcut's folder)
+$lnk_dirs = @($out_dir)
+
+if ($root_dir -ine $out_dir) {
+    $lnk_dirs += $root_dir
+}
+
+foreach ($ld in $lnk_dirs) {
+    $ld_exe = Join-Path $ld "AI_Primer_Agent.exe"
+
+    if (Test-Path -LiteralPath $ld_exe) {
+        $old_lnk = Join-Path $ld "AI Primer Agent.lnk"
+
+        if (Test-Path -LiteralPath $old_lnk) {
+            Remove-Item -LiteralPath $old_lnk -Force -ErrorAction SilentlyContinue
+        }
+
+        $ld_lnk = Join-Path $ld "AI_Primer_Agent.lnk"
+
+        try {
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($ld_lnk)
+            $sc.TargetPath = $ld_exe
+            $sc.WorkingDirectory = ""
+            $sc.IconLocation = "$ld_exe,0"
+            $sc.Description = "Launch AI Primer Agent in the folder where this shortcut is stored (copy to any project folder)."
+            $sc.Save()
+            Write-Host "[PASS] Created copyable shortcut $ld_lnk -> $ld_exe." -ForegroundColor Green
+        } catch {
+            Write-Host "[WARN] Could not create shortcut ${ld_lnk}: $_" -ForegroundColor Yellow
+        }
+    }
 }
 
 if (-not $SkipSuite) {

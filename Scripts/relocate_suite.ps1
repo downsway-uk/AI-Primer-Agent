@@ -271,9 +271,31 @@ for st in (
     }
 }
 
-if (-not $NoLaunch) {
-    $app_agent = Join-Path $suite_root "AI_Primer_Agent.exe"
+$app_agent = Join-Path $suite_root "AI_Primer_Agent.exe"
 
+if (Test-Path -LiteralPath $app_agent) {
+    $old_lnk = Join-Path $suite_root "AI Primer Agent.lnk"
+
+    if (Test-Path -LiteralPath $old_lnk) {
+        Remove-Item -LiteralPath $old_lnk -Force -ErrorAction SilentlyContinue
+    }
+
+    $suite_lnk = Join-Path $suite_root "AI_Primer_Agent.lnk"
+
+    try {
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($suite_lnk)
+        $sc.TargetPath = $app_agent
+        $sc.WorkingDirectory = ""
+        $sc.IconLocation = "$app_agent,0"
+        $sc.Description = "Launch AI Primer Agent in the folder where this shortcut is stored (copy to any project folder)."
+        $sc.Save()
+    } catch {
+        Write-Host "  [WARN] Shortcut refresh skipped: $_" -ForegroundColor Yellow
+    }
+}
+
+if (-not $NoLaunch) {
     if (Test-Path -LiteralPath $app_agent) {
         Start-Process -FilePath $app_agent -WorkingDirectory $suite_root
     }

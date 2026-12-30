@@ -20,6 +20,7 @@ BASE_DEFAULT_SKILLS: tuple[str, ...] = (
     "sysadmin-it-discovery",
     "sysadmin-incident-diagnosis",
     "debugging-wizard",
+    "self-repair-ops",
     "verification-before-completion",
 )
 

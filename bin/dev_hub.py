@@ -286,6 +286,47 @@ class ToggleSwitch(tk.Canvas):
 
 
 
+LLM_SRV_OPT_DEPLOY_LOCAL = "Deploy LocalLLM (Download & Install)..."
+LLM_SRV_OPT_MANUAL_LOCAL_LAN = "Manual: Local / LAN LLM Server..."
+LLM_SRV_OPT_MAJOR_CLOUD = "Internet Hosted LLM Provider (Major Providers)..."
+LLM_SRV_OPT_MANUAL_CLOUD = "Manual: Internet Hosted LLM Provider (Custom)..."
+LLM_SRV_SPECIAL_OPTS = (
+    LLM_SRV_OPT_DEPLOY_LOCAL,
+    LLM_SRV_OPT_MANUAL_LOCAL_LAN,
+    LLM_SRV_OPT_MAJOR_CLOUD,
+    LLM_SRV_OPT_MANUAL_CLOUD,
+)
+MAJOR_INTERNET_LLM_PROVIDERS: dict[str, tuple[str, str, str]] = {
+    "OpenAI": ("openai", "https://api.openai.com/v1", "gpt-4.1-mini"),
+    "Anthropic (Claude)": ("anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-20250514"),
+    "Google Gemini": ("gemini", "", "gemini-2.5-flash"),
+    "DeepSeek": ("openai", "https://api.deepseek.com/v1", "deepseek-chat"),
+    "Mistral": ("openai", "https://api.mistral.ai/v1", "mistral-large-latest"),
+    "Groq": ("openai", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    "OpenRouter": ("openai", "https://openrouter.ai/api/v1", "qwen/qwen3-32b"),
+    "xAI (Grok)": ("openai", "https://api.x.ai/v1", "grok-3-mini"),
+}
+
+
+def _match_major_internet_provider(name: str, provider: str = "", base_url: str = "") -> str:
+    """Return matching key in MAJOR_INTERNET_LLM_PROVIDERS if the slot matches a major cloud provider, else ''."""
+    nm_l = (name or "").strip().lower()
+    pv_l = (provider or "").strip().lower()
+    bu_l = (base_url or "").strip().rstrip("/").lower()
+    for lbl, (mpv, mbu, _mdef) in MAJOR_INTERNET_LLM_PROVIDERS.items():
+        lbl_l = lbl.lower()
+        base_lbl = lbl_l.split("(", 1)[0].strip()
+        if nm_l and (nm_l == lbl_l or nm_l == base_lbl or (base_lbl in nm_l and len(base_lbl) >= 4)):
+            return lbl
+        if mbu and bu_l and bu_l.startswith(mbu.rstrip("/").lower()):
+            return lbl
+        if pv_l == "gemini" and mpv == "gemini":
+            return lbl
+        if pv_l == "anthropic" and mpv == "anthropic" and (not bu_l or "anthropic.com" in bu_l):
+            return lbl
+    return ""
+
+
 class DevSysAdminHubApp(tk.Tk):
     """Streamlined single-window Core Console (Embedded Cline + Project Explorer + Inline Enhancements)."""
 
@@ -299,6 +340,7 @@ class DevSysAdminHubApp(tk.Tk):
         explicit_topic: bool = False,
         db_path: Path | None = None,
         log_dir: Path | None = None,
+        initial_work_dir: str = "",
     ):
         super().__init__()
         self._boot_t0 = os.times().elapsed if hasattr(os, "times") else 0.0
@@ -316,6 +358,13 @@ class DevSysAdminHubApp(tk.Tk):
         self._start_hidden = start_hidden
         self._db_path: Path | None = db_path
         self._log_dir: Path | None = log_dir
+        _iw_raw = str(initial_work_dir or "").strip()
+        self._launch_work_dir: str = str(Path(_iw_raw).expanduser().resolve()) if (_iw_raw and Path(_iw_raw).expanduser().is_dir()) else ""
+        if self._launch_work_dir and not start_hidden:
+            try:
+                os.chdir(self._launch_work_dir)
+            except OSError:
+                pass
         self._test_proc: subprocess.Popen | None = None
         self._hb_last: float = 0.0
         self._diag_in_flight: bool = False
@@ -451,28 +500,31 @@ class DevSysAdminHubApp(tk.Tk):
             bk.init_db(self._db_path)
         self._load_llm_slots_ui()
         self._refresh_llm_bar()
-        restored_proj = "" if (start_hidden or explicit_topic) else bk.load_last_project()
-        if restored_proj:
-            self.open_project_dir(restored_proj, prompt_init=False)
+        if self._launch_work_dir:
+            self.open_project_dir(self._launch_work_dir, prompt_init=False, exact_dir=True)
         else:
-            if not start_hidden:
-                try:
-                    has_model = any(s.get("enabled", 1) and (s.get("model") or "").strip() for s in (self._llm_slots or []))
-                    if not has_model:
-                        best_local = pllm.pick_best_local_model(IDE_ROOT)
-                        if best_local:
-                            s1 = next((s for s in self._llm_slots if int(s.get("slot") or 0) == 1), None)
-                            if s1 is not None:
-                                bk.save_llm_server_db(
-                                    1, name=s1.get("name") or "Local LLM", tier="Local", provider="openai",
-                                    base_url=best_local["base_url"], model=best_local["model"],
-                                    enabled=1, db_path=self._db_path,
-                                )
-                                self._load_llm_slots_ui()
-                                self._refresh_llm_bar()
-                except Exception:
-                    pass
-            self._on_topic_change(reset_dir=False)
+            restored_proj = "" if (start_hidden or explicit_topic) else bk.load_last_project()
+            if restored_proj:
+                self.open_project_dir(restored_proj, prompt_init=False)
+            else:
+                if not start_hidden:
+                    try:
+                        has_model = any(s.get("enabled", 1) and (s.get("model") or "").strip() for s in (self._llm_slots or []))
+                        if not has_model:
+                            best_local = pllm.pick_best_local_model(IDE_ROOT)
+                            if best_local:
+                                s1 = next((s for s in self._llm_slots if int(s.get("slot") or 0) == 1), None)
+                                if s1 is not None:
+                                    bk.save_llm_server_db(
+                                        1, name=s1.get("name") or "Local LLM", tier="Local", provider="openai",
+                                        base_url=best_local["base_url"], model=best_local["model"],
+                                        enabled=1, db_path=self._db_path,
+                                    )
+                                    self._load_llm_slots_ui()
+                                    self._refresh_llm_bar()
+                    except Exception:
+                        pass
+                self._on_topic_change(reset_dir=False)
         # Single consolidated Active Workspace build + Cline panel mount BEFORE first paint (zero startup flicker)
         self._building_ui = False
         self._refresh_context_strip()
@@ -506,6 +558,7 @@ class DevSysAdminHubApp(tk.Tk):
         try:
             bk.register_portable_web_search_mcp(IDE_ROOT)
             bk.register_portable_docs_mcp(IDE_ROOT, data_dir=data_dir)
+            bk.register_portable_self_repair_mcp(IDE_ROOT, data_dir=data_dir)
             prof = getattr(self, "_active_app_profile", None)
             if (prof is None) or bool(prof.get("include_remote_access", True)):
                 bk.register_portable_remote_ops_mcp(IDE_ROOT, data_dir=data_dir)
@@ -530,6 +583,12 @@ class DevSysAdminHubApp(tk.Tk):
         self._ensure_portable_llm_on_startup()
         self._ensure_auto_router()
         self._sync_console_view_mode(launch_cline=(self.agent_var.get() == "Cline"))
+        inst_root = _hp.get_install_root()
+        if (inst_root / "AI_Primer_Agent.exe").is_file() and not (inst_root / "AI_Primer_Agent.lnk").is_file():
+            threading.Thread(
+                target=lambda r=inst_root: _hp.ensure_app_launch_shortcut(r),
+                name="ensure-shortcut", daemon=True,
+            ).start()
         try:
             self._app_update_job = self.after(3500, lambda: self.check_for_app_updates(force=False))
         except tk.TclError:
@@ -561,7 +620,7 @@ class DevSysAdminHubApp(tk.Tk):
                 self.app_update_badge_lbl.configure(text="Checking updates...", fg="#4b5563", bg=UI_BAR_BG, highlightthickness=0)
             except tk.TclError:
                 pass
-        root = Path(IDE_ROOT)
+        root = Path(_hp.get_install_root())
         db_p = self._db_path
 
         def _worker() -> None:
@@ -671,7 +730,7 @@ class DevSysAdminHubApp(tk.Tk):
             self.check_for_app_updates(force=True)
             return None
         return app_upd.AppUpdateDialog(
-            self, eff, app_root=IDE_ROOT, on_skip=self._skip_app_update, on_trigger_exit=self._on_close,
+            self, eff, app_root=_hp.get_install_root(), on_skip=self._skip_app_update, on_trigger_exit=self._on_close,
         )
 
     def _ensure_portable_llm_on_startup(self) -> None:
@@ -798,6 +857,82 @@ class DevSysAdminHubApp(tk.Tk):
             det["changed"] = changed
         self._audit_event("llm", "llm_status", status=ev_status, details=det)
         return det
+
+    def report_callback_exception(self, exc, val, tb) -> None:  # type: ignore[override]
+        """Capture unhandled Tkinter callback exceptions in Logs\\cline_*.log and auto-create an Issue."""
+        import traceback as _tb
+        tb_txt = "".join(_tb.format_exception(exc, val, tb)).strip()
+        try:
+            self._auto_record_issue("unhandled_ui_exception", tb_txt or f"{exc.__name__}: {val}")
+        except Exception:
+            pass
+        try:
+            super().report_callback_exception(exc, val, tb)
+        except Exception:
+            pass
+
+    def _auto_record_issue(
+        self,
+        source: str,
+        error_message: str,
+        *,
+        task_title: str = "",
+        task_id: int | None = None,
+        task_dir: str = "",
+        project_dir: str = "",
+        extra: dict | None = None,
+        force: bool = False,
+    ) -> dict | None:
+        """Auto-create a deduplicated 'Issue' (Task template) under the parent Project, log it, and mirror to master install root."""
+        if getattr(self, "_creating_auto_issue", False):
+            return None
+        if (not force) and self._start_hidden and self._log_dir is None:
+            return None
+        clean_msg = str(error_message or "").strip()
+        if not clean_msg:
+            return None
+        pdir = (project_dir or (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "") or str(IDE_ROOT)).strip()
+        pname = (getattr(self, "_project_name", "") or Path(pdir).name or "Project").strip()
+        ptype = (self.platform_var.get().strip() if hasattr(self, "platform_var") else "") or "IT Services"
+        act_t = getattr(self, "_active_task_record", None) or {}
+        eff_t_title = (task_title or str(act_t.get("title") or "") or getattr(self, "_task_name", "") or "").strip()
+        eff_t_id = task_id if task_id is not None else (int(act_t["db_id"]) if act_t.get("db_id") else None)
+        eff_t_dir = (task_dir or str(act_t.get("task_dir") or "") or getattr(self, "_task_dir", "") or "").strip()
+        # Deduplicate identical errors within a 120s cooldown window (unless force=True)
+        now_t = time.monotonic()
+        dedup_map = getattr(self, "_auto_issue_dedup", None)
+        if not isinstance(dedup_map, dict):
+            dedup_map = {}
+            self._auto_issue_dedup = dedup_map
+        sig = (str(source).strip().lower(), pdir.lower(), eff_t_title.lower(), re.sub(r"\s+", " ", clean_msg)[:140].lower())
+        if (not force) and (now_t - float(dedup_map.get(sig, -1e9))) < 120.0:
+            return None
+        dedup_map[sig] = now_t
+        self._creating_auto_issue = True
+        try:
+            eff_ld = self._log_dir if self._log_dir is not None else self._get_cline_logs_dir()
+            ws_info = self._resolve_scoped_workspace_info() if hasattr(self, "_resolve_scoped_workspace_info") else {}
+            res = bk.record_auto_issue(
+                project_dir=pdir,
+                error_message=clean_msg,
+                source=source,
+                project_name=pname,
+                project_type=ptype,
+                trigger_task_title=eff_t_title,
+                trigger_task_id=eff_t_id,
+                trigger_task_dir=eff_t_dir,
+                workspace=(ws_info.get("ws") if isinstance(ws_info, dict) else None),
+                llm_info=(self._format_active_llm_summary() if hasattr(self, "_format_active_llm_summary") else ""),
+                extra_details=extra,
+                db_path=self._db_path,
+                log_dir=eff_ld,
+                mirror_to_admin_root=(self._db_path is None),
+            )
+            return res
+        except Exception:
+            return None
+        finally:
+            self._creating_auto_issue = False
 
     def _active_project_db_id(self) -> int | None:
         pdir = self.topic_dir_var.get().strip()
@@ -3306,6 +3441,54 @@ class DevSysAdminHubApp(tk.Tk):
                         break
             except Exception:
                 db_tasks = []
+        # System Administrator cross-project Issue aggregation: when running AI_Primer_Agent.exe from its install folder,
+        # surface ALL 'Issue' records across every project in the DB so admins see every issue in one place.
+        if not _hp.is_shortcut_work_root():
+            try:
+                seen_issue_dirs = {str(x.get("task_dir") or "").lower() for x in db_tasks if x.get("task_dir")}
+                seen_issue_ids = {int(x["db_id"]) for x in db_tasks if x.get("db_id") is not None}
+                for pr_all in bk.query_projects_db(db_path=self._db_path):
+                    pr_nm = str(pr_all.get("title") or Path(str(pr_all.get("folder_path") or "")).name or "Project").strip()
+                    for t_all in (pr_all.get("tasks") or []):
+                        if str(t_all.get("item_type") or "").strip() != "Issue":
+                            continue
+                        tid_a = int(t_all["id"])
+                        tdir_a = str(t_all.get("task_dir") or "")
+                        if tid_a in seen_issue_ids or (tdir_a and tdir_a.lower() in seen_issue_dirs):
+                            continue
+                        seen_issue_ids.add(tid_a)
+                        if tdir_a:
+                            seen_issue_dirs.add(tdir_a.lower())
+                        raw_t_a = str(t_all.get("title") or f"Issue #{tid_a}")
+                        disp_t_a = raw_t_a if raw_t_a.startswith("[") else f"[{pr_nm}] {raw_t_a}"
+                        db_tasks.append({
+                            "uid": f"dbtask_{tid_a}",
+                            "db_id": tid_a,
+                            "title": disp_t_a,
+                            "item_type": "Issue",
+                            "priority": str(t_all.get("priority") or "High"),
+                            "schedule_type": "one_off",
+                            "schedule_cadence": "",
+                            "schedule_time": "",
+                            "status": str(t_all.get("status") or "Open"),
+                            "app_area": str(t_all.get("app_area") or ""),
+                            "ui_element": str(t_all.get("ui_element") or pr_nm),
+                            "description": str(t_all.get("description") or ""),
+                            "comments": str(t_all.get("comments") or ""),
+                            "created_date": str(t_all.get("created_date") or ""),
+                            "actual_date": str(t_all.get("actual_date") or ""),
+                            "template_title": "",
+                            "parent_kind": "project",
+                            "parent_iid": "project",
+                            "parent_task_id": None,
+                            "workspace_id": t_all.get("workspace_id"),
+                            "task_dir": tdir_a,
+                            "folders": [str(pr_all.get("folder_path") or "")] if pr_all.get("folder_path") else [],
+                            "fields": {},
+                            "hidden": False,
+                        })
+            except Exception:
+                pass
         # Also include any non-deleted records from the enhancements table under their exact parent
         try:
             known_task_uids = {t["uid"] for t in db_tasks}
@@ -3558,6 +3741,21 @@ class DevSysAdminHubApp(tk.Tk):
             self.console_task_var.set(title)
         meta = dict(t_rec or {})
         meta["task_dir"] = str(tdir)
+        if status == "Failed" and item_type != "Issue":
+            try:
+                iss = self._auto_record_issue(
+                    "task_failed",
+                    comments or desc or f"Task '{title}' marked as Failed.",
+                    task_title=title,
+                    task_id=(int(t_rec["id"]) if isinstance(t_rec, dict) and t_rec.get("id") else None),
+                    task_dir=str(tdir),
+                    project_dir=pdir,
+                    extra={"item_type": item_type, "priority": priority},
+                )
+                if iss:
+                    meta["auto_issue"] = iss
+            except Exception:
+                pass
         return True, f"Verified & Saved {item_type} '{title}'", meta
 
     def _send_work_item_to_cline(self, item_payload: dict) -> dict:
@@ -4977,51 +5175,103 @@ class DevSysAdminHubApp(tk.Tk):
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
 
-        srv_names = [
-            str(x.get("name") or "").strip() for x in self._known_llm_servers
-            if str(x.get("name") or "").strip() and str(x.get("name") or "").strip().lower() != "custom"
+        _root_llm = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+        cur_name = str(slot.get("name") or "").strip()
+        cur_tier = str(slot.get("tier") or "Local").strip()
+        cur_prov = str(slot.get("provider") or "openai").strip().lower() or "openai"
+        cur_url = str(slot.get("base_url") or "").strip()
+        cur_mdl = str(slot.get("model") or "").strip()
+
+        # Build clean LLM Server dropdown: discovered Local/LAN servers + 4 structured setup modes (i-iv)
+        local_lan_servers = [
+            x for x in self._known_llm_servers
+            if str(x.get("name") or "").strip()
+            and str(x.get("name") or "").strip().lower() != "custom"
+            and str(x.get("tier") or "Local").strip().lower() != "cloud"
         ]
-        cur_name = str(slot.get("name") or "")
-        if cur_name and cur_name not in srv_names:
+        srv_names: list[str] = []
+        for x in local_lan_servers:
+            nm_x = str(x.get("name") or "").strip()
+            if nm_x and nm_x not in srv_names:
+                srv_names.append(nm_x)
+        if cur_name and cur_tier.lower() != "cloud" and cur_name not in srv_names:
             srv_names.insert(0, cur_name)
+        for opt in LLM_SRV_SPECIAL_OPTS:
+            if opt not in srv_names:
+                srv_names.append(opt)
+
+        init_major = _match_major_internet_provider(cur_name, cur_prov, cur_url) if cur_tier.lower() == "cloud" else ""
+        if cur_tier.lower() == "cloud":
+            init_srv_choice = LLM_SRV_OPT_MAJOR_CLOUD if init_major else LLM_SRV_OPT_MANUAL_CLOUD
+        elif is_new:
+            init_srv_choice = srv_names[0] if srv_names else LLM_SRV_OPT_DEPLOY_LOCAL
+        else:
+            init_srv_choice = cur_name or (srv_names[0] if srv_names else LLM_SRV_OPT_MANUAL_LOCAL_LAN)
+
+        srv_choice_v = tk.StringVar(value=init_srv_choice)
+        cloud_sub_v = tk.StringVar(value=(init_major or next(iter(MAJOR_INTERNET_LLM_PROVIDERS))))
         name_v = tk.StringVar(value=cur_name)
-        tier_v = tk.StringVar(value=str(slot.get("tier") or "Local"))
-        prov_v = tk.StringVar(value=str(slot.get("provider") or "openai"))
-        url_v = tk.StringVar(value=str(slot.get("base_url") or ""))
-        mdl_v = tk.StringVar(value=str(slot.get("model") or ""))
+        tier_v = tk.StringVar(value=cur_tier or "Local")
+        prov_v = tk.StringVar(value=cur_prov)
+        url_v = tk.StringVar(value=cur_url)
+        mdl_v = tk.StringVar(value=cur_mdl)
         key_v = tk.StringVar(value="")
+        local_llm_dir_v = tk.StringVar(value=str(pllm.portable_llm_dir(_root_llm)))
+        deploy_local_mode = [False]
+        deploy_busy = [False]
         st_v = tk.StringVar(
             value=(
-                "Select a discovered Server or enter a new Server / Model, then click Add LLM."
+                "Select a discovered Server, Deploy LocalLLM, Major Internet Provider, or Manual entry, then click Add LLM."
                 if is_new
                 else "Choose a Server and Model, then click Apply."
             )
         )
 
+        # Row 0: LLM Server selector (discovered Local/LAN + Deploy LocalLLM + Manual Local/LAN + Major Internet Providers + Manual Internet)
         ttk.Label(frm, text="LLM Server:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=3)
-        srv_cb = ttk.Combobox(frm, textvariable=name_v, values=srv_names, width=42)
+        srv_cb = ttk.Combobox(frm, textvariable=srv_choice_v, values=srv_names, width=44)
         srv_cb.grid(row=0, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
-        ttk.Label(frm, text="Tier / Provider:").grid(row=1, column=0, sticky="w", pady=3)
+
+        # Row 1 (contextual sub-row — only one shown at a time):
+        #   a) LocalLLM Folder + Browse + Deploy (ONLY for LocalLLM)
+        #   b) Major Provider curated sub-list (ONLY for Internet Hosted LLM Provider)
+        #   c) Server Name entry (ONLY for Manual Local/LAN or Manual Internet Provider)
+        local_dir_lbl = ttk.Label(frm, text="LocalLLM Folder:", font=("Segoe UI", 9, "bold"))
+        local_dir_row = ttk.Frame(frm)
+        local_dir_ent = ttk.Entry(local_dir_row, textvariable=local_llm_dir_v)
+        local_dir_ent.pack(side="left", fill="x", expand=True)
+
+        cloud_sub_lbl = ttk.Label(frm, text="Major Provider:", font=("Segoe UI", 9, "bold"))
+        cloud_sub_cb = ttk.Combobox(
+            frm, textvariable=cloud_sub_v, values=list(MAJOR_INTERNET_LLM_PROVIDERS.keys()),
+            state="readonly", width=42,
+        )
+
+        manual_name_lbl = ttk.Label(frm, text="Server Name:", font=("Segoe UI", 9, "bold"))
+        manual_name_ent = ttk.Entry(frm, textvariable=name_v)
+
+        ttk.Label(frm, text="Tier / Provider:").grid(row=2, column=0, sticky="w", pady=3)
         tp = ttk.Frame(frm)
-        tp.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        tp.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
         ttk.Combobox(tp, textvariable=tier_v, values=("Local", "LAN", "Cloud"), state="readonly", width=10).pack(side="left")
         ttk.Combobox(tp, textvariable=prov_v, values=("openai", "anthropic", "gemini", "ollama"), state="readonly", width=12).pack(side="left", padx=(6, 0))
-        ttk.Label(frm, text="Chat URL:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Label(frm, text="Chat URL:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", pady=3)
         chat_url_holder: list[str] = [""]
         chat_link_lbl = tk.Label(
             frm, text="Not available", bg=UI_BG, fg="#6c757d",
             font=("Segoe UI", 9), anchor="w", cursor="", padx=6, pady=2,
             highlightthickness=0, highlightbackground="#93c5fd",
         )
-        chat_link_lbl.grid(row=2, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=3)
+        chat_link_lbl.grid(row=3, column=1, columnspan=2, sticky="w", padx=(6, 0), pady=3)
         chat_link_lbl.bind("<Button-1>", lambda _e: self._open_chat_url(chat_url_holder[0]) if chat_url_holder[0] else None)
         chat_link_lbl.bind("<Enter>", lambda _e: chat_link_lbl.configure(bg="#dbeafe", fg="#1e40af") if chat_url_holder[0] else None, add="+")
         chat_link_lbl.bind("<Leave>", lambda _e: chat_link_lbl.configure(bg="#e8f0fe", fg="#1d4ed8") if chat_url_holder[0] else None, add="+")
-        ttk.Label(frm, text="API URL:").grid(row=3, column=0, sticky="w", pady=3)
-        ttk.Entry(frm, textvariable=url_v).grid(row=3, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
-        ttk.Label(frm, text="Model:", font=("Segoe UI", 9, "bold")).grid(row=4, column=0, sticky="w", pady=3)
+        ttk.Label(frm, text="API URL:").grid(row=4, column=0, sticky="w", pady=3)
+        url_ent = ttk.Entry(frm, textvariable=url_v)
+        url_ent.grid(row=4, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        ttk.Label(frm, text="Model:", font=("Segoe UI", 9, "bold")).grid(row=5, column=0, sticky="w", pady=3)
         mdl_cb = ttk.Combobox(frm, textvariable=mdl_v, width=34)
-        mdl_cb.grid(row=4, column=1, sticky="ew", padx=(6, 4), pady=3)
+        mdl_cb.grid(row=5, column=1, sticky="ew", padx=(6, 4), pady=3)
 
         def _refresh_chat_url_link(*_a, probe_bg: bool = False) -> None:
             cfg_c = {
@@ -5126,21 +5376,22 @@ class DevSysAdminHubApp(tk.Tk):
             threading.Thread(target=_w, daemon=True).start()
 
         fetch_btn = ttk.Button(frm, text="Fetch", command=_fetch, width=8)
-        fetch_btn.grid(row=4, column=2, sticky="e", pady=3)
-        ttk.Label(frm, text="API Key (opt.):").grid(row=5, column=0, sticky="w", pady=3)
-        ttk.Entry(frm, textvariable=key_v, show="*").grid(row=5, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        fetch_btn.grid(row=5, column=2, sticky="e", pady=3)
+        api_key_lbl = ttk.Label(frm, text="API Key (opt.):")
+        api_key_lbl.grid(row=6, column=0, sticky="w", pady=3)
+        key_ent = ttk.Entry(frm, textvariable=key_v, show="*")
+        key_ent.grid(row=6, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
 
-        # Row 6: Optional Advanced Tuning (defaults to Auto — non-technical users can ignore completely)
-        _root_llm = Path((self.port_dir_v.get().strip() if hasattr(self, "port_dir_v") else "") or str(IDE_ROOT))
+        # Row 7: Optional Advanced Tuning (defaults to Auto — non-technical users can ignore completely)
         _man_llm = pllm.load_manifest(_root_llm) if pllm.is_portable_llm_slot(slot, _root_llm) else {}
         _init_ctx_ov = int(_man_llm.get("ctx_override") or 0)
         _init_lm = str(_man_llm.get("load_mode") or "auto").strip().lower()
         _lm_label_map = {"auto": "Auto (Recommended)", "none": "Fast Hybrid (no-mmap)", "mmap": "Memory-Mapped (mmap)"}
         ctx_v = tk.StringVar(value=(str(_init_ctx_ov) if _init_ctx_ov > 0 else "Auto (Recommended)"))
         lm_v = tk.StringVar(value=_lm_label_map.get(_init_lm, "Auto (Recommended)"))
-        ttk.Label(frm, text="Context / Load:").grid(row=6, column=0, sticky="w", pady=3)
+        ttk.Label(frm, text="Context / Load:").grid(row=7, column=0, sticky="w", pady=3)
         adv_row = ttk.Frame(frm)
-        adv_row.grid(row=6, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+        adv_row.grid(row=7, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
         ctx_cb = ttk.Combobox(
             adv_row, textvariable=ctx_v,
             values=("Auto (Recommended)", "16384", "32768", "65536", "98304", "131072"),
@@ -5172,19 +5423,171 @@ class DevSysAdminHubApp(tk.Tk):
             allow_network=(not self._start_hidden),
         )
 
-        def _sync_adv_visibility(*_a) -> None:
+        def _apply_local_llm_folder(folder_path: str | Path) -> dict:
+            raw_p = str(folder_path or "").strip()
+            if not raw_p:
+                return {"ok": False, "detail": "No folder selected."}
+            res_ex = pllm.configure_existing_local_llm_dir(_root_llm, raw_p)
+            if res_ex.get("ok"):
+                eff_dir = str(res_ex["local_llm_dir"])
+                local_llm_dir_v.set(eff_dir)
+                port_ex = int(res_ex.get("port") or pllm.DEFAULT_PORT)
+                name_v.set(f"LocalLLM (llama-server :{port_ex})")
+                tier_v.set("Local")
+                prov_v.set("openai")
+                url_v.set(f"http://127.0.0.1:{port_ex}/v1")
+                aliases = [str(m.get("alias") or Path(str(m.get("filename") or "")).stem) for m in (res_ex.get("models") or [])]
+                if aliases:
+                    mdl_cb.configure(values=aliases)
+                    if res_ex.get("active_alias") or aliases[0]:
+                        mdl_v.set(str(res_ex.get("active_alias") or aliases[0]))
+                try:
+                    picker_frame.refresh_recommendations()
+                except Exception:
+                    pass
+                st_v.set(f"LocalLLM folder set: {eff_dir} ({len(aliases)} GGUF model(s)). Click Apply to save.")
+                _sync_adv_visibility()
+                return res_ex
+            try:
+                tgt_p = pllm.set_local_llm_dir_override(_root_llm, raw_p)
+                local_llm_dir_v.set(str(tgt_p))
+                deploy_local_mode[0] = True
+                port_d = int(pllm.load_manifest(_root_llm).get("port") or pllm.DEFAULT_PORT)
+                if not name_v.get().strip().lower().startswith("localllm"):
+                    name_v.set(f"LocalLLM (llama-server :{port_d})")
+                tier_v.set("Local")
+                prov_v.set("openai")
+                if not url_v.get().strip():
+                    url_v.set(f"http://127.0.0.1:{port_d}/v1")
+                st_v.set(f"LocalLLM target folder set to {tgt_p} (click 'Deploy LocalLLM' to install here).")
+                _sync_adv_visibility()
+                return {"ok": True, "installed": False, "local_llm_dir": str(tgt_p)}
+            except Exception as ex_d:
+                st_v.set(f"Could not set LocalLLM folder: {ex_d}")
+                return {"ok": False, "detail": str(ex_d)}
+
+        def _browse_local_llm_dir() -> None:
+            init_d = local_llm_dir_v.get().strip() or str(_root_llm)
+            picked = filedialog.askdirectory(
+                parent=self, title="Select LocalLLM Server Folder",
+                initialdir=(init_d if Path(init_d).is_dir() else str(_root_llm)),
+            )
+            if picked:
+                _apply_local_llm_folder(picked)
+
+        def _deploy_local_llm_now() -> None:
+            if deploy_busy[0] or self._start_hidden:
+                return
+            if local_llm_dir_v.get().strip():
+                try:
+                    pllm.set_local_llm_dir_override(_root_llm, local_llm_dir_v.get().strip())
+                except Exception:
+                    pass
+            deploy_busy[0] = True
+            deploy_local_btn.configure(state="disabled", text="Deploying...")
+            browse_local_btn.configure(state="disabled")
+            st_v.set(f"Deploying LocalLLM into {pllm.portable_llm_dir(_root_llm)}...")
+            try:
+                picker_frame.progress.configure(value=15)
+            except Exception:
+                pass
+
+            def _dep_worker() -> None:
+                try:
+                    pllm.install_portable_llm_bundle(
+                        _root_llm,
+                        log=lambda m: (self.after(0, lambda s=str(m): st_v.set(s[:160]) if dlg.winfo_exists() else None) if not self._closing else None),
+                    )
+                    ok_dep = pllm.llama_server_exe(_root_llm).is_file()
+                    port_d = int(pllm.load_manifest(_root_llm).get("port") or pllm.DEFAULT_PORT)
+                    def _done_d() -> None:
+                        deploy_busy[0] = False
+                        if not dlg.winfo_exists():
+                            return
+                        browse_local_btn.configure(state="normal")
+                        deploy_local_btn.configure(state="normal", text="Deploy LocalLLM")
+                        try:
+                            picker_frame.progress.configure(value=(100 if ok_dep else 0))
+                        except Exception:
+                            pass
+                        if ok_dep:
+                            local_llm_dir_v.set(str(pllm.portable_llm_dir(_root_llm)))
+                            name_v.set(f"LocalLLM (llama-server :{port_d})")
+                            tier_v.set("Local")
+                            prov_v.set("openai")
+                            url_v.set(f"http://127.0.0.1:{port_d}/v1")
+                            st_v.set("LocalLLM deployed! Pick or download a model below, then click Apply.")
+                            try:
+                                picker_frame.refresh_recommendations()
+                            except Exception:
+                                pass
+                            _sync_adv_visibility()
+                        else:
+                            st_v.set("Deployment finished but llama-server was not found.")
+                    if not self._closing:
+                        self.after(0, _done_d)
+                except Exception as ex_dep:
+                    if not self._closing:
+                        self.after(0, lambda e=ex_dep: (
+                            deploy_busy.__setitem__(0, False),
+                            browse_local_btn.configure(state="normal") if dlg.winfo_exists() else None,
+                            deploy_local_btn.configure(state="normal", text="Deploy LocalLLM") if dlg.winfo_exists() else None,
+                            st_v.set(f"LocalLLM deployment failed: {e}") if dlg.winfo_exists() else None,
+                        ))
+
+            threading.Thread(target=_dep_worker, daemon=True).start()
+
+        browse_local_btn = ttk.Button(local_dir_row, text="Browse...", command=_browse_local_llm_dir, width=10)
+        browse_local_btn.pack(side="left", padx=(6, 0))
+        deploy_local_btn = ttk.Button(local_dir_row, text="Deploy LocalLLM", command=_deploy_local_llm_now, width=16)
+
+        def _is_local_llm_selected() -> bool:
+            if deploy_local_mode[0] or srv_choice_v.get().strip() == LLM_SRV_OPT_DEPLOY_LOCAL:
+                return True
+            if srv_choice_v.get().strip() in (LLM_SRV_OPT_MANUAL_LOCAL_LAN, LLM_SRV_OPT_MAJOR_CLOUD, LLM_SRV_OPT_MANUAL_CLOUD):
+                return False
             cfg_adv = {
                 "slot": int(slot_num), "name": name_v.get().strip(),
                 "tier": tier_v.get().strip(), "provider": prov_v.get().strip().lower() or "openai",
                 "base_url": url_v.get().strip(),
             }
-            if pllm.is_portable_llm_slot(cfg_adv, _root_llm):
+            return bool(pllm.is_portable_llm_slot(cfg_adv, _root_llm))
+
+        def _sync_adv_visibility(*_a) -> None:
+            choice_now = srv_choice_v.get().strip()
+            is_local_llm = _is_local_llm_selected()
+            is_major_cloud = (choice_now == LLM_SRV_OPT_MAJOR_CLOUD)
+            is_manual_entry = choice_now in (LLM_SRV_OPT_MANUAL_LOCAL_LAN, LLM_SRV_OPT_MANUAL_CLOUD)
+            is_cloud_tier = (tier_v.get().strip().lower() == "cloud") or is_major_cloud or (choice_now == LLM_SRV_OPT_MANUAL_CLOUD)
+
+            for w_h in (local_dir_lbl, local_dir_row, cloud_sub_lbl, cloud_sub_cb, manual_name_lbl, manual_name_ent):
+                if w_h.winfo_manager():
+                    w_h.grid_forget()
+            if is_local_llm:
+                local_dir_lbl.grid(row=1, column=0, sticky="w", pady=3)
+                local_dir_row.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+                exe_ready = pllm.llama_server_exe(_root_llm).is_file()
+                if (not exe_ready) or choice_now == LLM_SRV_OPT_DEPLOY_LOCAL:
+                    if not deploy_local_btn.winfo_manager():
+                        deploy_local_btn.pack(side="left", padx=(6, 0))
+                    deploy_local_btn.configure(text=("Deploy / Update" if exe_ready else "Deploy LocalLLM"))
+                elif deploy_local_btn.winfo_manager():
+                    deploy_local_btn.pack_forget()
+            elif is_major_cloud:
+                cloud_sub_lbl.grid(row=1, column=0, sticky="w", pady=3)
+                cloud_sub_cb.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+            elif is_manual_entry:
+                manual_name_lbl.grid(row=1, column=0, sticky="w", pady=3)
+                manual_name_ent.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=3)
+
+            api_key_lbl.configure(text=("API Key (Credentials):" if is_cloud_tier else "API Key (opt.):"))
+            if is_local_llm:
                 if not lm_lbl.winfo_manager():
                     lm_lbl.pack(side="left", padx=(10, 4))
                 if not lm_cb.winfo_manager():
                     lm_cb.pack(side="left")
                 if not picker_frame.winfo_manager():
-                    picker_frame.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(6, 4))
+                    picker_frame.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(6, 4))
             else:
                 if lm_lbl.winfo_manager():
                     lm_lbl.pack_forget()
@@ -5193,24 +5596,117 @@ class DevSysAdminHubApp(tk.Tk):
                 if picker_frame.winfo_manager():
                     picker_frame.grid_forget()
 
+        def _apply_major_cloud_choice(_e=None) -> None:
+            sel_p = cloud_sub_v.get().strip()
+            if sel_p not in MAJOR_INTERNET_LLM_PROVIDERS:
+                return
+            mpv, mbu, mdef = MAJOR_INTERNET_LLM_PROVIDERS[sel_p]
+            deploy_local_mode[0] = False
+            name_v.set(sel_p)
+            tier_v.set("Cloud")
+            prov_v.set(mpv)
+            url_v.set(mbu)
+            mdl_v.set(mdef)
+            _sync_adv_visibility()
+            _sync_model_lock()
+            has_k = bool(bk.get_llm_slot_api_key(int(slot_num), mpv, vault_path=self._vault_path, server_name=sel_p))
+            st_v.set(
+                f"{sel_p} selected — API key already stored in DPAPI vault (leave blank to keep)."
+                if has_k
+                else f"{sel_p} selected — enter your API key (DPAPI encrypted), then click {'Add LLM' if is_new else 'Apply'}."
+            )
+
         def _pick(_e=None) -> None:
-            srv = next((x for x in self._known_llm_servers if str(x.get("name") or "").strip().lower() == name_v.get().strip().lower()), None)
+            sel = srv_choice_v.get().strip()
+            if sel == LLM_SRV_OPT_DEPLOY_LOCAL:
+                deploy_local_mode[0] = True
+                port_d = int(pllm.load_manifest(_root_llm).get("port") or pllm.DEFAULT_PORT)
+                local_llm_dir_v.set(str(pllm.portable_llm_dir(_root_llm)))
+                name_v.set(f"LocalLLM (llama-server :{port_d})")
+                tier_v.set("Local")
+                prov_v.set("openai")
+                url_v.set(f"http://127.0.0.1:{port_d}/v1")
+                _sync_adv_visibility()
+                _sync_model_lock()
+                st_v.set(
+                    "LocalLLM installed — browse folder, click 'Deploy / Update', or pick a model below."
+                    if pllm.llama_server_exe(_root_llm).is_file()
+                    else "Choose a LocalLLM Folder and click 'Deploy LocalLLM' to install llama-server."
+                )
+                return
+            if sel == LLM_SRV_OPT_MANUAL_LOCAL_LAN:
+                deploy_local_mode[0] = False
+                if name_v.get().strip() in LLM_SRV_SPECIAL_OPTS or name_v.get().strip().lower().startswith("localllm"):
+                    name_v.set("")
+                if tier_v.get().strip().lower() == "cloud":
+                    tier_v.set("Local")
+                if prov_v.get().strip().lower() not in ("openai", "ollama"):
+                    prov_v.set("openai")
+                if url_v.get().strip().startswith("https://api.") or not url_v.get().strip():
+                    url_v.set("http://127.0.0.1:1234/v1")
+                _sync_adv_visibility()
+                _sync_model_lock()
+                st_v.set("Enter Server Name, API URL (localhost or LAN IP), and Model (or click Fetch).")
+                return
+            if sel == LLM_SRV_OPT_MAJOR_CLOUD:
+                deploy_local_mode[0] = False
+                _apply_major_cloud_choice()
+                return
+            if sel == LLM_SRV_OPT_MANUAL_CLOUD:
+                deploy_local_mode[0] = False
+                if name_v.get().strip() in LLM_SRV_SPECIAL_OPTS or name_v.get().strip() in MAJOR_INTERNET_LLM_PROVIDERS:
+                    name_v.set("")
+                tier_v.set("Cloud")
+                if prov_v.get().strip().lower() not in ("openai", "anthropic", "gemini", "ollama"):
+                    prov_v.set("openai")
+                if bk.is_localhost_url(url_v.get().strip()):
+                    url_v.set("")
+                _sync_adv_visibility()
+                _sync_model_lock()
+                st_v.set("Enter custom Internet LLM Provider name, API URL, Model ID, and API Key credentials (DPAPI).")
+                return
+            deploy_local_mode[0] = False
+            name_v.set(sel)
+            srv = next((x for x in self._known_llm_servers if str(x.get("name") or "").strip().lower() == sel.lower()), None)
             if srv:
                 tier_v.set(str(srv.get("tier") or tier_v.get()))
                 prov_v.set(str(srv.get("provider") or "openai"))
                 url_v.set(str(srv.get("base_url") or ""))
                 if srv.get("model"):
                     mdl_v.set(str(srv.get("model")))
+                if pllm.is_portable_llm_slot(srv, _root_llm):
+                    local_llm_dir_v.set(str(pllm.portable_llm_dir(_root_llm)))
                 _sync_adv_visibility()
                 if _sync_model_lock():
                     _fetch()
+            else:
+                _sync_adv_visibility()
+                _sync_model_lock()
+
+        def _on_url_changed(*_a) -> None:
+            if srv_choice_v.get().strip() == LLM_SRV_OPT_MANUAL_LOCAL_LAN:
+                u_now = url_v.get().strip()
+                if u_now.lower().startswith(("http://", "https://")):
+                    if bk.is_localhost_url(u_now) and tier_v.get().strip() != "Local":
+                        tier_v.set("Local")
+                    elif (not bk.is_localhost_url(u_now)) and tier_v.get().strip() == "Local":
+                        tier_v.set("LAN")
+            _sync_model_lock()
+            _sync_adv_visibility()
+
+        def _on_srv_choice_typed(*_a) -> None:
+            sv = srv_choice_v.get().strip()
+            if sv and sv not in LLM_SRV_SPECIAL_OPTS and sv != name_v.get().strip():
+                name_v.set(sv)
 
         srv_cb.bind("<<ComboboxSelected>>", _pick)
+        cloud_sub_cb.bind("<<ComboboxSelected>>", _apply_major_cloud_choice)
+        srv_choice_v.trace_add("write", _on_srv_choice_typed)
         name_v.trace_add("write", lambda *_a: (_refresh_chat_url_link(probe_bg=False), _sync_adv_visibility()))
         prov_v.trace_add("write", lambda *_a: _refresh_chat_url_link(probe_bg=False))
         tier_v.trace_add("write", lambda *_a: (_sync_model_lock(), _sync_adv_visibility()))
-        url_v.trace_add("write", lambda *_a: (_sync_model_lock(), _sync_adv_visibility()))
-        ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 4))
+        url_v.trace_add("write", _on_url_changed)
+        ttk.Label(frm, textvariable=st_v, foreground="#495057", font=("Segoe UI", 8)).grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 4))
 
         def _apply() -> None:
             if is_new:
@@ -5221,25 +5717,54 @@ class DevSysAdminHubApp(tk.Tk):
                 if snum_i not in listed_ids and len(listed_ids) >= self.MAX_LISTED_LLMS:
                     st_v.set(f"Maximum of {self.MAX_LISTED_LLMS} LLM Servers / Models are already listed.")
                     return
+            eff_name = name_v.get().strip()
+            if not eff_name or eff_name in LLM_SRV_SPECIAL_OPTS:
+                if srv_choice_v.get().strip() == LLM_SRV_OPT_MAJOR_CLOUD:
+                    eff_name = cloud_sub_v.get().strip()
+                elif _is_local_llm_selected():
+                    eff_name = f"LocalLLM (llama-server :{int(pllm.load_manifest(_root_llm).get('port') or pllm.DEFAULT_PORT)})"
+                else:
+                    eff_name = f"LLM {snum_i}"
+            if _is_local_llm_selected() and local_llm_dir_v.get().strip():
+                typed_dir = local_llm_dir_v.get().strip()
+                if typed_dir != str(pllm.portable_llm_dir(_root_llm)) and Path(typed_dir).expanduser().is_dir():
+                    _apply_local_llm_folder(typed_dir)
             bk.invalidate_slot_inference_cache(int(slot_num))
             self._apply_console_llm_change(
-                slot_num, name_v.get(), tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get(),
+                slot_num, eff_name, tier_v.get(), prov_v.get(), url_v.get(), mdl_v.get(), key_v.get(),
                 ctx_choice=ctx_v.get(), load_mode_choice=lm_v.get(),
                 allowed_lan_running=(lan_running_holder[0] if lan_running_holder[0] else None),
             )
             self._close_console_inline_panel()
 
         bf = ttk.Frame(frm)
-        bf.grid(row=9, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        bf.grid(row=10, column=0, columnspan=3, sticky="e", pady=(8, 0))
         ttk.Button(bf, text=("Add LLM" if is_new else "Apply"), command=_apply, width=10).pack(side="left", padx=(0, 6))
         ttk.Button(bf, text="Cancel", command=self._close_console_inline_panel, width=10).pack(side="left")
         dlg._is_new = is_new  # type: ignore[attr-defined]
         dlg._slot_num = snum_i  # type: ignore[attr-defined]
+        dlg._srv_cb = srv_cb  # type: ignore[attr-defined]
+        dlg._srv_choice_v = srv_choice_v  # type: ignore[attr-defined]
+        dlg._srv_pick_fn = _pick  # type: ignore[attr-defined]
+        dlg._cloud_sub_lbl = cloud_sub_lbl  # type: ignore[attr-defined]
+        dlg._cloud_sub_cb = cloud_sub_cb  # type: ignore[attr-defined]
+        dlg._cloud_sub_v = cloud_sub_v  # type: ignore[attr-defined]
+        dlg._cloud_pick_fn = _apply_major_cloud_choice  # type: ignore[attr-defined]
+        dlg._local_dir_lbl = local_dir_lbl  # type: ignore[attr-defined]
+        dlg._local_dir_row = local_dir_row  # type: ignore[attr-defined]
+        dlg._local_llm_dir_v = local_llm_dir_v  # type: ignore[attr-defined]
+        dlg._apply_local_llm_folder_fn = _apply_local_llm_folder  # type: ignore[attr-defined]
+        dlg._browse_local_btn = browse_local_btn  # type: ignore[attr-defined]
+        dlg._deploy_local_btn = deploy_local_btn  # type: ignore[attr-defined]
+        dlg._manual_name_lbl = manual_name_lbl  # type: ignore[attr-defined]
+        dlg._manual_name_ent = manual_name_ent  # type: ignore[attr-defined]
+        dlg._api_key_lbl = api_key_lbl  # type: ignore[attr-defined]
         dlg._name_v = name_v  # type: ignore[attr-defined]
         dlg._tier_v = tier_v  # type: ignore[attr-defined]
         dlg._prov_v = prov_v  # type: ignore[attr-defined]
         dlg._url_v = url_v  # type: ignore[attr-defined]
         dlg._mdl_v = mdl_v  # type: ignore[attr-defined]
+        dlg._key_v = key_v  # type: ignore[attr-defined]
         dlg._apply_fn = _apply  # type: ignore[attr-defined]
         dlg._chat_link_lbl = chat_link_lbl  # type: ignore[attr-defined]
         dlg._chat_url_holder = chat_url_holder  # type: ignore[attr-defined]
@@ -5874,13 +6399,19 @@ class DevSysAdminHubApp(tk.Tk):
             bk.save_last_project(info["project_dir"])
         return info
 
-    def open_project_dir(self, project_dir: str, prompt_init: bool = True) -> dict | None:
-        """Open a Project root folder containing Project.md (resolving subfolders up to Project.md)."""
+    def open_project_dir(self, project_dir: str, prompt_init: bool = True, *, exact_dir: bool = False) -> dict | None:
+        """Open a Project root folder containing Project.md (resolving subfolders up to Project.md unless exact_dir=True)."""
         if self._chat_proc and self._chat_proc.poll() is None:
             return None
-        res_root = bk.resolve_project_root(project_dir)
-        if res_root.get("found"):
-            project_dir = str(res_root["root"])
+        if not exact_dir:
+            res_root = bk.resolve_project_root(project_dir)
+            if res_root.get("found"):
+                project_dir = str(res_root["root"])
+        if not self._start_hidden and project_dir and Path(project_dir).is_dir():
+            try:
+                os.chdir(str(Path(project_dir).resolve()))
+            except OSError:
+                pass
         info = bk.load_project(project_dir)
         if not info["exists"]:
             if prompt_init:
@@ -8659,6 +9190,7 @@ class DevSysAdminHubApp(tk.Tk):
                         self.activity_var.set(f"Ready \u00b7 {ms_sc / 1000:.1f}s \u00b7 LLM {snum_sc} ({mdl_sc})")
                     else:
                         self.activity_var.set(f"Chat UI error: {str(reply_sc)[:160]}")
+                        self._auto_record_issue("chat_ui_error", str(reply_sc), extra={"slot": snum_sc, "model": mdl_sc})
                     self._update_send_state(set_activity=False)
                 elif kind == "chat_err":
                     self._append_chat("Error:", "err", payload)
@@ -8668,6 +9200,7 @@ class DevSysAdminHubApp(tk.Tk):
                             context={"failed_slot": self._llm_in_use_slot, "agent": self.agent_var.get()},
                             log_dir=self._log_dir,
                         )
+                    self._auto_record_issue("console_chat_error", str(payload), extra={"failed_slot": self._llm_in_use_slot, "agent": self.agent_var.get()})
                     self.activity_var.set("Error - Running LLM health check & auto-diagnosis...")
                     self._trigger_post_error_health_and_diagnosis(str(payload), self._llm_in_use_slot)
                 elif kind == "diag_health":
@@ -8878,6 +9411,7 @@ class DevSysAdminHubApp(tk.Tk):
                             if code == "error":
                                 short_err = str(msg or "Unknown error").replace("\n", " ").strip()[:240]
                                 self._llm_slot_states[int(snum_s)] = ("red", f"Offline: {short_err}")
+                                self._auto_record_issue("local_llm_startup_error", short_err, extra={"slot": int(snum_s)})
                             self._refresh_context_strip()
                             self._style_llm_toggle(int(snum_s))
                             self._log_llm_statuses(f"portable_llm_startup_{code}")
@@ -8935,6 +9469,7 @@ class DevSysAdminHubApp(tk.Tk):
                         short_err = str(msg_t or "Unknown error").replace("\n", " ").strip()[:240]
                         self._llm_slot_states[int(snum_t)] = ("red", f"Offline: {short_err}")
                         final_msg = f"LocalLLM error: {short_err}"
+                        self._auto_record_issue("local_llm_toggle_error", short_err, extra={"slot": int(snum_t), "action": action_t})
                         self._refresh_context_strip()
                         self._refresh_llm_dropdown()
                         self._style_llm_toggle(int(snum_t))
@@ -8995,13 +9530,20 @@ class DevSysAdminHubApp(tk.Tk):
                             pass
                     if (not rec.get("ok")) and (not self._start_hidden or self._log_dir is not None):
                         req_m = rec.get("request") if isinstance(rec.get("request"), dict) else {}
-                        self._audit_event("llm", "auto_route_failure", "error", {
+                        ar_det = {
                             "slot": rec.get("slot"), "name": rec.get("name"), "model": rec.get("model"),
                             "status": rec.get("status"), "reason": str(rec.get("reason") or "")[:240],
                             "error": str(rec.get("error_body") or "")[:320],
                             "ctx_len": int(req_m.get("est_tokens") or 0),
                             "elapsed_ms": int(rec.get("elapsed_ms") or 0),
-                        })
+                        }
+                        self._audit_event("llm", "auto_route_failure", "error", ar_det)
+                        ar_err_s = ar_det["error"] or f"HTTP {ar_det['status']}"
+                        self._auto_record_issue(
+                            "auto_route_failure",
+                            f"{ar_det['reason'] or 'LLM request failed'} ({ar_err_s})",
+                            extra=ar_det,
+                        )
                 elif kind == "auto_route_hit":
                     info = payload if isinstance(payload, dict) else {}
                     snum = int(info.get("slot") or 0)
@@ -9035,6 +9577,7 @@ def main() -> None:
     atexit.register(_hp.cleanup_temp_artifacts)
     parser = argparse.ArgumentParser(description="AI Primer Agent")
     parser.add_argument("--topic", default="", help="Initial platform/topic")
+    parser.add_argument("--work-dir", default="", help="Override initial working / active project folder")
     parser.add_argument("--setup", action="store_true", help="Open the built-in First-Run Setup Wizard")
     parser.add_argument("--skip-setup", action="store_true", help="Skip automatic first-run setup check")
     parser.add_argument("--post-upgrade", action="store_true", help="Refresh bundled support files after self-upgrade")
@@ -9042,10 +9585,26 @@ def main() -> None:
     parser.add_argument("--smoke-out", default="", help="Optional output file path for --smoke-test status")
     args, _unknown = parser.parse_known_args()
 
+    # When launched via a Windows .lnk shortcut, make the folder storing the shortcut the working folder (process CWD + Active Project)
+    launch_work_dir = ""
+    if str(args.work_dir or "").strip():
+        _wd_p = Path(str(args.work_dir).strip()).expanduser()
+        if _wd_p.is_dir():
+            launch_work_dir = str(_wd_p.resolve())
+    if not launch_work_dir:
+        _sc_dir = _hp.get_launch_shortcut_dir()
+        if _sc_dir is not None and _sc_dir.is_dir():
+            launch_work_dir = str(_sc_dir.resolve())
+    if launch_work_dir:
+        try:
+            os.chdir(launch_work_dir)
+        except OSError:
+            pass
+
     upgraded_banner = ""
     if args.post_upgrade and not args.smoke_test:
         try:
-            app_upd.run_post_upgrade_refresh(IDE_ROOT)
+            app_upd.run_post_upgrade_refresh(_hp.get_install_root())
             upgraded_banner = f"Upgraded to AI Primer Agent v{app_upd.APP_VERSION} successfully."
         except Exception:
             pass
@@ -9064,18 +9623,28 @@ def main() -> None:
                 raise SystemExit(rc)
 
     if args.smoke_test:
-        app = DevSysAdminHubApp(initial_topic=args.topic or "IT Services", explicit_topic=bool(args.topic), start_hidden=True)
+        app = DevSysAdminHubApp(
+            initial_topic=args.topic or "IT Services",
+            explicit_topic=bool(args.topic),
+            start_hidden=True,
+            initial_work_dir=launch_work_dir,
+        )
         try:
             app.update_idletasks()
             tpl_ok = (bk.proj.TEMPLATES_ROOT / "_Common").is_dir()
             hw_sm = pllm.detect_host_hardware(IDE_ROOT)
             lexe = pllm.llama_server_exe(IDE_ROOT)
             lflags = pllm._detect_llama_server_flags(lexe) if lexe.is_file() else set()
+            sc_part = (
+                f" install_root={_hp.get_install_root()} work_dir={app.topic_dir_var.get()} cwd={os.getcwd()}"
+                f" db={_hp.get_default_db_path()} cline_data={_hp.get_portable_cline_data_dir()}"
+                f" local_llm={pllm.portable_llm_dir(IDE_ROOT)}"
+            ) if launch_work_dir else ""
             info = (
                 f"SMOKE_OK frozen={_hp.is_frozen()} app_root={IDE_ROOT} "
                 f"tab_bar=False templates_ok={tpl_ok} sw_items={len(inst.CATALOG)} "
                 f"gpus={len(hw_sm.get('gpus') or [])} primary_gpu={hw_sm.get('gpu_name', 'CPU')}({hw_sm.get('vram_total_gb', 0)}GB) "
-                f"llama_flags={len(lflags)}"
+                f"llama_flags={len(lflags)}{sc_part}"
             )
             if args.smoke_out:
                 Path(args.smoke_out).write_text(info + "\n", encoding="utf-8")
@@ -9091,7 +9660,11 @@ def main() -> None:
                     pass
         return
     explicit = bool(args.topic)
-    app = DevSysAdminHubApp(initial_topic=args.topic or "IT Services", explicit_topic=explicit)
+    app = DevSysAdminHubApp(
+        initial_topic=args.topic or "IT Services",
+        explicit_topic=explicit,
+        initial_work_dir=launch_work_dir,
+    )
     if upgraded_banner:
         app.help_var.set(upgraded_banner)
         if hasattr(app, "activity_var"):

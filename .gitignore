@@ -19,6 +19,7 @@ Releases/
 *.msi
 *.7z
 *.zip
+*.lnk
 *.gguf
 *.gguf.part
 

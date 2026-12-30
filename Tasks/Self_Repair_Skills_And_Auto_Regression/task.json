@@ -1,0 +1,12 @@
+{
+  "title": "Self-Diagnosis, Permission-Gated Self-Repair & Auto-Regression Pack Expansion",
+  "item_type": "Enhancement Request",
+  "priority": "High",
+  "status": "Closed",
+  "created_date": "2026-12-30",
+  "actual_date": "2026-12-30",
+  "project_name": "AI Primer Agent",
+  "project_type": "Software Application",
+  "app_area": "Self-Repair & Regression Packs",
+  "summary": "Add self-repair-ops skill, portable self-repair MCP server (read-only autoApprove, admin-gated fixes & rebuild), dynamic Diagnose & Repair button, and automatic regression test pack updates for fixed errors."
+}

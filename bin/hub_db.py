@@ -825,7 +825,7 @@ def upsert_task(
     today = _dt.date.today().isoformat()
     eff_parent_tid = int(parent_task_id) if parent_task_id not in (None, "", 0, "0") else None
     norm_type = str(item_type or "").strip()
-    if norm_type not in ("Task", "Error Report", "Enhancement Request"):
+    if norm_type not in ("Task", "Issue", "Error Report", "Enhancement Request"):
         norm_type = ""
     norm_prio = str(priority or "").strip()
     if norm_prio not in ("High", "Medium", "Low"):
@@ -2332,6 +2332,7 @@ def export_work_item_for_cline(
         "fields": fields,
         "folders": folders,
         "suggested_files": suggested,
+        "task_dir": str(item.get("task_dir") or out_root),
     }
     json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -2363,20 +2364,41 @@ def export_work_item_for_cline(
         "",
         check_test or "(Implicit in task wording — derive and execute concrete Check / Test verification criteria directly from the Request Details above.)",
     ])
-    lines.extend([
-        "",
-        "## Instructions for Cline (Plan Mode)",
-        f"1. Inspect the relevant workspace files for this **{item_type}** (`{title}`).",
-        "2. Do NOT modify files yet while in **Plan** mode — present a clear, actionable root-cause / implementation plan.",
-        "3. Include verification & automated test updates (e.g. `bin/test_dev_hub.py` and `bin/hub_regression_runner.py` where applicable).",
-        "4. Wait for user confirmation to switch to **Act** mode and execute.",
-        "",
-    ])
+    is_self_repair = item_type in ("Issue", "Error Report")
+    if is_self_repair:
+        lines.extend([
+            "",
+            "## Instructions for Cline (Self-Diagnosis & Permission-Gated Self-Repair — Plan Mode)",
+            "Follow the bundled `self-repair-ops` skill and `self-repair` MCP tools:",
+            f"1. **Diagnose (Read-Only):** Call `self_repair_inspect_issue` on `{payload['task_dir']}` and `self_repair_diagnose_environment` to correlate logs, stack traces, and source/config state.",
+            "2. **Propose Remedial Plan (DO NOT edit yet in Plan Mode):** Present exact root cause, remedial actions (including source code changes if editable, or runtime/config fixes + upstream patch brief if frozen), and a proposed declarative regression test case.",
+            "3. **Wait for System Administrator Approval:** Do NOT modify files, test packs, or rebuild until the System Administrator approves switching to **Act** mode.",
+            "4. **Auto-Update Internal Regression Test Pack (Act Mode):** After implementing the approved fix, call `self_repair_add_regression_case` (and add unit assertions in `bin/test_dev_hub.py` when Python source changed) so this fixed error is permanently guarded.",
+            "5. **Verify & Close (Act Mode):** Run `self_repair_run_tests` to confirm 0 failures, close the Issue via `self_repair_resolve_issue`, and ask if the Admin wants `self_repair_rebuild_exe` (in source workspaces).",
+            "",
+        ])
+        prompt = (
+            f'Please follow the self-repair-ops skill in Plan mode for this {item_type} ("{title}"): '
+            f'read "{md_path}" and "{json_path}", call self_repair_inspect_issue on "{payload["task_dir"]}" '
+            "and self_repair_diagnose_environment, identify the root cause, propose remedial actions "
+            "(including code changes and a new regression test case for the internal test pack), "
+            "and wait for System Administrator approval before switching to Act mode."
+        )
+    else:
+        lines.extend([
+            "",
+            "## Instructions for Cline (Plan Mode)",
+            f"1. Inspect the relevant workspace files for this **{item_type}** (`{title}`).",
+            "2. Do NOT modify files yet while in **Plan** mode — present a clear, actionable root-cause / implementation plan.",
+            "3. Include verification & automated test updates (e.g. `bin/test_dev_hub.py` and `bin/hub_regression_runner.py` where applicable).",
+            "4. Wait for user confirmation to switch to **Act** mode and execute.",
+            "",
+        ])
+        prompt = (
+            f'Please read "{md_path}" and "{json_path}" for this {item_type} ("{title}"), '
+            "inspect the relevant project files, and present a clear implementation and verification plan in Plan mode."
+        )
     md_path.write_text("\n".join(lines), encoding="utf-8")
-    prompt = (
-        f'Please read "{md_path}" and "{json_path}" for this {item_type} ("{title}"), '
-        "inspect the relevant project files, and present a clear implementation and verification plan in Plan mode."
-    )
     return {
         "md_path": str(md_path),
         "json_path": str(json_path),

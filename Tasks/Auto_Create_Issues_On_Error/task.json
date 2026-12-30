@@ -1,0 +1,16 @@
+{
+  "title": "Auto-Create Issues on Errors and Failed Tasks with SysAdmin Aggregation",
+  "item_type": "Enhancement",
+  "status": "Completed",
+  "created_at": "2026-12-30",
+  "closed_at": "2026-12-30",
+  "spec_refs": ["SPEC-66"],
+  "files_changed": [
+    "bin/hub_backend.py",
+    "bin/dev_hub.py",
+    "bin/hub_console_setup_ui.py",
+    "bin/test_dev_hub.py",
+    "Specifications.md",
+    "Testing.md"
+  ]
+}

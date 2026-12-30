@@ -25,6 +25,7 @@ on macOS; ~/.local/share/applications/ai-primer-agent.desktop on Linux).
 Workspace Layout & Useful Scripts
 ---------------------------------
 - AI_Primer_Agent.exe            : Single portable executable (built-in setup)
+- AI_Primer_Agent.lnk            : Copyable shortcut — copy into any project folder to launch in that folder
 - QUICKSTART.txt / README.md     : Quick start guide & full project overview
 - Scripts\                       : Workspace PowerShell & batch helpers
     Scripts\build_exe.ps1        : Rebuild AI_Primer_Agent.exe into root
