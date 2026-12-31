@@ -1,0 +1,15 @@
+{
+  "title": "Fix UI Freeze on LLM 2 Timeout Modal, Scaled LAN Prefill Budget & LocalLLM Thinking Cap",
+  "item_type": "Issue",
+  "priority": "High",
+  "status": "Closed",
+  "created_date": "2026-12-30",
+  "actual_date": "2026-12-30",
+  "project_name": "AI Primer Agent",
+  "project_type": "Software Application",
+  "app_area": "Auto-Router & UI Modals",
+  "regression_case_ids": [
+    "reg_fix_modal_switch_dialog_no_freeze",
+    "reg_fix_lan_prefill_wait_budget_and_think_cap"
+  ]
+}

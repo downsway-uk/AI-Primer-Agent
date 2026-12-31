@@ -370,14 +370,15 @@ if ($prev_root -ine $suite_root) {
             }) -Force
         }
 
-        $ws_py = Join-Path $cline_dir "hub_web_search.py"
+        $mcp_py = Join-Path $suite_root "bin\mcp.py"
+        if (-not (Test-Path -LiteralPath $mcp_py)) { $mcp_py = Join-Path $cline_dir "mcp.py" }
         $py_cmd = $py_exe
         if (-not (Test-Path -LiteralPath $py_cmd)) { $py_cmd = Join-Path $sw_root "Python\python.exe" }
         if (-not (Test-Path -LiteralPath $py_cmd)) { $py_cmd = Join-Path $suite_root "Python\python.exe" }
-        if ((Test-Path -LiteralPath $ws_py) -and (Test-Path -LiteralPath $py_cmd)) {
+        if ((Test-Path -LiteralPath $mcp_py) -and (Test-Path -LiteralPath $py_cmd)) {
             $doc.mcpServers | Add-Member -NotePropertyName "web-search" -NotePropertyValue ([PSCustomObject]@{
                 command     = $py_cmd
-                args        = @($ws_py, "--mcp")
+                args        = @($mcp_py, "--mode", "web")
                 disabled    = $true
                 autoApprove = @("web_search", "fetch_url")
             }) -Force
@@ -530,7 +531,7 @@ if (($missing_ids.Count -gt 0) -and (-not $SkipMissingInstall)) {
 import sys
 from pathlib import Path
 sys.path.insert(0, r'$root_dir\bin')
-import hub_installer as inst
+import workspace as inst
 
 stage = Path(r'$stage_dir')
 wanted = set('$id_csv'.split(','))
@@ -546,18 +547,16 @@ for item in inst.CATALOG:
     }
 }
 
-Write-Host "[*] Staging self-contained empty Data\hub.db, Templates, Cline\hub_web_search.py & marker..." -ForegroundColor Cyan
+Write-Host "[*] Staging self-contained empty Data\hub.db, Templates, bin\mcp.py & marker..." -ForegroundColor Cyan
 [System.IO.File]::WriteAllText((Join-Path $stage_dir ".portable_install"), "self-contained-setup", $utf8_nobom)
 
-$ws_src = Join-Path $root_dir "bin\hub_web_search.py"
-$docs_src = Join-Path $root_dir "bin\hub_docs_mcp.py"
-$cline_st = Join-Path $stage_dir "Software\Cline"
-New-Item -ItemType Directory -Path $cline_st -Force | Out-Null
-if (Test-Path -LiteralPath $ws_src) {
-    Copy-Item -LiteralPath $ws_src -Destination (Join-Path $cline_st "hub_web_search.py") -Force
-}
-if (Test-Path -LiteralPath $docs_src) {
-    Copy-Item -LiteralPath $docs_src -Destination (Join-Path $cline_st "hub_docs_mcp.py") -Force
+$stage_bin = Join-Path $stage_dir "bin"
+New-Item -ItemType Directory -Path $stage_bin -Force | Out-Null
+foreach ($mf in @("mcp.py", "storage.py", "models.py", "gemini_relay_node.cjs")) {
+    $msrc = Join-Path $root_dir "bin\$mf"
+    if (Test-Path -LiteralPath $msrc) {
+        Copy-Item -LiteralPath $msrc -Destination (Join-Path $stage_bin $mf) -Force
+    }
 }
 
 $tpl_src = Join-Path $root_dir "Templates"
@@ -572,8 +571,8 @@ $seed_py = @"
 import sqlite3, sys
 from pathlib import Path
 sys.path.insert(0, r'$root_dir\bin')
-import hub_db as hdb
-import hub_db_v3 as v3
+import storage as hdb
+import storage as v3
 
 dbp = Path(r'$stage_db')
 hdb.init_db(db_path=dbp)

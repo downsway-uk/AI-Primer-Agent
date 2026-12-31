@@ -26,7 +26,7 @@ $root_dir = if ((Split-Path -Leaf $PSScriptRoot) -ieq "Scripts") {
     $PSScriptRoot
 }
 
-$hub_py     = Join-Path $root_dir "bin\dev_hub.py"
+$hub_py     = Join-Path $root_dir "bin\app.py"
 $run_ps1    = Join-Path $root_dir "SysAdmin\bin\sysadmin-run.ps1"
 $backend_py = Join-Path $root_dir "SysAdmin\bin\sysadmin_backend.py"
 

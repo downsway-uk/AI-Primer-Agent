@@ -1,0 +1,15 @@
+{
+  "title": "DB Schema Integrity, Audit Provenance, Show/Hide Removed, Delete Forever & Unified Hybrid New Task Form",
+  "item_type": "Enhancement Request",
+  "priority": "High",
+  "status": "Closed",
+  "created_date": "2026-12-31",
+  "actual_date": "2026-12-31",
+  "project_name": "AI Primer Agent",
+  "project_type": "Software Application",
+  "app_area": "Database & Project Explorer",
+  "regression_case_ids": [
+    "reg_fix_db_schema_unique_audit_and_deleted_status",
+    "reg_fix_hybrid_new_task_and_show_removed"
+  ]
+}

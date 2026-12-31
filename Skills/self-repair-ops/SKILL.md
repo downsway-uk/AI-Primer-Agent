@@ -31,8 +31,8 @@ Use this skill whenever investigating an **Issue**, **Error Report**, crash, fai
 2. **STOP and wait** for explicit System Administrator approval to switch to **Act** mode.
 
 ### Stage 3 — Implement Approved Repair (Act Mode Only)
-1. Apply clean, minimal, surgical edits (or approved configuration/runtime repair steps).
-2. If editing `.ps1` files, validate PowerShell 5.1 AST syntax; if editing `.py` files, verify clean AST compilation.
+1. Apply clean, minimal, surgical edits (or approved configuration/runtime repair steps) strictly conforming to `.clinerules` and the `python-pro` skill (pure/I-O separation, ≤40-line flat functions, specific exceptions, `logging`, zero dead code, and behavior-focused tests without private `_attr` coupling).
+2. If editing `.ps1` files, validate PowerShell 5.1 AST syntax; if editing `.py` files, validate with `ruff`, `mypy` (on typed modules), and clean AST compilation.
 
 ### Stage 4 — Automatically Update Internal Test Packs
 1. Call `self_repair_add_regression_case` with a unique `case_id` (e.g., `reg_fix_<slug>`), linked `issue_id`, `kind`, `title`, and `spec`.

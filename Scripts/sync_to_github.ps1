@@ -42,7 +42,7 @@ $py_code = @"
 import json, sys
 from pathlib import Path
 sys.path.insert(0, r'$src_root\bin')
-import hub_github as gh
+import workspace as gh
 
 res = gh.sync_workspace_to_github_folder(
     r'$src_root',

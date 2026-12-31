@@ -1,13 +1,12 @@
 # Project: AI Primer Agent
 
-- **Project Type:** Python
+- **Project Type:** Software Application
 - **Sub-Category / Template:** Application Development — Application Project
-- **Workspace:** chris-tyler-pc (`chris-tyler-pc`, OS: Windows)
+- **Workspace:** chris-tyler-pc (`chris-tyler-pc`, OS: Windows 11)
 - **Safety Mode:** `guarded_write`
 
 ## Folders
 1. `C:\Development\AI\AI Agents\AI Primer Agent`
-2. `C:\Development\GitHub\AI-Primer-Agent`
 
 ## Structured Requirements
 - **Software / Tools Used:** Python 3 (Built-in Portable — Thonny)

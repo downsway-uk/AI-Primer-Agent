@@ -20,7 +20,7 @@ from typing import Callable
 
 IS_WINDOWS = platform.system() == "Windows"
 try:
-    import hub_paths as _sb_hp
+    import storage as _sb_hp
 except Exception:
     _sb_hp = None
 if getattr(sys, "frozen", False):

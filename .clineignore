@@ -43,6 +43,13 @@ __pycache__/
 # Detected pre-existing non-code / reference / build artifacts
 .suite_root.txt
 AI_Primer_Agent.exe
+AI_Primer_Agent.lnk
 Issues.txt
+Issues2.txt
+Issues3.txt
+Issues4.txt
+Issues5.txt
+Issues6.txt
+project_brief.md
 QUICKSTART.txt
 # HUB:AUTO_IGNORE:END

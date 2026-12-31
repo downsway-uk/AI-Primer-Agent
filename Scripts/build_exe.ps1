@@ -73,10 +73,19 @@ Write-Host "[*] Output    : $out_dir" -ForegroundColor Cyan
 Write-Host "[*] Python    : $host_py" -ForegroundColor Cyan
 
 if (-not $SkipSuite) {
-    $suite_py = Join-Path $root_dir "bin\test_dev_hub.py"
+    $tests_dir_gate = Join-Path $root_dir "tests"
+    $suite_py = Join-Path $tests_dir_gate "test_dev_hub.py"
+
+    Write-Host "[*] Running ruff + mypy + pytest gate on typed domain modules..." -ForegroundColor Cyan
+    & $host_py -m ruff check (Join-Path $root_dir "bin\models.py") (Join-Path $tests_dir_gate "test_storage.py") (Join-Path $tests_dir_gate "test_mcp.py")
+    if ($LASTEXITCODE -ne 0) { throw "Ruff lint gate failed (exit $LASTEXITCODE). Aborting EXE build." }
+    & $host_py -m mypy
+    if ($LASTEXITCODE -ne 0) { throw "Mypy type-check gate failed (exit $LASTEXITCODE). Aborting EXE build." }
+    & $host_py -m pytest (Join-Path $tests_dir_gate "test_storage.py") (Join-Path $tests_dir_gate "test_mcp.py")
+    if ($LASTEXITCODE -ne 0) { throw "Pytest unit gate failed (exit $LASTEXITCODE). Aborting EXE build." }
 
     if (Test-Path -LiteralPath $suite_py) {
-        Write-Host "[*] Running mandatory pre-release test gate (bin\test_dev_hub.py --offline-only)..." -ForegroundColor Cyan
+        Write-Host "[*] Running mandatory pre-release test gate (tests\test_dev_hub.py --offline-only)..." -ForegroundColor Cyan
         & $host_py -u $suite_py --offline-only
 
         if ($LASTEXITCODE -ne 0) {
@@ -134,7 +143,7 @@ if (-not $has_pi) {
     $install_script = @"
 import sys
 sys.path.insert(0, r'$root_dir\bin')
-import hub_portable_llm as pllm
+import llm as pllm
 res = pllm._pip_install_via_av_safe_transport(r'$venv_py', 'pyinstaller', timeout=300)
 if res.returncode != 0:
     print(res.stdout)
@@ -150,6 +159,40 @@ print('PyInstaller installed cleanly.')
     }
 }
 
+$has_pydantic = $false
+
+try {
+    & $venv_py -c "import pydantic" 2>$null | Out-Null
+
+    if ($LASTEXITCODE -eq 0) {
+        $has_pydantic = $true
+    }
+} catch {
+    $has_pydantic = $false
+}
+
+if (-not $has_pydantic) {
+    Write-Host "[*] Installing pydantic into isolated build venv via AV-safe PyPI relay..." -ForegroundColor Cyan
+
+    $install_pyd = @"
+import sys
+sys.path.insert(0, r'$root_dir\bin')
+import llm as pllm
+res = pllm._pip_install_via_av_safe_transport(r'$venv_py', 'pydantic', timeout=300)
+if res.returncode != 0:
+    print(res.stdout)
+    print(res.stderr, file=sys.stderr)
+    sys.exit(res.returncode)
+print('pydantic installed cleanly.')
+"@
+
+    & $host_py -c $install_pyd
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to install pydantic into build venv (exit $LASTEXITCODE)."
+    }
+}
+
 if (Test-Path -LiteralPath $build_tmp) {
     Remove-Item -LiteralPath $build_tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -157,7 +200,7 @@ if (Test-Path -LiteralPath $build_tmp) {
 New-Item -ItemType Directory -Path $build_tmp -Force | Out-Null
 
 $app_ver = "2.1.0"
-$upd_py = Join-Path $root_dir "bin\hub_updater.py"
+$upd_py = Join-Path $root_dir "bin\workspace.py"
 
 if (Test-Path -LiteralPath $upd_py) {
     $upd_raw = Get-Content -LiteralPath $upd_py -Raw -ErrorAction SilentlyContinue
@@ -211,62 +254,33 @@ $bin_dir    = Join-Path $root_dir "bin"
 $sysadmin_dir = Join-Path $root_dir "SysAdmin"
 $sysadmin_bin = Join-Path $sysadmin_dir "bin"
 $tpl_dir    = Join-Path $root_dir "Templates"
-$entry_py   = Join-Path $bin_dir "dev_hub.py"
+$entry_py   = Join-Path $bin_dir "app.py"
 $work_dir   = Join-Path $build_tmp "work"
 $spec_dir   = Join-Path $build_tmp "spec"
 
 $hidden_mods = @(
-    "hub_paths",
-    "hub_auto_router",
-    "hub_backend",
-    "hub_capabilities",
-    "hub_chat_ui",
-    "hub_child_builder",
-    "hub_console_setup_ui",
-    "hub_db",
-    "hub_db_v3",
-    "hub_db_targets",
-    "hub_mcp_schema_proxy",
-    "hub_debug_tools",
-    "hub_embedded_cline",
-    "hub_enhancements_ui",
     "customtkinter",
-    "hub_github",
-    "hub_installer",
-    "hub_llm_discovery",
-    "hub_logger",
-    "hub_open_interpreter",
-    "hub_playbooks",
-    "hub_playbook_ui",
-    "hub_portable_llm",
-    "hub_project_wizard_ui",
-    "hub_projects",
     "hub_regression_llm_matrix",
     "hub_regression_runner",
-    "hub_remote_ops",
-    "hub_router_guards",
-    "hub_self_repair",
-    "hub_skills",
-    "hub_setup_ui",
-    "hub_access_discovery",
-    "hub_template_engine",
-    "hub_updater",
-    "hub_vault",
-    "hub_web_search",
-    "hub_docs_mcp",
-    "gemini_relay",
+    "cline",
+    "llm",
+    "mcp",
+    "models",
+    "pydantic",
+    "storage",
+    "ui_views",
+    "workspace",
     "sysadmin_backend",
     "sysadmin_installer"
 )
 
+$tests_dir = Join-Path $root_dir "tests"
 $data_pairs = @(
     "$(Join-Path $bin_dir 'gemini_relay_node.cjs');bin",
-    "$(Join-Path $bin_dir 'hub_web_search.py');bin",
-    "$(Join-Path $bin_dir 'hub_docs_mcp.py');bin",
-    "$(Join-Path $bin_dir 'hub_remote_ops.py');bin",
-    "$(Join-Path $bin_dir 'hub_self_repair.py');bin",
-    "$(Join-Path $bin_dir 'hub_open_interpreter.py');bin",
-    "$(Join-Path $bin_dir 'regression_cases.json');bin",
+    "$(Join-Path $bin_dir 'mcp.py');bin",
+    "$(Join-Path $bin_dir 'storage.py');bin",
+    "$(Join-Path $bin_dir 'models.py');bin",
+    "$(Join-Path $tests_dir 'regression_cases.json');tests",
     "$(Join-Path $root_dir 'Scripts\relocate_suite.ps1');Scripts",
     "$(Join-Path $root_dir 'Scripts\build_child_exe.ps1');Scripts",
     "$(Join-Path $root_dir 'LICENSE');.",
@@ -314,6 +328,7 @@ foreach ($tb in $targets_to_build) {
         "--workpath", (Join-Path $work_dir $tb.Ed),
         "--specpath", $spec_dir,
         "--paths", $bin_dir,
+        "--paths", $tests_dir,
         "--paths", $sysadmin_dir,
         "--paths", $sysadmin_bin,
         "--collect-data", "customtkinter"

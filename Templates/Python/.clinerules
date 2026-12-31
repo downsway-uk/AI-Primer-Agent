@@ -6,11 +6,13 @@
 - **Fast Startup (Do NOT bulk-read docs):** Read `Project.md` (`## Quick State`) first. Open `Specifications.md`, `Testing.md`, or `task_packs.json` **only** when modifying requirements, tests, or Task Packs.
 - **No Redundant Scans:** Do not re-read unchanged files already in context; cap directory/log commands (`-Depth 2`, `Select-Object -First 30`); keep one focused phase per Cline session (<40 messages).
 
-## Python Engineering Rules
-- **Clean, Compact & Succinct Code (Mandatory):** All code must be clean, compact, and succinct; keep modules focused, readable, PEP 8 aligned, and compatible with the target Python 3 runtime. Use **PowerShell** on Windows and **Bash** on Linux/macOS.
-- **Virtual Environments:** Prefer `.venv/` inside the project root (automatically skipped by search tools); document third-party packages in `requirements.txt` or `pyproject.toml`.
-- **Verification Gate:** Run `python -m py_compile` on touched files and the automated test suite (`unit`, `integration`, `system`) to 100% PASS before finishing.
-- **Secret Hygiene:** Keep API keys and credentials in OS vaults or ignored `.env` files — never hardcoded in source, Markdown, configs, or logs.
+## Python Engineering Rules (Mandatory)
+- **Architecture & State:** Separate pure logic (data in, data out) from I/O (DB, network, filesystem, UI). No mutable module globals — pass dependencies explicitly. Favor composition over deep inheritance and organize by domain (no catch-all `utils.py`/`helpers.py`).
+- **Control Flow & Brevity (Clean, Compact & Succinct):** Keep all code clean, compact, and succinct — small single-purpose functions (~30–40 lines max) and flat nesting (max 2–3 levels with early-return/raise guard clauses). Replace long `if/elif` chains with dict dispatch tables or `match`. Replace 3+ boolean flags with an `Enum`/`Literal`. Follow the Rule of Three and keep zero dead code or unused imports.
+- **Typing & Data Modeling:** Type-hint all signatures with modern syntax (`list[str]`, `str | None`; must pass `mypy`/`Pyright`). Use `@dataclass(frozen=True, slots=True)`, `Enum`, and `Literal` instead of unstructured dicts; validate external inputs with Pydantic at boundaries.
+- **Python Idioms & Error Handling:** Prefer stdlib (`pathlib.Path` over `os.path`, comprehensions, `with` context managers; no mutable default args). Fail fast, catch specific exceptions only (never bare `except:` or silent `except Exception: pass`), and use `logging` instead of `print`.
+- **Testing & Tooling:** Write behavior-focused, parametrized `pytest` tests (avoid reaching into private `_attr` internals). Format and lint with `ruff` and type-check with `mypy`; run tests to 100% PASS before finishing. Use **PowerShell** on Windows and **Bash** on Linux/macOS.
+- **Virtual Environments & Secret Hygiene:** Prefer `.venv/` inside the project root; document dependencies in `pyproject.toml`/`requirements.txt`; keep secrets in OS vaults or ignored `.env` files.
 
 ## Living Project Files (Mandatory)
 - Keep **`Project.md`** (`## Quick State`, `REQ-xxx`, `ADR-xxx`), **`Specifications.md`** (`SPEC-01`+), **`Testing.md`** (`TEST-01`+), **`.clinerules`**, **`.clineignore`**, **`.gitignore`**, and **`.ignore`** up to date whenever architecture, requirements, or ignored artifacts evolve.

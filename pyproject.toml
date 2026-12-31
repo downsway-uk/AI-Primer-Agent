@@ -1,0 +1,36 @@
+[project]
+name = "ai-primer-agent"
+version = "2.2.0"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["bin", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "PTH", "PIE", "RET", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+check_untyped_defs = true
+mypy_path = "bin"
+files = ["bin/models.py", "tests/test_storage.py", "tests/test_mcp.py"]
+
+[[tool.mypy.overrides]]
+module = [
+    "storage", "mcp", "llm", "cline", "workspace", "ui_views", "app",
+    "hub_regression_runner", "hub_regression_llm_matrix", "sysadmin_backend", "sysadmin_installer",
+]
+ignore_errors = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["bin"]
+addopts = "-q"

@@ -62,18 +62,10 @@ $tpl_root     = Join-Path $root_dir "Templates"
 $skills_root  = Join-Path $root_dir "Skills"
 
 $hidden_mods = @(
-    "hub_paths", "hub_auto_router", "hub_backend", "hub_capabilities", "hub_chat_ui",
-    "hub_child_builder", "hub_console_setup_ui",
-    "hub_db", "hub_db_v3", "hub_db_targets", "hub_mcp_schema_proxy", "hub_debug_tools",
-    "hub_embedded_cline", "hub_enhancements_ui", "hub_github", "hub_installer", "hub_llm_discovery",
-    "hub_logger", "hub_playbooks", "hub_playbook_ui", "hub_portable_llm", "hub_project_wizard_ui",
-    "hub_projects", "hub_router_guards", "hub_skills", "hub_setup_ui", "hub_template_engine",
-    "hub_vault", "hub_web_search", "hub_docs_mcp", "gemini_relay", "sysadmin_backend", "sysadmin_installer",
+    "models", "storage", "ui_views", "workspace", "cline", "llm", "mcp",
+    "pydantic", "sysadmin_backend", "sysadmin_installer",
     "customtkinter"
 )
-
-if ($profile.include_remote_access) { $hidden_mods += "hub_remote_ops" }
-if ($profile.include_open_interpreter) { $hidden_mods += "hub_open_interpreter" }
 
 $stage_tpl = Join-Path $build_tmp "Templates"
 New-Item -ItemType Directory -Path $stage_tpl -Force | Out-Null
@@ -126,12 +118,11 @@ foreach ($pr in ($proj_roots | Select-Object -Unique)) {
 
 $data_pairs = @(
     "$ProfilePath;.", "$(Join-Path $bin_dir 'gemini_relay_node.cjs');bin",
-    "$(Join-Path $bin_dir 'hub_web_search.py');bin", "$(Join-Path $bin_dir 'hub_docs_mcp.py');bin",
+    "$(Join-Path $bin_dir 'mcp.py');bin", "$(Join-Path $bin_dir 'storage.py');bin", "$(Join-Path $bin_dir 'models.py');bin",
     "$(Join-Path $root_dir 'LICENSE');.", "$stage_skills;Skills", "$stage_tpl;Templates"
 )
 
 if ($profile.include_remote_access) {
-    $data_pairs += "$(Join-Path $bin_dir 'hub_remote_ops.py');bin"
     $rem_files = @("bin\sysadmin-run.ps1", "bin\ssh-dpapi.ps1", "Windows\connect_rdp.ps1", "Windows\connect_winrm.ps1", "Windows\win-rm.ps1", "Linux\connect_linux_ssh.ps1", "MacOS\connect_macos_ssh.ps1")
 
     foreach ($rel_s in $rem_files) {
@@ -143,7 +134,6 @@ if ($profile.include_remote_access) {
 }
 
 if ($profile.include_open_interpreter) {
-    $data_pairs += "$(Join-Path $bin_dir 'hub_open_interpreter.py');bin"
     $oi_dir = Join-Path $sysadmin_dir "OpenInterpreter"
     if (Test-Path -LiteralPath $oi_dir) { $data_pairs += "$oi_dir;SysAdmin\OpenInterpreter" }
 }
@@ -167,7 +157,7 @@ foreach ($pair in $data_pairs) {
     }
 }
 
-$pi_args += (Join-Path $bin_dir "dev_hub.py")
+$pi_args += (Join-Path $bin_dir "app.py")
 
 Write-Host "[*] Building stripped Child .exe: $out_dir\$exe_name.exe..." -ForegroundColor Cyan
 & $venv_py @pi_args

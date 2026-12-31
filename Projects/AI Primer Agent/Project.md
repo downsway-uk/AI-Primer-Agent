@@ -3,12 +3,10 @@
 <!-- HUB:META:START -->
 - **Project Name:** AI Primer Agent
 - **Platform:** Python
-- **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent`
-- **GitHub Repository:** `https://github.com/downsway-uk/AI-Primer-Agent` (companion to `https://github.com/downsway-uk/AI-Primer`)
-- **GitHub Local Folder:** `C:\Development\GitHub\AI-Primer-Agent`
-- **License:** MIT License (`LICENSE`, `Copyright (c) 2026 downsway-uk`) — free & open source, provided "AS IS" with no warranty and zero liability to the fullest extent permitted by law
-- **Description:** Single-binary portable desktop AI workspace for IT administration and small projects (`AI_Primer_Agent.exe` with built-in first-run bootstrap, localhost/LAN LLM discovery, and GitHub management).
-- **Last Updated:** 2026-12-19
+- **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\Projects\AI Primer Agent`
+- **Description:** Workspace root (`C:\Development\AI\AI Agents\AI Primer Agent`) hosting the single-edition portable **AI Primer Agent** desktop application (synced cleanly for GitHub Desktop at `C:\Development\GitHub\AI-Primer-Agent`):
+- **Cline Session ID:** `1798131733513_z3vut`
+- **Last Updated:** 2026-12-31
 <!-- HUB:META:END -->
 
 ## Context Restoration Prompt
@@ -28,11 +26,8 @@ Workspace root (`C:\Development\AI\AI Agents\AI Primer Agent`) hosting the singl
 
 <!-- HUB:FOLDERS:START -->
 ## Active Folders
-1. **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent`
-2. **GitHub Folder:** `C:\Development\GitHub\AI-Primer-Agent`
-3. **Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\bin`
-4. **Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\Projects\AI Primer Agent`
-5. **Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\SysAdmin`
+1. **Project Folder:** `C:\Development\AI\AI Agents\AI Primer Agent\Projects\AI Primer Agent`
+2. **Folder:** `C:\Development\AI\AI Agents\AI Primer Agent`
 <!-- HUB:FOLDERS:END -->
 
 <!-- HUB:TARGETS:START -->
@@ -41,23 +36,17 @@ Workspace root (`C:\Development\AI\AI Agents\AI Primer Agent`) hosting the singl
 | Slot | Alias | OS | Protocol | Host | Port | Working Folder |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | - | *(none)* | - | - | - | - | - |
-
-### Attached Project Targets (Canonical Registry)
-
-| Type | Name | Host / IP | Port | Protocol | OS | URL / Folder Path | Role | Enabled |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| folder | AI Primer Agent |  |  | local |  | C:\Development\AI\AI Agents\AI Primer Agent | primary | Yes |
-| folder | GitHub AI-Primer-Agent |  |  | local |  | C:\Development\GitHub\AI-Primer-Agent | secondary | Yes |
 <!-- HUB:TARGETS:END -->
 
 <!-- HUB:LLM:START -->
-## LLM Configuration
+## Hub LLM Configuration
+*(AI Primer Agent coding LLM slots — distinct from any target application's own LLM configuration.)*
 
 | Slot | Server Name | Tier | Provider | Model | Base URL | Enabled |
 | :--- | :--- | :--- | :--- | :--- | :--- | :---: |
-| 1 | Local llama.cpp (:8080) | Local | openai | Qwen4-35B-A3B-UD-Q4_K_XL | http://127.0.0.1:8080/v1 | Yes |
-| 2 | LAN Server (Dell-XEON) | LAN | openai | qwen3.8-flash-next:q8_0 | http://192.168.0.16:11434/v1 | No |
-| 3 | Cloud (Google Gemini) | Cloud | gemini | gemini-4-neon |  | No |
+| 1 | Portable LLM (llama-server :11438) | Local | openai | Qwen4-35B-A3B-UD-Q4_K_XL | http://127.0.0.1:11438/v1 | Yes |
+| 2 | LAN Server (Dell-XEON) | LAN | openai | qwen3.8-flash-next:q8_0 | http://192.168.0.16:11434/v1 | Yes |
+| 3 | Cloud (Google Gemini) | Cloud | gemini | gemini-4-neon |  | Yes |
 <!-- HUB:LLM:END -->
 
 ## Specifications & Licensing

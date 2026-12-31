@@ -132,50 +132,45 @@ if ($prev_root -ine $suite_root) {
             }) -Force
         }
 
-        $ws_py = Join-Path $cline_dir "hub_web_search.py"
+        $mcp_py = Join-Path $suite_root "bin\mcp.py"
+        if (-not (Test-Path -LiteralPath $mcp_py)) { $mcp_py = Join-Path $cline_dir "mcp.py" }
         $py_cmd = $py_exe
         if (-not (Test-Path -LiteralPath $py_cmd)) { $py_cmd = Join-Path $sw_root "Python\python.exe" }
         if (-not (Test-Path -LiteralPath $py_cmd)) { $py_cmd = Join-Path $suite_root "Python\python.exe" }
-        if ((Test-Path -LiteralPath $ws_py) -and (Test-Path -LiteralPath $py_cmd)) {
+        if ((Test-Path -LiteralPath $mcp_py) -and (Test-Path -LiteralPath $py_cmd)) {
             $doc.mcpServers | Add-Member -NotePropertyName "web-search" -NotePropertyValue ([PSCustomObject]@{
                 command     = $py_cmd
-                args        = @($ws_py, "--mcp")
+                args        = @($mcp_py, "--mode", "web")
                 disabled    = $false
                 autoApprove = @("web_search", "fetch_url")
             }) -Force
-        }
-
-        $docs_py = Join-Path $cline_dir "hub_docs_mcp.py"
-        if (-not (Test-Path -LiteralPath $docs_py)) { $docs_py = Join-Path $suite_root "bin\hub_docs_mcp.py" }
-        if ((Test-Path -LiteralPath $docs_py) -and (Test-Path -LiteralPath $py_cmd)) {
             $doc.mcpServers | Add-Member -NotePropertyName "docs-hub" -NotePropertyValue ([PSCustomObject]@{
                 command     = $py_cmd
-                args        = @($docs_py, "--mcp")
+                args        = @($mcp_py, "--mode", "docs")
                 env         = [PSCustomObject]@{ AI_PRIMER_APP_ROOT = $suite_root }
                 disabled    = $false
                 autoApprove = @("docs_ms_learn", "docs_ietf_rfc", "docs_apple", "docs_context7", "docs_tldr", "docs_cve_intel", "docs_wordpress", "docs_python", "docs_php", "docs_linux_wiki", "docs_mdn")
             }) -Force
-        }
-
-        $rem_py = Join-Path $suite_root "bin\hub_remote_ops.py"
-        if ((Test-Path -LiteralPath $rem_py) -and (Test-Path -LiteralPath $py_cmd)) {
             $doc.mcpServers | Add-Member -NotePropertyName "remote-ops" -NotePropertyValue ([PSCustomObject]@{
                 command     = $py_cmd
-                args        = @("-u", $rem_py, "--mcp")
+                args        = @("-u", $mcp_py, "--mode", "remote")
                 env         = [PSCustomObject]@{ AI_PRIMER_APP_ROOT = $suite_root }
                 disabled    = $false
                 autoApprove = @("remote_list_workspaces", "remote_test_connection")
             }) -Force
-        }
-
-        $oi_py = Join-Path $suite_root "bin\hub_open_interpreter.py"
-        if ((Test-Path -LiteralPath $oi_py) -and (Test-Path -LiteralPath $py_cmd)) {
             $doc.mcpServers | Add-Member -NotePropertyName "open-interpreter" -NotePropertyValue ([PSCustomObject]@{
                 command     = $py_cmd
-                args        = @("-u", $oi_py, "--mcp")
+                args        = @("-u", $mcp_py, "--mode", "oi")
                 env         = [PSCustomObject]@{ AI_PRIMER_APP_ROOT = $suite_root }
                 disabled    = $false
                 autoApprove = @("oi_list_instances", "oi_probe_instance")
+            }) -Force
+            $doc.mcpServers | Add-Member -NotePropertyName "self-repair" -NotePropertyValue ([PSCustomObject]@{
+                command     = $py_cmd
+                args        = @("-u", $mcp_py, "--mode", "self-repair")
+                env         = [PSCustomObject]@{ AI_PRIMER_APP_ROOT = $suite_root }
+                disabled    = $false
+                autoApprove = @("self_repair_list_issues", "self_repair_inspect_issue", "self_repair_diagnose_environment")
             }) -Force
         }
 
@@ -198,7 +193,7 @@ import os, platform, re, sqlite3, sys
 from pathlib import Path
 
 sys.path.insert(0, r'$bin_dir_rel')
-import hub_db_v3 as v3
+import storage as v3
 
 v = sys.getwindowsversion() if sys.platform == 'win32' else None
 lbl = 'Windows 11' if (v and v.major >= 10 and v.build >= 22000) else ('Windows 10' if (v and v.major >= 10) else platform.system())

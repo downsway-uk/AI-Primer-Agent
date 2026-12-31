@@ -1,123 +1,61 @@
 ---
 name: python-pro
-description: Use when building Python 3.11+ applications requiring type safety, async programming, or robust error handling. Generates type-annotated Python code, configures mypy in strict mode, writes pytest test suites with fixtures and mocking, and validates code with black and ruff. Invoke for type hints, async/await patterns, dataclasses, dependency injection, logging configuration, and structured error handling.
+description: Use when building or refactoring Python 3.11+ applications requiring brevity, clarity, type safety, and defect prevention. Enforces pure/I-O separation, zero mutable globals, <=40-line flat functions, dispatch tables, frozen dataclasses/Enums/Pydantic boundary models, specific exception handling, logging, behavior-driven pytest suites, mypy, and ruff.
 license: MIT
 metadata:
-  author: https://github.com/Jeffallan
-  company: https://synergetic.solutions
-  version: "1.1.0"
+  version: "2.0.0"
   domain: language
-  triggers: Python development, type hints, async Python, pytest, mypy, dataclasses, Python best practices, Pythonic code
+  triggers: Python development, refactoring, type hints, pytest, mypy, ruff, pydantic, dataclasses, Python best practices, Pythonic code
   role: specialist
   scope: implementation
   output-format: code
   upstream-docs: https://docs.python.org/3/
   baseline: "Python 3.11"
-  related-skills: fastapi-expert, devops-engineer
 ---
 
-# Python Pro
+# Python Pro — Clarity, Brevity & Defect Prevention
 
-Modern Python 3.11+ specialist focused on type-safe, async-first, production-ready code.
+Follow these rules strictly when writing or refactoring any Python 3.11+ code. Prioritize clarity, minimal code volume, and defect prevention.
 
-## When to Use This Skill
+## 1. Architecture & State
+- **Separate pure logic from I/O:** Keep business rules and transformations in pure functions (data in, data out). Isolate all side effects (DB, network, filesystem, API, UI) at the outer edges.
+- **No mutable global state:** Pass dependencies (clients, configs, repositories) explicitly as function or constructor arguments.
+- **Favor composition over inheritance:** Use flat functions and small composed classes. Avoid deep inheritance hierarchies.
+- **Organize by domain:** Group code by feature/domain (e.g., `storage.py`, `llm.py`, `workspace.py`). Never create catch-all `utils.py` or `helpers.py` facades.
 
-- Writing type-safe Python with complete type coverage
-- Implementing async/await patterns for I/O operations
-- Setting up pytest test suites with fixtures and mocking
-- Creating Pythonic code with comprehensions, generators, context managers
-- Building packages with Poetry and proper project structure
-- Performance optimization and profiling
+## 2. Control Flow & Minimal Code Volume
+- **Flatten nesting:** Use guard clauses with early `return` or `raise` at the top of functions. Keep indentation to a maximum of 2–3 levels.
+- **Replace branching with data:** Use dictionary dispatch tables or `match` statements instead of long `if/elif/else` chains.
+- **No boolean flag soup:** Do not write functions with 3+ boolean parameters. Replace interacting flags with a single `Enum` or `Literal`.
+- **Keep functions small:** Limit functions to a single responsibility (~30–40 lines max).
+- **Rule of Three:** Do not create premature abstractions for single-use code. Extract a shared helper only when logic is duplicated a third time.
+- **Zero dead code:** Never leave commented-out code, unused imports, unused parameters, or speculative "just in case" abstractions.
+
+## 3. Typing & Data Modeling
+- **Type-hint all signatures:** Annotate every parameter and return type using modern syntax (`list[str]`, `dict[str, int]`, `str | None`). Code must pass `mypy` or `Pyright` with no errors.
+- **Make invalid states unrepresentable:** Use `@dataclass(frozen=True, slots=True)`, `Enum`, `Literal`, and union types instead of unstructured dictionaries.
+- **Validate at boundaries:** Parse and validate all external input (APIs, files, env vars, user input) into Pydantic models at the system edge. Trust internal types once validated.
+
+## 4. Python Idioms
+- **Use the standard library first:** Prefer `pathlib.Path` over `os.path`, and use `collections`, `itertools`, `functools`, and `set` instead of custom loops.
+- **Prefer declarative syntax:** Use comprehensions for simple transformations and generators for large datasets.
+- **Always use context managers (`with`):** Manage all files, locks, and network/DB connections with `with` blocks.
+- **No mutable default arguments:** Never use `[]` or `{}` as default parameter values; default to `None` and initialize inside the function.
+
+## 5. Error Handling & Logging
+- **Fail fast:** Validate preconditions immediately and raise specific, descriptive exceptions.
+- **Catch specific exceptions only:** Never use bare `except:` or broad `except Exception:` (especially never silent `except Exception: pass`) except at top-level application boundaries with explicit logging.
+- **Use `logging`, not `print`:** Emit structured logs with appropriate levels (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
+
+## 6. Testing & Tooling
+- **Test behavior, not implementation:** Write concise `pytest` tests asserting public outputs and state changes (avoid reaching into private `_attr` internals). Use `@pytest.mark.parametrize` for edge cases.
+- **Format and lint:** Run `ruff check`, `ruff format --check`, `mypy`, and `pytest` before completing any Python change.
 
 ## Core Workflow
+1. **Model the domain first:** Define frozen dataclasses / Enums / Pydantic boundary schemas before writing functions.
+2. **Write small pure functions + thin I/O edges:** Keep each function ≤40 lines, nesting ≤3, zero mutable globals.
+3. **Validate before finishing:** Run `ruff check`, `mypy`, and `pytest` to 0 errors / 100% pass.
 
-1. **Analyze codebase** — Review structure, dependencies, type coverage, test suite
-2. **Design interfaces** — Define protocols, dataclasses, type aliases
-3. **Implement** — Write Pythonic code with full type hints and error handling
-4. **Test** — Create comprehensive pytest suite with >90% coverage
-5. **Validate** — Run `mypy --strict`, `black`, `ruff`
-   - If mypy fails: fix type errors reported and re-run before proceeding
-   - If tests fail: debug assertions, update fixtures, and iterate until green
-   - If ruff/black reports issues: apply auto-fixes, then re-validate
-
-## Reference Guide
-
-Load detailed guidance based on context:
-
-| Topic | Reference | Load When |
-|-------|-----------|-----------|
-| Official docs | https://docs.python.org/3/ | An API or behaviour not covered here; read the docs for the version the project pins |
-| Type System | `references/type-system.md` | Type hints, mypy, generics, Protocol |
-| Async Patterns | `references/async-patterns.md` | async/await, asyncio, task groups |
-| Standard Library | `references/standard-library.md` | pathlib, dataclasses, functools, itertools |
-| Testing | `references/testing.md` | pytest, fixtures, mocking, parametrize |
-| Packaging | `references/packaging.md` | poetry, pip, pyproject.toml, distribution |
-
-## Constraints
-
-### MUST DO
-- Type hints for all function signatures and class attributes
-- PEP 8 compliance with black formatting
-- Comprehensive docstrings (Google style)
-- Test coverage exceeding 90% with pytest
-- Use `X | None` instead of `Optional[X]` (Python 3.10+)
-- Async/await for I/O-bound operations
-- Dataclasses over manual __init__ methods
-- Context managers for resource handling
-
-### MUST NOT DO
-- Skip type annotations on public APIs
-- Use mutable default arguments
-- Mix sync and async code improperly
-- Ignore mypy errors in strict mode
-- Use bare except clauses
-- Hardcode secrets or configuration
-- Use deprecated stdlib modules (use pathlib not os.path)
-
-## Code Examples
-
-### Type-annotated function with error handling
-```python
-from pathlib import Path
-
-def read_config(path: Path) -> dict[str, str]:
-    """Read configuration from a file.
-
-    Args:
-        path: Path to the configuration file.
-
-    Returns:
-        Parsed key-value configuration entries.
-
-    Raises:
-        FileNotFoundError: If the config file does not exist.
-        ValueError: If a line cannot be parsed.
-    """
-    config: dict[str, str] = {}
-    with path.open() as f:
-        for line in f:
-            key, _, value = line.partition("=")
-            if not key.strip():
-                raise ValueError(f"Invalid config line: {line!r}")
-            config[key.strip()] = value.strip()
-    return config
-```
-
-### Dataclass with validation
-```python
-from dataclasses import dataclass, field
-
-@dataclass
-class AppConfig:
-    host: str
-    port: int
-    debug: bool = False
-    allowed_origins: list[str] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        if not (1 <= self.port <= 65535):
-            raise ValueError(f"Invalid port: {self.port}")
-```
 
 ### Async pattern
 ```python

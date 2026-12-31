@@ -6,48 +6,42 @@
   "project_type": "Software Application",
   "subcategories": [
     "Python",
-    "PowerShell"
+    "PowerShell",
+    "SQL & Databases"
   ],
   "scope_description": "Portable single-edition AI Primer Agent desktop app: tabless Tkinter console, embedded Cline CLI, native Chat UI, 6-table SQLite core, LocalLLM preset router, Auto-Router proxy, GitHub repo ops, docs-hub/remote-ops/open-interpreter MCPs, and cross-OS IT Services.",
   "is_standalone_app": false,
   "preferred_ide": "Embedded Cline / CLI",
   "project_types": [
     "Software Application",
-    "Python",
-    "IT Services"
+    "Python"
   ],
   "source_dir": "C:\\Development\\AI\\AI Agents\\AI Primer Agent",
   "managed_project_dir": "",
   "include_python_core": true,
-  "include_remote_access": true,
-  "remote_transports": [
-    "ssh-dpapi",
-    "winrm",
-    "rdp"
-  ],
-  "include_local_llm": true,
-  "include_open_interpreter": true,
+  "include_remote_access": false,
+  "remote_transports": [],
+  "include_local_llm": false,
+  "include_open_interpreter": false,
   "detected_stacks": [
     "Python",
     "PowerShell",
-    "Bash",
-    "NodeJS",
-    "SQLite"
+    "Bash / Linux"
   ],
   "skills": [
     "app-owner-onboarding",
-    "bash-scripting",
-    "cross-os-target-admin",
-    "debugging-wizard",
     "github-repo-ops",
+    "debugging-wizard",
+    "verification-before-completion",
+    "python-pro",
+    "sql-pro",
+    "security-reviewer",
     "mcp-live-debugging",
     "powershell-scripting",
-    "python-pro",
-    "security-reviewer",
-    "sql-pro",
-    "sysadmin-incident-diagnosis",
     "sysadmin-it-discovery",
-    "verification-before-completion"
+    "sysadmin-incident-diagnosis",
+    "open-interpreter-ops",
+    "bash-scripting"
   ],
   "missing_skills": [],
   "tools": [
@@ -58,18 +52,14 @@
     "GitHubCLI",
     "Thonny",
     "PowerShell (WinRM)",
-    "SSH (OpenSSH / DPAPI)",
-    "Bash (Linux / macOS)",
-    "Remote Desktop UI (RDP :3389)",
-    "Open Interpreter"
+    "SQLite / DB CLI",
+    "PowerShell",
+    "OpenSSH"
   ],
   "mcps": [
     "docs-hub",
     "web-search",
-    "mcp-debugger",
-    "remote-ops",
-    "open-interpreter"
+    "mcp-debugger"
   ],
   "ai_dynamic_provisioning": true
 }
-
