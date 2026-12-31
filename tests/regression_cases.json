@@ -218,7 +218,13 @@
       "must_match": [
         "title TEXT UNIQUE NOT NULL COLLATE NOCASE",
         "UNIQUE\\(project_id, title COLLATE NOCASE\\)",
+        "status_at REAL NOT NULL DEFAULT 0\\.0",
+        "updated_at REAL NOT NULL DEFAULT 0\\.0",
         "def _ensure_schema_conformance"
+      ],
+      "must_not_match": [
+        "is_deleted INTEGER",
+        "deleted_at TEXT"
       ]
     },
     {

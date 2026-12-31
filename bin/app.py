@@ -3639,8 +3639,8 @@ class DevSysAdminHubApp(tk.Tk):
                     "ui_element": str(er.get("ui_element") or ""),
                     "description": str(er.get("description") or ""),
                     "comments": str(er.get("notes") or ""),
-                    "created_date": str(er.get("created_at") or ""),
-                    "actual_date": str(er.get("closed_at") or ""),
+                    "created_date": bk.db.format_ts(er.get("created_at")),
+                    "actual_date": bk.db.format_ts(er.get("closed_at")),
                     "template_title": "",
                     "parent_kind": p_kind,
                     "parent_iid": p_iid,
@@ -3663,7 +3663,7 @@ class DevSysAdminHubApp(tk.Tk):
                         "folder_path": str(sp.get("folder_path") or ""),
                     }
                     for sp in bk.query_projects_db(db_path=self._db_path)
-                    if not sp.get("is_deleted") and sp.get("parent_project_id") is not None
+                    if str(sp.get("status") or "").lower() not in ("deleted", "removed") and sp.get("parent_project_id") is not None
                     and int(sp["parent_project_id"]) == int(active_proj_db_id)
                 ]
             except Exception:
@@ -8092,7 +8092,7 @@ class DevSysAdminHubApp(tk.Tk):
                     continue
                 direct_visible: list[dict] = []
                 for t in (pr.get("tasks") or []):
-                    if t.get("is_deleted"):
+                    if str(t.get("status") or "").lower() in ("deleted", "removed"):
                         continue
                     tid_raw = t.get("id")
                     tid_int = int(tid_raw) if tid_raw is not None else None

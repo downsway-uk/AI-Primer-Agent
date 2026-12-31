@@ -2169,7 +2169,7 @@ def dispatch_remote_mcp_tool(name: str, args: dict[str, Any], *, db_path: Path |
         rows = db.list_targets(db_path=db_path)
         clean = [
             {k: r.get(k) for k in ("id", "name", "short_name", "target_type", "host", "port", "protocol", "os_type", "service_app", "uri_or_path")}
-            for r in rows if not r.get("is_deleted")
+            for r in rows if str(r.get("status") or "").lower() not in ("deleted", "removed")
         ]
         return {"ok": True, "text": json.dumps(clean, indent=2)}
     if name == "remote_test_connection":
@@ -2677,7 +2677,7 @@ def dispatch_oi_mcp_tool(name: str, args: dict[str, Any], *, db_path: Path | Non
     import storage as db
     a = args or {}
     if name == "oi_list_instances":
-        ws = [{k: r.get(k) for k in ("id", "name", "short_name", "host", "os_type", "protocol", "port")} for r in db.list_targets(db_path=db_path) if not r.get("is_deleted") and r.get("target_type") == "computer"]
+        ws = [{k: r.get(k) for k in ("id", "name", "short_name", "host", "os_type", "protocol", "port")} for r in db.list_targets(db_path=db_path) if str(r.get("status") or "").lower() not in ("deleted", "removed") and r.get("target_type") == "computer"]
         return {"ok": True, "text": json.dumps({"local": probe_oi_workspace("localhost", app_root=app_root), "workspaces": ws, "deploy_dir": str(get_deploy_scripts_dir(app_root))}, indent=2)}
     if name == "oi_probe_instance":
         res = probe_oi_workspace(str(a.get("host") or "localhost"), os_type=str(a.get("os_type") or ""), protocol=str(a.get("protocol") or "local"), port=a.get("port"), app_root=app_root)

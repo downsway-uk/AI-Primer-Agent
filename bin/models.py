@@ -24,6 +24,7 @@ class ItemStatus(StrEnum):
     FAILED = "Failed"
     COMPLETED = "Completed"
     CLOSED = "Closed"
+    REMOVED = "Removed"
     DELETED = "Deleted"
 
 
@@ -65,7 +66,7 @@ def normalize_win_path(raw: str | Path) -> str:
 class AuditStamp:
     updated_by: str
     updated_from: str
-    updated_at: str
+    updated_at: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,13 +76,13 @@ class ProjectRecord:
     folder_path: str
     platform: str
     status: str
+    status_at: float = 0.0
     description: str = ""
     parent_project_id: int | None = None
     project_uuid: str = ""
-    is_deleted: bool = False
     updated_by: str = ""
     updated_from: str = ""
-    updated_at: str = ""
+    updated_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -105,10 +106,10 @@ class WorkspaceRecord:
     enabled: bool = True
     is_default: bool = False
     status: str = "Active"
-    is_deleted: bool = False
+    status_at: float = 0.0
     updated_by: str = ""
     updated_from: str = ""
-    updated_at: str = ""
+    updated_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -125,6 +126,7 @@ class TaskRecord:
     item_type: str = ItemType.TASK.value
     priority: str = Priority.MEDIUM.value
     status: str = ItemStatus.OPEN.value
+    status_at: float = 0.0
     platform: str = ""
     description: str = ""
     comments: str = ""
@@ -135,10 +137,9 @@ class TaskRecord:
     schedule_time: str = ""
     app_area: str = ""
     ui_element: str = ""
-    is_deleted: bool = False
     updated_by: str = ""
     updated_from: str = ""
-    updated_at: str = ""
+    updated_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,7 +158,7 @@ class LlmSlotRecord:
     enabled: bool = True
     updated_by: str = ""
     updated_from: str = ""
-    updated_at: str = ""
+    updated_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -194,6 +195,7 @@ class WorkspaceInput(BaseModel):
     parent_workspace_id: int | None = None
     enabled: bool = True
     is_default: bool = False
+    status: str = "Active"
 
 
 class TaskInput(BaseModel):

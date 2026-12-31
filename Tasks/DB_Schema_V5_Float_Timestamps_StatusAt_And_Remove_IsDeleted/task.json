@@ -1,0 +1,9 @@
+{
+  "title": "DB Schema v5: Float *_at Timestamps, status_at Auto-Tracking & Remove is_deleted/deleted_at",
+  "item_type": "Enhancement Request",
+  "status": "Completed",
+  "priority": "High",
+  "platform": "Python",
+  "created_date": "2026-12-31",
+  "completed_date": "2026-12-31"
+}

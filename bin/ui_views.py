@@ -2375,7 +2375,7 @@ class InlineNewProjectForm(ttk.Frame):
         self._parent_map: dict[str, int | None] = {"(None — Top-Level Project)": None}
         self._init_parent_lbl = "(None — Top-Level Project)"
         for pp in (parent_projects or []):
-            if pp.get("is_deleted") or not pp.get("id"):
+            if str(pp.get("status") or "").lower() in ("deleted", "removed") or not pp.get("id"):
                 continue
             lbl = f"{pp.get('title') or 'Project'} [{pp.get('platform') or 'Project'}] (#{pp['id']})"
             self._parent_map[lbl] = int(pp["id"])

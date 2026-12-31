@@ -83,6 +83,21 @@ def test_soft_remove_restore_and_delete_forever_lifecycle(tmp_path: Path) -> Non
             priority=Priority.HIGH,
         )
     )
+    assert isinstance(task.status_at, float) and task.status_at > 0.0
+    assert isinstance(task.updated_at, float) and task.updated_at > 0.0
+
+    # Non-status edit preserves status_at while advancing updated_at
+    edited = repo.upsert_task(
+        TaskInput(
+            project_id=proj.id,
+            task_dir=str(tmp_path / "P" / "T1"),
+            title="Fix Bug",
+            description="Updated details only",
+            item_type=ItemType.ISSUE,
+            priority=Priority.HIGH,
+        )
+    )
+    assert edited.status_at == task.status_at
 
     assert repo.soft_remove("task", task.id) == 1
     assert repo.list_tasks(project_id=proj.id) == []
@@ -96,8 +111,22 @@ def test_soft_remove_restore_and_delete_forever_lifecycle(tmp_path: Path) -> Non
     assert repo.restore_removed("task", task.id) == 0
 
     with repo.connect() as con:
-        status, is_del = con.execute("SELECT status, is_deleted FROM tasks WHERE id = ?", (task.id,)).fetchone()
-        assert status == ItemStatus.DELETED.value and int(is_del) == 1
+        status, status_at, updated_at = con.execute(
+            "SELECT status, status_at, updated_at FROM tasks WHERE id = ?", (task.id,)
+        ).fetchone()
+        assert status == ItemStatus.DELETED.value
+        assert isinstance(status_at, float) and status_at >= task.status_at
+        assert isinstance(updated_at, float) and updated_at >= status_at
+        # Verify zero is_deleted / deleted_at columns, all *_at columns are REAL, and status_at follows status
+        for tbl in ("projects", "workspaces", "tasks", "llms", "settings", "enhancements"):
+            info = con.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+            cols = [str(r[1]) for r in info]
+            assert "is_deleted" not in cols and "deleted_at" not in cols, (tbl, cols)
+            for r in info:
+                if str(r[1]).endswith("_at"):
+                    assert str(r[2]).upper() == "REAL", (tbl, r[1], r[2])
+            if "status" in cols:
+                assert cols[cols.index("status") + 1] == "status_at", (tbl, cols)
 
     recreated = repo.upsert_task(TaskInput(project_id=proj.id, task_dir=str(tmp_path / "P" / "T1"), title="Fix Bug"))
     assert recreated.id != task.id and recreated.title == "Fix Bug"
@@ -119,3 +148,45 @@ def test_llm_slots_and_settings_roundtrip(tmp_path: Path) -> None:
     assert saved.slot == 1 and repo.list_llm_slots()[0].model == "Qwen3.8"
     repo.set_setting("cline_mode", "Plan")
     assert repo.get_setting("cline_mode") == "Plan"
+
+
+def test_legacy_v4_migration_drops_is_deleted_adds_status_at_and_converts_timestamps_to_float(tmp_path: Path) -> None:
+    dbp = tmp_path / "legacy_v4.db"
+    con = sqlite3.connect(str(dbp))
+    con.executescript(
+        """
+        CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, parent_project_id INTEGER, project_uuid TEXT DEFAULT '',
+            folder_path TEXT UNIQUE NOT NULL, title TEXT UNIQUE NOT NULL COLLATE NOCASE, platform TEXT DEFAULT 'Python',
+            created_date TEXT DEFAULT '', description TEXT DEFAULT '', target_date TEXT DEFAULT '', actual_date TEXT DEFAULT '',
+            status TEXT DEFAULT 'In Progress', brag TEXT DEFAULT 'Green', comments TEXT DEFAULT '', config_json TEXT DEFAULT '{}',
+            is_test_locked INTEGER DEFAULT 0, warnings_json TEXT DEFAULT '[]',
+            is_deleted INTEGER DEFAULT 0, deleted_at TEXT DEFAULT '',
+            updated_by TEXT DEFAULT 'u', updated_from TEXT DEFAULT 'h', updated_at TEXT DEFAULT '2026-12-30T10:00:00'
+        );
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT DEFAULT '', updated_by TEXT DEFAULT '', updated_from TEXT DEFAULT '', updated_at TEXT DEFAULT '2026-12-30T10:00:00');
+        INSERT INTO settings(key, value) VALUES('schema_version', '4');
+        INSERT INTO projects(folder_path, title, status, is_deleted, deleted_at, updated_at)
+            VALUES('C:/Tmp/Active', 'ActiveProj', 'In Progress', 0, '', '2026-12-30T10:00:00');
+        INSERT INTO projects(folder_path, title, status, is_deleted, deleted_at, updated_at)
+            VALUES('C:/Tmp/Gone', 'GoneProj', 'In Progress', 1, '2026-12-30T12:00:00', '2026-12-30T12:00:00');
+        """
+    )
+    con.commit()
+    con.close()
+
+    repo = HubRepository(dbp)
+    active = repo.list_projects(include_removed=True)
+    assert [p.title for p in active] == ["ActiveProj"]
+    assert isinstance(active[0].status_at, float) and active[0].status_at > 0.0
+    assert isinstance(active[0].updated_at, float) and active[0].updated_at > 0.0
+
+    with repo.connect() as con2:
+        cols = [str(r[1]) for r in con2.execute("PRAGMA table_info(projects)").fetchall()]
+        assert "is_deleted" not in cols and "deleted_at" not in cols
+        assert cols[cols.index("status") + 1] == "status_at"
+        st, st_at, upd_at = con2.execute(
+            "SELECT status, status_at, updated_at FROM projects WHERE title = 'GoneProj'"
+        ).fetchone()
+        assert st == "Deleted" and isinstance(st_at, float) and st_at > 0.0 and isinstance(upd_at, float)
+

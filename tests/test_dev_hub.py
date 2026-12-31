@@ -167,9 +167,20 @@ def test_03_core_6_table_sqlite_schema_and_migration() -> str:
         hd_res = bk.hard_delete_entity("task", int(t_aud["id"]), db_path=dbp)
         assert hd_res["ok"] and hd_res.get("status") == "Deleted", hd_res
         con_hd = sqlite3.connect(str(dbp))
-        st_hd, isd_hd, uf_hd = con_hd.execute("SELECT status, is_deleted, updated_from FROM tasks WHERE id = ?", (int(t_aud["id"]),)).fetchone()
+        st_hd, st_at_hd, uf_hd, upd_at_hd = con_hd.execute(
+            "SELECT status, status_at, updated_from, updated_at FROM tasks WHERE id = ?", (int(t_aud["id"]),)
+        ).fetchone()
+        for tbl_c in ("projects", "workspaces", "tasks", "llms", "settings", "enhancements"):
+            tinfo_c = con_hd.execute(f'PRAGMA table_info("{tbl_c}")').fetchall()
+            cnames_c = [str(r[1]) for r in tinfo_c]
+            assert "is_deleted" not in cnames_c and "deleted_at" not in cnames_c, (tbl_c, cnames_c)
+            if "status" in cnames_c:
+                assert cnames_c[cnames_c.index("status") + 1] == "status_at", (tbl_c, cnames_c)
+            for r_c in tinfo_c:
+                if str(r_c[1]).endswith("_at"):
+                    assert str(r_c[2]).upper() == "REAL", (tbl_c, r_c[1], r_c[2])
         con_hd.close()
-        assert st_hd == "Deleted" and int(isd_hd) == 1 and "test_03_core_6_table_sqlite_schema_and_migration" in str(uf_hd), (st_hd, isd_hd, uf_hd)
+        assert st_hd == "Deleted" and isinstance(st_at_hd, float) and st_at_hd > 0 and isinstance(upd_at_hd, float) and "test_03_core_6_table_sqlite_schema_and_migration" in str(uf_hd), (st_hd, st_at_hd, uf_hd, upd_at_hd)
         assert not any(int(t["id"]) == int(t_aud["id"]) for p in bk.query_projects_db(include_deleted=True, db_path=dbp) for t in (p.get("tasks") or []))
         assert not any(int(d["id"]) == int(t_aud["id"]) and d["entity_type"] == "task" for d in bk.list_deleted_entities(db_path=dbp))
         assert bk.restore_deleted_entity("task", int(t_aud["id"]), db_path=dbp)["ok"] is False
@@ -690,15 +701,17 @@ def test_09_enhancements_backend_and_cline_regression_export() -> str:
             app_area="IT Services (Localhost / SSH / WinRM / RDP)", ui_element="Remote RDP (Windows :3389 / mstsc)",
             priority="Medium", db_path=dbp,
         )
-        assert e1["created_at"] and not e1["closed_at"]
+        assert isinstance(e1["created_at"], float) and e1["created_at"] > 0 and e1["closed_at"] is None
+        assert isinstance(e1["status_at"], float) and e1["status_at"] > 0
         ex = bk.export_enhancements_for_cline(Path(td) / "queue", db_path=dbp)
         assert ex["count"] == 2 and Path(ex["md_path"]).is_file() and Path(ex["json_path"]).is_file()
         md = Path(ex["md_path"]).read_text(encoding="utf-8")
         assert "tests/test_dev_hub.py" in md and "tests/hub_regression_runner.py" in md and "LocalLLM toggle stall" in md
         cl = bk.close_enhancement(int(e1["id"]), notes="Resolved", db_path=dbp)
-        assert cl["status"] == "Closed" and cl["closed_at"]
+        assert cl["status"] == "Closed" and isinstance(cl["closed_at"], float) and cl["closed_at"] > 0
+        assert isinstance(cl["status_at"], float) and cl["status_at"] >= e1["status_at"]
         ro = bk.reopen_enhancement(int(e1["id"]), db_path=dbp)
-        assert ro["status"] == "Open" and ro["closed_at"] == ""
+        assert ro["status"] == "Open" and ro["closed_at"] is None
     return "Enhancements CRUD, auto Created/Closed timestamps & Cline + Regression Pack export verified"
 
 

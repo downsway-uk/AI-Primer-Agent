@@ -14,6 +14,7 @@ import re
 import socket
 import sqlite3
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -35,11 +36,66 @@ from models import (
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 AUDIT_TAIL_COLS = ("updated_by", "updated_from", "updated_at")
 _INTERNAL_AUDIT_FILES = frozenset({"storage.py", "hub_db.py", "hub_db_v3.py", "hub_db_targets.py"})
 _NOT_DELETED_SQL = "LOWER(COALESCE(status, '')) != 'deleted'"
+_ACTIVE_STATUS_SQL = "LOWER(COALESCE(status, '')) NOT IN ('deleted', 'removed')"
+_RESTORE_DEFAULT_STATUS: dict[str, str] = {
+    "projects": "In Progress",
+    "workspaces": "Active",
+    "tasks": "Not Started",
+    "enhancements": "Open",
+}
+_STATUS_TABLES: frozenset[str] = frozenset({"projects", "workspaces", "tasks", "enhancements"})
+_NULLABLE_AT_COLS: frozenset[str] = frozenset({"closed_at", "verified_at"})
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def now_ts() -> float:
+    """Return current Unix epoch timestamp as float (sortable numerically in SQLite REAL columns)."""
+    return round(time.time(), 6)
+
+
+def to_epoch_ts(val: Any, *, allow_none: bool = False) -> float | None:
+    """Convert float/int/ISO-8601 datetime string into Unix epoch float (or None when empty & allow_none)."""
+    if val is None or val == "":
+        return None if allow_none else 0.0
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        return None if (allow_none and fval <= 0.0) else fval
+    raw = str(val).strip()
+    if not raw:
+        return None if allow_none else 0.0
+    try:
+        fval = float(raw)
+        return None if (allow_none and fval <= 0.0) else fval
+    except ValueError:
+        pass
+    try:
+        return round(dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp(), 6)
+    except ValueError:
+        return None if allow_none else 0.0
+
+
+def format_ts(val: Any, *, short: bool = False) -> str:
+    """Format a float Unix timestamp (or legacy ISO string) into human-readable local datetime text."""
+    ts = to_epoch_ts(val, allow_none=True)
+    if ts is None or ts <= 0.0:
+        return ""
+    try:
+        d = dt.datetime.fromtimestamp(ts)
+        return d.strftime("%Y-%m-%d %H:%M") if short else d.strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _resolve_status_at(old_status: Any, new_status: Any, old_status_at: Any, now_val: float) -> float:
+    """Return now_val if status changed or old status_at is unset; otherwise preserve existing status_at."""
+    old_ts = to_epoch_ts(old_status_at, allow_none=True)
+    if str(old_status or "").strip() != str(new_status or "").strip() or not old_ts or old_ts <= 0.0:
+        return now_val
+    return old_ts
 
 
 def _detect_host_tag() -> str:
@@ -72,15 +128,16 @@ def _detect_program_and_caller() -> tuple[str, str]:
     return prog, f"{prog}:<module>"
 
 
-def build_audit_stamp(host_tag: str, *, timestamp: str = "") -> AuditStamp:
+def build_audit_stamp(host_tag: str, *, timestamp: float | str | None = None) -> AuditStamp:
     """Create an immutable (updated_by, updated_from, updated_at) stamp with host | program | module:function."""
     prog, caller = _detect_program_and_caller()
-    now_iso = timestamp or dt.datetime.now().isoformat(timespec="seconds")
+    ts_val = to_epoch_ts(timestamp, allow_none=True) if timestamp not in (None, "") else None
+    now_val = ts_val if (ts_val is not None and ts_val > 0.0) else now_ts()
     try:
         user = getpass.getuser() or "local"
     except OSError:
         user = "local"
-    return AuditStamp(updated_by=user, updated_from=f"{host_tag} | {prog} | {caller}", updated_at=now_iso)
+    return AuditStamp(updated_by=user, updated_from=f"{host_tag} | {prog} | {caller}", updated_at=now_val)
 
 
 def make_short_name(raw: str) -> str:
@@ -100,10 +157,12 @@ def build_canonical_workspace_key(item: WorkspaceInput) -> str:
 def _row_to_project(row: sqlite3.Row) -> ProjectRecord:
     return ProjectRecord(
         id=int(row["id"]), title=str(row["title"]), folder_path=str(row["folder_path"]),
-        platform=str(row["platform"]), status=str(row["status"]), description=str(row["description"]),
+        platform=str(row["platform"]), status=str(row["status"]),
+        status_at=float(to_epoch_ts(row["status_at"]) or 0.0),
+        description=str(row["description"]),
         parent_project_id=row["parent_project_id"], project_uuid=str(row["project_uuid"]),
-        is_deleted=bool(row["is_deleted"]), updated_by=str(row["updated_by"]),
-        updated_from=str(row["updated_from"]), updated_at=str(row["updated_at"]),
+        updated_by=str(row["updated_by"]), updated_from=str(row["updated_from"]),
+        updated_at=float(to_epoch_ts(row["updated_at"]) or 0.0),
     )
 
 
@@ -116,8 +175,9 @@ def _row_to_workspace(row: sqlite3.Row) -> WorkspaceRecord:
         uri_or_path=str(row["uri_or_path"]), project_id=row["project_id"],
         parent_workspace_id=row["parent_workspace_id"], enabled=bool(row["enabled"]),
         is_default=bool(row["is_default"]), status=str(row["status"]),
-        is_deleted=bool(row["is_deleted"]), updated_by=str(row["updated_by"]),
-        updated_from=str(row["updated_from"]), updated_at=str(row["updated_at"]),
+        status_at=float(to_epoch_ts(row["status_at"]) or 0.0),
+        updated_by=str(row["updated_by"]), updated_from=str(row["updated_from"]),
+        updated_at=float(to_epoch_ts(row["updated_at"]) or 0.0),
     )
 
 
@@ -125,13 +185,14 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
     return TaskRecord(
         id=int(row["id"]), project_id=int(row["project_id"]), title=str(row["title"]),
         task_dir=str(row["task_dir"]), item_type=str(row["item_type"]), priority=str(row["priority"]),
-        status=str(row["status"]), platform=str(row["platform"]), description=str(row["description"]),
+        status=str(row["status"]), status_at=float(to_epoch_ts(row["status_at"]) or 0.0),
+        platform=str(row["platform"]), description=str(row["description"]),
         comments=str(row["comments"]), workspace_id=row["workspace_id"],
         parent_task_id=row["parent_task_id"], schedule_type=str(row["schedule_type"]),
         schedule_cadence=str(row["schedule_cadence"]), schedule_time=str(row["schedule_time"]),
         app_area=str(row["app_area"]), ui_element=str(row["ui_element"]),
-        is_deleted=bool(row["is_deleted"]), updated_by=str(row["updated_by"]),
-        updated_from=str(row["updated_from"]), updated_at=str(row["updated_at"]),
+        updated_by=str(row["updated_by"]), updated_from=str(row["updated_from"]),
+        updated_at=float(to_epoch_ts(row["updated_at"]) or 0.0),
     )
 
 
@@ -141,7 +202,8 @@ def _row_to_llm(row: sqlite3.Row) -> LlmSlotRecord:
         provider=str(row["provider"]), base_url=str(row["base_url"]), model=str(row["model"]),
         context_window=int(row["context_window"]), max_tokens=int(row["max_tokens"]),
         enabled=bool(row["enabled"]), updated_by=str(row["updated_by"]),
-        updated_from=str(row["updated_from"]), updated_at=str(row["updated_at"]),
+        updated_from=str(row["updated_from"]),
+        updated_at=float(to_epoch_ts(row["updated_at"]) or 0.0),
     )
 
 
@@ -204,21 +266,22 @@ class HubRepository:
             if cur is None:
                 self._disambiguate_deleted_title(con, "projects", payload.title)
                 con.execute(
-                    "INSERT INTO projects(project_uuid, folder_path, title, platform, created_date, description, status, updated_by, updated_from, updated_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (str(uuid.uuid4()), payload.folder_path, payload.title, payload.platform, today, payload.description, payload.status, stamp.updated_by, stamp.updated_from, stamp.updated_at),
+                    "INSERT INTO projects(project_uuid, folder_path, title, platform, created_date, description, status, status_at, updated_by, updated_from, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (str(uuid.uuid4()), payload.folder_path, payload.title, payload.platform, today, payload.description, payload.status, stamp.updated_at, stamp.updated_by, stamp.updated_from, stamp.updated_at),
                 )
             else:
+                st_at = _resolve_status_at(cur["status"], payload.status, cur["status_at"], stamp.updated_at)
                 con.execute(
-                    "UPDATE projects SET title=?, platform=?, description=?, status=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
-                    (payload.title, payload.platform, payload.description, payload.status, stamp.updated_by, stamp.updated_from, stamp.updated_at, int(cur["id"])),
+                    "UPDATE projects SET title=?, platform=?, description=?, status=?, status_at=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
+                    (payload.title, payload.platform, payload.description, payload.status, st_at, stamp.updated_by, stamp.updated_from, stamp.updated_at, int(cur["id"])),
                 )
             row = con.execute("SELECT * FROM projects WHERE lower(folder_path) = lower(?)", (payload.folder_path,)).fetchone()
             return _row_to_project(row)
 
     def list_projects(self, *, include_removed: bool = False) -> list[ProjectRecord]:
         self.init_schema()
-        cond = _NOT_DELETED_SQL if include_removed else f"COALESCE(is_deleted, 0) = 0 AND {_NOT_DELETED_SQL}"
+        cond = _NOT_DELETED_SQL if include_removed else _ACTIVE_STATUS_SQL
         with self.connect() as con:
             rows = con.execute(f"SELECT * FROM projects WHERE {cond} ORDER BY updated_at DESC, title ASC").fetchall()
             return [_row_to_project(r) for r in rows]
@@ -235,21 +298,22 @@ class HubRepository:
             if cur is None:
                 self._disambiguate_deleted_title(con, "workspaces", payload.title)
                 con.execute(
-                    "INSERT INTO workspaces(project_id, parent_workspace_id, target_type, canonical_key, short_name, title, host, port, protocol, service_app, os_type, uri_or_path, enabled, is_default, status, updated_by, updated_from, updated_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)",
-                    (payload.project_id, payload.parent_workspace_id, payload.target_type.value, ckey, make_short_name(payload.title), payload.title, payload.host, payload.port, payload.protocol, payload.service_app, payload.os_type, payload.uri_or_path, int(payload.enabled), int(payload.is_default), stamp.updated_by, stamp.updated_from, stamp.updated_at),
+                    "INSERT INTO workspaces(project_id, parent_workspace_id, target_type, canonical_key, short_name, title, host, port, protocol, service_app, os_type, uri_or_path, enabled, is_default, status, status_at, updated_by, updated_from, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (payload.project_id, payload.parent_workspace_id, payload.target_type.value, ckey, make_short_name(payload.title), payload.title, payload.host, payload.port, payload.protocol, payload.service_app, payload.os_type, payload.uri_or_path, int(payload.enabled), int(payload.is_default), payload.status, stamp.updated_at, stamp.updated_by, stamp.updated_from, stamp.updated_at),
                 )
             else:
+                st_at = _resolve_status_at(cur["status"], payload.status, cur["status_at"], stamp.updated_at)
                 con.execute(
-                    "UPDATE workspaces SET title=?, host=?, port=?, protocol=?, service_app=?, os_type=?, uri_or_path=?, enabled=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
-                    (payload.title, payload.host, payload.port, payload.protocol, payload.service_app, payload.os_type, payload.uri_or_path, int(payload.enabled), stamp.updated_by, stamp.updated_from, stamp.updated_at, int(cur["id"])),
+                    "UPDATE workspaces SET title=?, host=?, port=?, protocol=?, service_app=?, os_type=?, uri_or_path=?, enabled=?, status=?, status_at=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
+                    (payload.title, payload.host, payload.port, payload.protocol, payload.service_app, payload.os_type, payload.uri_or_path, int(payload.enabled), payload.status, st_at, stamp.updated_by, stamp.updated_from, stamp.updated_at, int(cur["id"])),
                 )
             row = con.execute("SELECT * FROM workspaces WHERE canonical_key = ?", (ckey,)).fetchone()
             return _row_to_workspace(row)
 
     def list_workspaces(self, *, include_removed: bool = False) -> list[WorkspaceRecord]:
         self.init_schema()
-        cond = _NOT_DELETED_SQL if include_removed else f"COALESCE(is_deleted, 0) = 0 AND {_NOT_DELETED_SQL}"
+        cond = _NOT_DELETED_SQL if include_removed else _ACTIVE_STATUS_SQL
         with self.connect() as con:
             rows = con.execute(f"SELECT * FROM workspaces WHERE {cond} ORDER BY target_type ASC, lower(title) ASC").fetchall()
             return [_row_to_workspace(r) for r in rows]
@@ -266,24 +330,23 @@ class HubRepository:
             if cur is None:
                 self._disambiguate_deleted_title(con, "tasks", payload.title, project_id=payload.project_id)
                 con.execute(
-                    "INSERT INTO tasks(project_id, workspace_id, parent_task_id, task_dir, item_type, priority, schedule_type, schedule_cadence, schedule_time, app_area, ui_element, title, platform, created_date, description, status, comments, updated_by, updated_from, updated_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (payload.project_id, payload.workspace_id, payload.parent_task_id, payload.task_dir, payload.item_type.value, payload.priority.value, payload.schedule_type.value, payload.schedule_cadence, payload.schedule_time, payload.app_area, payload.ui_element, payload.title, payload.platform, today, payload.description, payload.status.value, payload.comments, stamp.updated_by, stamp.updated_from, stamp.updated_at),
+                    "INSERT INTO tasks(project_id, workspace_id, parent_task_id, task_dir, item_type, priority, schedule_type, schedule_cadence, schedule_time, app_area, ui_element, title, platform, created_date, description, status, status_at, comments, updated_by, updated_from, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (payload.project_id, payload.workspace_id, payload.parent_task_id, payload.task_dir, payload.item_type.value, payload.priority.value, payload.schedule_type.value, payload.schedule_cadence, payload.schedule_time, payload.app_area, payload.ui_element, payload.title, payload.platform, today, payload.description, payload.status.value, stamp.updated_at, payload.comments, stamp.updated_by, stamp.updated_from, stamp.updated_at),
                 )
             else:
+                st_at = _resolve_status_at(cur["status"], payload.status.value, cur["status_at"], stamp.updated_at)
                 con.execute(
-                    "UPDATE tasks SET title=?, item_type=?, priority=?, status=?, description=?, comments=?, app_area=?, ui_element=?, schedule_type=?, schedule_cadence=?, schedule_time=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
-                    (payload.title, payload.item_type.value, payload.priority.value, payload.status.value, payload.description, payload.comments, payload.app_area, payload.ui_element, payload.schedule_type.value, payload.schedule_cadence, payload.schedule_time, stamp.updated_by, stamp.updated_from, stamp.updated_at, int(cur["id"])),
+                    "UPDATE tasks SET title=?, item_type=?, priority=?, status=?, status_at=?, description=?, comments=?, app_area=?, ui_element=?, schedule_type=?, schedule_cadence=?, schedule_time=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
+                    (payload.title, payload.item_type.value, payload.priority.value, payload.status.value, st_at, payload.description, payload.comments, payload.app_area, payload.ui_element, payload.schedule_type.value, payload.schedule_cadence, payload.schedule_time, stamp.updated_by, stamp.updated_from, stamp.updated_at, int(cur["id"])),
                 )
             row = con.execute("SELECT * FROM tasks WHERE lower(task_dir) = lower(?)", (payload.task_dir,)).fetchone()
             return _row_to_task(row)
 
     def list_tasks(self, *, project_id: int | None = None, include_removed: bool = False) -> list[TaskRecord]:
         self.init_schema()
-        clauses = [_NOT_DELETED_SQL]
+        clauses = [_NOT_DELETED_SQL if include_removed else _ACTIVE_STATUS_SQL]
         params: list[Any] = []
-        if not include_removed:
-            clauses.append("COALESCE(is_deleted, 0) = 0")
         if project_id is not None:
             clauses.append("project_id = ?")
             params.append(project_id)
@@ -347,8 +410,8 @@ class HubRepository:
         with self.connect() as con:
             for table, where_sql, params in self._lifecycle_targets(kind, entity_id):
                 affected += con.execute(
-                    f'UPDATE "{table}" SET is_deleted=1, deleted_at=?, updated_by=?, updated_from=?, updated_at=? WHERE ({where_sql}) AND {_NOT_DELETED_SQL}',
-                    (stamp.updated_at, stamp.updated_by, stamp.updated_from, stamp.updated_at, *params),
+                    f'UPDATE "{table}" SET status=?, status_at=?, updated_by=?, updated_from=?, updated_at=? WHERE ({where_sql}) AND {_NOT_DELETED_SQL}',
+                    (ItemStatus.REMOVED.value, stamp.updated_at, stamp.updated_by, stamp.updated_from, stamp.updated_at, *params),
                 ).rowcount
         return affected
 
@@ -358,21 +421,22 @@ class HubRepository:
         affected = 0
         with self.connect() as con:
             for table, where_sql, params in self._lifecycle_targets(kind, entity_id):
+                def_st = _RESTORE_DEFAULT_STATUS.get(table, "Open")
                 affected += con.execute(
-                    f'UPDATE "{table}" SET is_deleted=0, deleted_at=\'\', updated_by=?, updated_from=?, updated_at=? WHERE ({where_sql}) AND {_NOT_DELETED_SQL}',
-                    (stamp.updated_by, stamp.updated_from, stamp.updated_at, *params),
+                    f'UPDATE "{table}" SET status=?, status_at=?, updated_by=?, updated_from=?, updated_at=? WHERE ({where_sql}) AND LOWER(COALESCE(status, \'\')) = \'removed\'',
+                    (def_st, stamp.updated_at, stamp.updated_by, stamp.updated_from, stamp.updated_at, *params),
                 ).rowcount
         return affected
 
     def delete_forever(self, kind: EntityKind, entity_id: int) -> int:
-        """Mark record(s) status='Deleted' so they stay in DB for diagnostics but never appear in the UI."""
+        """Mark record(s) status='Deleted' (+ status_at) so they stay in DB for diagnostics but never appear in the UI."""
         self.init_schema()
         stamp = build_audit_stamp(self._host_tag)
         affected = 0
         with self.connect() as con:
             for table, where_sql, params in self._lifecycle_targets(kind, entity_id):
                 affected += con.execute(
-                    f'UPDATE "{table}" SET status=?, is_deleted=1, deleted_at=?, updated_by=?, updated_from=?, updated_at=? WHERE ({where_sql})',
+                    f'UPDATE "{table}" SET status=?, status_at=?, updated_by=?, updated_from=?, updated_at=? WHERE ({where_sql})',
                     (ItemStatus.DELETED.value, stamp.updated_at, stamp.updated_by, stamp.updated_from, stamp.updated_at, *params),
                 ).rowcount
         log.info("Marked %s #%d status=Deleted (%d row(s))", kind, entity_id, affected)
@@ -426,6 +490,7 @@ _DDL_PROJECTS = """CREATE TABLE IF NOT EXISTS projects (
     target_date TEXT NOT NULL DEFAULT '',
     actual_date TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'In Progress',
+    status_at REAL NOT NULL DEFAULT 0.0,
     brag TEXT NOT NULL DEFAULT 'Green',
     comments TEXT NOT NULL DEFAULT '',
     config_json TEXT NOT NULL DEFAULT '{}',
@@ -437,11 +502,9 @@ _DDL_PROJECTS = """CREATE TABLE IF NOT EXISTS projects (
     preferred_ide TEXT NOT NULL DEFAULT '',
     is_test_locked INTEGER NOT NULL DEFAULT 0,
     warnings_json TEXT NOT NULL DEFAULT '[]',
-    is_deleted INTEGER NOT NULL DEFAULT 0,
-    deleted_at TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL DEFAULT '',
     updated_from TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT ''
+    updated_at REAL NOT NULL DEFAULT 0.0
 )"""
 
 _DDL_WORKSPACES = """CREATE TABLE IF NOT EXISTS workspaces (
@@ -462,11 +525,10 @@ _DDL_WORKSPACES = """CREATE TABLE IF NOT EXISTS workspaces (
     enabled INTEGER NOT NULL DEFAULT 1,
     is_default INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'Active',
-    is_deleted INTEGER NOT NULL DEFAULT 0,
-    deleted_at TEXT NOT NULL DEFAULT '',
+    status_at REAL NOT NULL DEFAULT 0.0,
     updated_by TEXT NOT NULL DEFAULT '',
     updated_from TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT ''
+    updated_at REAL NOT NULL DEFAULT 0.0
 )"""
 
 _DDL_TASKS = """CREATE TABLE IF NOT EXISTS tasks (
@@ -489,6 +551,7 @@ _DDL_TASKS = """CREATE TABLE IF NOT EXISTS tasks (
     target_date TEXT NOT NULL DEFAULT '',
     actual_date TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'Not Started',
+    status_at REAL NOT NULL DEFAULT 0.0,
     brag TEXT NOT NULL DEFAULT '',
     comments TEXT NOT NULL DEFAULT '',
     agent TEXT NOT NULL DEFAULT '',
@@ -502,12 +565,10 @@ _DDL_TASKS = """CREATE TABLE IF NOT EXISTS tasks (
     is_test_locked INTEGER NOT NULL DEFAULT 0,
     verification_status TEXT NOT NULL DEFAULT 'Not Checked',
     verification_notes TEXT NOT NULL DEFAULT '',
-    verified_at TEXT NOT NULL DEFAULT '',
-    is_deleted INTEGER NOT NULL DEFAULT 0,
-    deleted_at TEXT NOT NULL DEFAULT '',
+    verified_at REAL,
     updated_by TEXT NOT NULL DEFAULT '',
     updated_from TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL DEFAULT 0.0,
     UNIQUE(project_id, title COLLATE NOCASE)
 )"""
 
@@ -524,7 +585,7 @@ _DDL_LLMS = """CREATE TABLE IF NOT EXISTS llms (
     enabled INTEGER NOT NULL DEFAULT 1,
     updated_by TEXT NOT NULL DEFAULT '',
     updated_from TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT ''
+    updated_at REAL NOT NULL DEFAULT 0.0
 )"""
 
 _DDL_SETTINGS = """CREATE TABLE IF NOT EXISTS settings (
@@ -532,7 +593,7 @@ _DDL_SETTINGS = """CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL DEFAULT '',
     updated_from TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT ''
+    updated_at REAL NOT NULL DEFAULT 0.0
 )"""
 
 _DDL_ENHANCEMENTS = """CREATE TABLE IF NOT EXISTS enhancements (
@@ -544,8 +605,9 @@ _DDL_ENHANCEMENTS = """CREATE TABLE IF NOT EXISTS enhancements (
     ui_element TEXT NOT NULL DEFAULT 'General',
     priority TEXT NOT NULL DEFAULT 'Medium',
     status TEXT NOT NULL DEFAULT 'Open',
-    created_at TEXT NOT NULL DEFAULT '',
-    closed_at TEXT NOT NULL DEFAULT '',
+    status_at REAL NOT NULL DEFAULT 0.0,
+    created_at REAL NOT NULL DEFAULT 0.0,
+    closed_at REAL,
     project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
     workspace_id INTEGER REFERENCES workspaces(id) ON DELETE SET NULL,
     task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
@@ -554,11 +616,9 @@ _DDL_ENHANCEMENTS = """CREATE TABLE IF NOT EXISTS enhancements (
     task_title TEXT NOT NULL DEFAULT '',
     project_folder TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
-    is_deleted INTEGER NOT NULL DEFAULT 0,
-    deleted_at TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL DEFAULT '',
     updated_from TEXT NOT NULL DEFAULT '',
-    updated_at TEXT NOT NULL DEFAULT ''
+    updated_at REAL NOT NULL DEFAULT 0.0
 )"""
 
 _INDEXES_SQL = """
@@ -703,7 +763,7 @@ def _needs_v3_migration(con: sqlite3.Connection) -> bool:
         return True
     if "settings" in tbls:
         row = con.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()
-        if row and str(row[0]) == SCHEMA_V3_VERSION and set(SCHEMA_V3_TABLES).issubset(tbls):
+        if row and str(row[0]) in ("4", "5", SCHEMA_V3_VERSION):
             return False
     return True
 
@@ -800,19 +860,13 @@ def _migrate_v2_to_v3(con: sqlite3.Connection, audit_ctx: tuple[str, str, str]) 
         for lt in _LEGACY_TABLES:
             if lt in tbls:
                 con.execute(f'DROP TABLE IF EXISTS "{lt}"')
-        _rebuild_clean_table(con, "projects", _DDL_PROJECTS, [
-            "id", "parent_project_id", "project_uuid", "folder_path", "title", "platform",
-            "created_date", "description", "target_date", "actual_date", "status", "brag",
-            "comments", "config_json", "is_test_locked", "warnings_json",
-            "updated_by", "updated_from", "updated_at",
-        ])
-        _rebuild_clean_table(con, "tasks", _DDL_TASKS, [
-            "id", "project_id", "workspace_id", "task_dir", "title", "platform", "created_date",
-            "description", "target_date", "actual_date", "status", "brag", "comments", "agent",
-            "llm_provider", "llm_model", "llm_base_url", "llm_slot", "inherit_parent_config",
-            "config_override_json", "is_test_locked", "verification_status", "verification_notes",
-            "verified_at", "updated_by", "updated_from", "updated_at",
-        ])
+        for tbl_del in ("projects", "workspaces", "tasks", "enhancements"):
+            if tbl_del in tbls:
+                cset = {str(r[1]) for r in con.execute(f'PRAGMA table_info("{tbl_del}")').fetchall()}
+                if "is_deleted" in cset and "status" in cset:
+                    con.execute(f'UPDATE "{tbl_del}" SET status = \'Deleted\' WHERE COALESCE(is_deleted, 0) = 1')
+        _rebuild_clean_table(con, "projects", _DDL_PROJECTS, _ddl_column_names(_DDL_PROJECTS))
+        _rebuild_clean_table(con, "tasks", _DDL_TASKS, _ddl_column_names(_DDL_TASKS))
         con.executescript(SCHEMA_V3_SQL)
         for tbl in SCHEMA_V3_TABLES:
             con.execute(
@@ -831,7 +885,7 @@ def _migrate_v2_to_v3(con: sqlite3.Connection, audit_ctx: tuple[str, str, str]) 
         con.execute("PRAGMA foreign_keys = ON;")
 
 
-def ensure_default_localhost_workspace(con: sqlite3.Connection, audit_ctx: tuple[str, str, str]) -> None:
+def ensure_default_localhost_workspace(con: sqlite3.Connection, audit_ctx: tuple[str, str, Any]) -> None:
     """Seed a single default 'localhost' Workspace if no non-deleted computer workspace exists yet."""
     cnt = int(
         con.execute(
@@ -840,26 +894,25 @@ def ensure_default_localhost_workspace(con: sqlite3.Connection, audit_ctx: tuple
     )
     if cnt > 0:
         return
-    ub, uf, now_iso = audit_ctx
+    ub, uf, raw_ts = audit_ctx
+    ts_val = float(to_epoch_ts(raw_ts) or now_ts())
     host_os = detect_host_os_label()
     comp_name = (os.environ.get("COMPUTERNAME") or platform.node() or "localhost").strip() or "localhost"
     ckey = build_canonical_target_key("computer", name="localhost", host="127.0.0.1", protocol="local")
     con.execute(
         "INSERT OR IGNORE INTO workspaces("
         "project_id, parent_workspace_id, target_type, canonical_key, short_name, title, host, port, "
-        "protocol, service_app, os_type, uri_or_path, metadata_json, enabled, is_default, status, "
+        "protocol, service_app, os_type, uri_or_path, metadata_json, enabled, is_default, status, status_at, "
         "updated_by, updated_from, updated_at"
-        ") VALUES(NULL, NULL, 'computer', ?, 'localhost', 'localhost', '127.0.0.1', 0, 'local', '', ?, '', ?, 1, 1, 'Active', ?, ?, ?)",
-        (ckey, host_os, json.dumps({"hostname": comp_name, "default_local": True}), ub, uf, now_iso),
+        ") VALUES(NULL, NULL, 'computer', ?, 'localhost', 'localhost', '127.0.0.1', 0, 'local', '', ?, '', ?, 1, 1, 'Active', ?, ?, ?, ?)",
+        (ckey, host_os, json.dumps({"hostname": comp_name, "default_local": True}), ts_val, ub, uf, ts_val),
     )
-
 
 
 def _ensure_additive_columns(con: sqlite3.Connection) -> None:
     additions: dict[str, list[tuple[str, str]]] = {
         "projects": [
-            ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
-            ("deleted_at", "TEXT NOT NULL DEFAULT ''"),
+            ("status_at", "REAL NOT NULL DEFAULT 0.0"),
             ("github_repo_url", "TEXT NOT NULL DEFAULT ''"),
             ("github_local_dir", "TEXT NOT NULL DEFAULT ''"),
             ("subcategories_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -869,12 +922,10 @@ def _ensure_additive_columns(con: sqlite3.Connection) -> None:
         ],
         "workspaces": [
             ("status", "TEXT NOT NULL DEFAULT 'Active'"),
-            ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
-            ("deleted_at", "TEXT NOT NULL DEFAULT ''"),
+            ("status_at", "REAL NOT NULL DEFAULT 0.0"),
         ],
         "tasks": [
-            ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
-            ("deleted_at", "TEXT NOT NULL DEFAULT ''"),
+            ("status_at", "REAL NOT NULL DEFAULT 0.0"),
             ("parent_task_id", "INTEGER REFERENCES tasks(id) ON DELETE SET NULL"),
             ("item_type", "TEXT NOT NULL DEFAULT 'Task'"),
             ("priority", "TEXT NOT NULL DEFAULT 'Medium'"),
@@ -886,14 +937,13 @@ def _ensure_additive_columns(con: sqlite3.Connection) -> None:
             ("schedule_time", "TEXT NOT NULL DEFAULT ''"),
         ],
         "enhancements": [
+            ("status_at", "REAL NOT NULL DEFAULT 0.0"),
             ("project_id", "INTEGER REFERENCES projects(id) ON DELETE SET NULL"),
             ("workspace_id", "INTEGER REFERENCES workspaces(id) ON DELETE SET NULL"),
             ("task_id", "INTEGER REFERENCES tasks(id) ON DELETE SET NULL"),
             ("project_name", "TEXT NOT NULL DEFAULT ''"),
             ("workspace_name", "TEXT NOT NULL DEFAULT ''"),
             ("task_title", "TEXT NOT NULL DEFAULT ''"),
-            ("is_deleted", "INTEGER NOT NULL DEFAULT 0"),
-            ("deleted_at", "TEXT NOT NULL DEFAULT ''"),
         ],
     }
     for tbl, col_defs in additions.items():
@@ -979,15 +1029,52 @@ def _deduplicate_unique_titles(
         con.execute(f'UPDATE "{table}" SET "{col}" = ? WHERE id = ?', (cand, rid))
 
 
-def _ensure_schema_conformance(con: sqlite3.Connection) -> bool:
+def _normalize_table_timestamps(con: sqlite3.Connection, table: str, now_val: float) -> None:
+    """Convert legacy ISO/TEXT *_at values to REAL float (or NULL for nullable *_at) and backfill status_at."""
+    cols = [str(r[1]) for r in con.execute(f'PRAGMA table_info("{table}")').fetchall()]
+    at_cols = [c for c in cols if c.endswith("_at")]
+    if not at_cols:
+        return
+    col_sql = ", ".join(f'"{c}"' for c in ["rowid", *at_cols])
+    for row in con.execute(f'SELECT {col_sql} FROM "{table}"').fetchall():
+        rowid, updates, upd_ts = row[0], {}, None
+        for idx, cname in enumerate(at_cols, start=1):
+            raw = row[idx]
+            conv = to_epoch_ts(raw, allow_none=(cname in _NULLABLE_AT_COLS))
+            if cname == "updated_at":
+                conv = float(conv) if (conv and conv > 0.0) else now_val
+                upd_ts = conv
+            if raw != conv or isinstance(raw, str):
+                updates[cname] = conv
+        for backfill_col in ("status_at", "created_at"):
+            if backfill_col in at_cols:
+                cur_v = updates.get(backfill_col, row[at_cols.index(backfill_col) + 1])
+                if not ((to_epoch_ts(cur_v, allow_none=True) or 0.0) > 0.0):
+                    updates[backfill_col] = upd_ts or now_val
+        if updates:
+            set_sql = ", ".join(f'"{k}" = ?' for k in updates)
+            con.execute(f'UPDATE "{table}" SET {set_sql} WHERE rowid = ?', (*updates.values(), rowid))
+
+
+def _ensure_schema_conformance(con: sqlite3.Connection, now_val: float | None = None) -> bool:
+    eff_now = float(now_val) if now_val else now_ts()
     to_fix: list[tuple[str, str, dict[str, str]]] = []
     for tbl, ddl in _CANONICAL_TABLE_DDLS:
-        cols = [str(r[1]) for r in con.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+        tinfo = con.execute(f'PRAGMA table_info("{tbl}")').fetchall()
+        cols = [str(r[1]) for r in tinfo]
+        col_types = {str(r[1]): str(r[2] or "").upper() for r in tinfo}
         if not cols:
             continue
         sql_row = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone()
         cur_sql = str(sql_row[0] if sql_row else "").upper()
-        needs = tuple(cols[-3:]) != AUDIT_TAIL_COLS
+        needs = (
+            tuple(cols[-3:]) != AUDIT_TAIL_COLS
+            or "is_deleted" in cols
+            or "deleted_at" in cols
+            or any(c.endswith("_at") and t != "REAL" for c, t in col_types.items())
+        )
+        if tbl in _STATUS_TABLES and ("status_at" not in cols or "status" not in cols or cols.index("status_at") != cols.index("status") + 1):
+            needs = True
         rename_map: dict[str, str] = {}
         if tbl == "workspaces":
             if "name" in cols and "title" not in cols:
@@ -1002,17 +1089,28 @@ def _ensure_schema_conformance(con: sqlite3.Connection) -> bool:
         if needs:
             to_fix.append((tbl, ddl, rename_map))
     if not to_fix:
+        for tbl, _ddl in _CANONICAL_TABLE_DDLS:
+            _normalize_table_timestamps(con, tbl, eff_now)
         return False
     con.execute("PRAGMA foreign_keys = OFF;")
     try:
         for tbl, ddl, rename_map in to_fix:
+            existing_cols = {str(r[1]) for r in con.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
+            if "is_deleted" in existing_cols and "status" in existing_cols:
+                has_da, has_sa = "deleted_at" in existing_cols, "status_at" in existing_cols
+                sel_da = ", deleted_at" if has_da else ""
+                for r in con.execute(f'SELECT rowid, status, updated_at{sel_da} FROM "{tbl}" WHERE COALESCE(is_deleted, 0) = 1').fetchall():
+                    ts_del = (to_epoch_ts(r[3], allow_none=True) if has_da else None) or to_epoch_ts(r[2], allow_none=True) or eff_now
+                    if has_sa:
+                        con.execute(f'UPDATE "{tbl}" SET status = ?, status_at = ? WHERE rowid = ?', ("Deleted", float(ts_del), r[0]))
+                    else:
+                        con.execute(f'UPDATE "{tbl}" SET status = ? WHERE rowid = ?', ("Deleted", r[0]))
             if tbl == "projects":
                 _deduplicate_unique_titles(con, "projects", col="title")
             elif tbl == "workspaces":
                 _deduplicate_unique_titles(con, "workspaces", col=rename_map.get("title", "title"))
             elif tbl == "tasks":
                 _deduplicate_unique_titles(con, "tasks", col="title", scope_col="project_id")
-            existing_cols = {str(r[1]) for r in con.execute(f'PRAGMA table_info("{tbl}")').fetchall()}
             pairs = [(dc, rename_map.get(dc, dc)) for dc in _ddl_column_names(ddl) if rename_map.get(dc, dc) in existing_cols]
             tmp = f"__v3_mig_{tbl}"
             con.execute(f'DROP TABLE IF EXISTS "{tmp}"')
@@ -1023,31 +1121,34 @@ def _ensure_schema_conformance(con: sqlite3.Connection) -> bool:
                 con.execute(f'INSERT INTO "{tmp}" ({dst_s}) SELECT {src_s} FROM "{tbl}"')
             con.execute(f'DROP TABLE "{tbl}"')
             con.execute(f'ALTER TABLE "{tmp}" RENAME TO "{tbl}"')
+            _normalize_table_timestamps(con, tbl, eff_now)
         con.executescript(_INDEXES_SQL)
     finally:
         con.execute("PRAGMA foreign_keys = ON;")
     return True
 
 
-def init_v3_db(con: sqlite3.Connection, audit_ctx: tuple[str, str, str]) -> bool:
-    """Initialize or migrate database to the clean 6-table Core schema."""
-    ub, uf, now_iso = audit_ctx
+def init_v3_db(con: sqlite3.Connection, audit_ctx: tuple[str, str, Any]) -> bool:
+    """Initialize or migrate database to the clean 6-table Core schema (v5)."""
+    ub, uf, raw_ts = audit_ctx
+    ts_val = float(to_epoch_ts(raw_ts) or now_ts())
+    norm_audit = (ub, uf, ts_val)
     migrated = False
     if _needs_v3_migration(con):
-        _migrate_v2_to_v3(con, audit_ctx)
+        _migrate_v2_to_v3(con, norm_audit)
         migrated = True
     else:
         con.executescript(SCHEMA_V3_SQL)
-        con.execute(
-            "INSERT OR IGNORE INTO settings(key, value, updated_by, updated_from, updated_at) VALUES('schema_version', ?, ?, ?, ?)",
-            (SCHEMA_V3_VERSION, ub, uf, now_iso),
-        )
     _ensure_additive_columns(con)
-    if _ensure_schema_conformance(con):
+    if _ensure_schema_conformance(con, now_val=ts_val):
         migrated = True
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value, updated_by, updated_from, updated_at) VALUES('schema_version', ?, ?, ?, ?)",
+        (SCHEMA_V3_VERSION, ub, uf, ts_val),
+    )
     for (pid,) in con.execute("SELECT id FROM projects WHERE project_uuid IS NULL OR project_uuid = ''").fetchall():
         con.execute("UPDATE projects SET project_uuid = ? WHERE id = ?", (str(uuid.uuid4()), int(pid)))
-    ensure_default_localhost_workspace(con, audit_ctx)
+    ensure_default_localhost_workspace(con, norm_audit)
     return migrated
 
 
@@ -2645,13 +2746,14 @@ def _resolve_audit_program_and_caller() -> tuple[str, str]:
     return prog, f"{mod}:{fn}"
 
 
-def get_audit_context(ts: str = "") -> tuple[str, str, str]:
-    """Return (updated_by, updated_from, updated_at) audit stamp tuple with host + program + calling function."""
-    now_iso = ts or _dt.datetime.now().isoformat(timespec="seconds")
+def get_audit_context(ts: float | str | None = None) -> tuple[str, str, float]:
+    """Return (updated_by, updated_from, updated_at) audit stamp tuple with float Unix epoch timestamp."""
+    ts_val = to_epoch_ts(ts, allow_none=True) if ts not in (None, "") else None
+    now_val = ts_val if (ts_val is not None and ts_val > 0.0) else now_ts()
     host_tag = get_audit_source()
     prog, caller = _resolve_audit_program_and_caller()
     updated_from = f"{host_tag} | {prog} | {caller}"
-    return (get_audit_user(), updated_from, now_iso)
+    return (get_audit_user(), updated_from, now_val)
 
 
 def ensure_unique_title_in_con(
@@ -3033,16 +3135,16 @@ def upsert_project(
                 """
                 INSERT INTO projects(
                     folder_path, title, platform, created_date, description,
-                    target_date, actual_date, status, brag, comments,
+                    target_date, actual_date, status, status_at, brag, comments,
                     updated_by, updated_from, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     fp, eff_title,
                     platform or "IT Services", created_date or today,
                     redact_secrets(description),
                     target_date or "", actual_date or "",
-                    status or "In Progress",
+                    status or "In Progress", now_iso,
                     brag if brag is not None else "Green",
                     redact_secrets(comments or ""), ub, uf, now_iso,
                 ),
@@ -3051,6 +3153,8 @@ def upsert_project(
             eff_title = ensure_unique_title_in_con(
                 con, "projects", (title or cur["title"]).strip(), exclude_id=int(cur["id"]),
             )
+            eff_st = status if status is not None else cur["status"]
+            st_at = _resolve_status_at(cur["status"], eff_st, cur["status_at"], now_iso)
             con.execute(
                 """
                 UPDATE projects
@@ -3058,7 +3162,8 @@ def upsert_project(
                     description = CASE WHEN ? != '' AND description = '' THEN ? ELSE description END,
                     target_date = COALESCE(?, target_date),
                     actual_date = COALESCE(?, actual_date),
-                    status = COALESCE(?, status),
+                    status = ?,
+                    status_at = ?,
                     brag = COALESCE(?, brag),
                     comments = COALESCE(?, comments),
                     updated_by = ?, updated_from = ?, updated_at = ?
@@ -3067,7 +3172,7 @@ def upsert_project(
                 (
                     eff_title, platform or cur["platform"],
                     description, redact_secrets(description),
-                    target_date, actual_date, status, brag,
+                    target_date, actual_date, eff_st, st_at, brag,
                     redact_secrets(comments) if comments is not None else None,
                     ub, uf, now_iso, cur["id"],
                 ),
@@ -3267,7 +3372,7 @@ def _rollup_target_date_to_ancestors(
         od = _parse_iso_date(old_td)
         if od is not None and nd > od:
             warn_msg = (
-                f"[{now_iso[:16]}] Schedule slippage: {source_label} target date ({new_target_date}) "
+                f"[{format_ts(now_iso, short=True)}] Schedule slippage: {source_label} target date ({new_target_date}) "
                 f"exceeded parent '{prow['title']}' scheduled completion ({old_td}); parent updated to {new_target_date}."
             )
             try:
@@ -3314,7 +3419,7 @@ def update_project_fields(project_id: int, fields: dict, db_path: Path | None = 
             if "brag" not in fields:
                 fields = dict(fields, brag="Blue")
             if "actual_date" not in fields and not str(cur["actual_date"] or "").strip():
-                fields = dict(fields, actual_date=now_iso[:10])
+                fields = dict(fields, actual_date=_dt.date.today().isoformat())
         locked = bool(cur["is_test_locked"])
         sets, vals = [], []
         changed_pairs: list[tuple[str, object, object]] = []
@@ -3349,6 +3454,9 @@ def update_project_fields(project_id: int, fields: dict, db_path: Path | None = 
                 )
             sets.append(f"{k} = ?")
             vals.append(v)
+            if k == "status":
+                sets.append("status_at = ?")
+                vals.append(_resolve_status_at(old_v, v, cur["status_at"], now_iso))
             if k in HISTORY_TRACKED_FIELDS:
                 changed_pairs.append((k, old_v, v))
         if not sets:
@@ -3454,10 +3562,10 @@ def upsert_task(
                     item_type, priority, schedule_type, schedule_cadence, schedule_time,
                     app_area, ui_element,
                     title, platform, created_date, description,
-                    target_date, actual_date, status, brag, comments,
+                    target_date, actual_date, status, status_at, brag, comments,
                     agent, cline_session_id, llm_provider, llm_model, llm_base_url,
                     updated_by, updated_from, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pid, eff_ws, eff_parent_tid, td,
@@ -3473,7 +3581,7 @@ def upsert_task(
                     created_date or split_task_date_prefix(title or Path(td).name)[0] or today,
                     redact_secrets(description),
                     target_date or "", act_val,
-                    st_val,
+                    st_val, now_iso,
                     brag if brag is not None else "",
                     redact_secrets(comments or ""),
                     agent or "", str(cline_session_id or "").strip(),
@@ -3492,6 +3600,8 @@ def upsert_task(
                 con, "tasks", (split_task_date_prefix(title or cur["title"])[1] or cur["title"]).strip(),
                 exclude_id=int(cur["id"]), project_id=pid,
             )
+            eff_st = status if status is not None else cur["status"]
+            st_at = _resolve_status_at(cur["status"], eff_st, cur["status_at"], now_iso)
             con.execute(
                 """
                 UPDATE tasks
@@ -3509,7 +3619,8 @@ def upsert_task(
                     description = CASE WHEN ? != '' THEN ? ELSE description END,
                     target_date = COALESCE(?, target_date),
                     actual_date = COALESCE(?, actual_date),
-                    status = COALESCE(?, status),
+                    status = ?,
+                    status_at = ?,
                     brag = COALESCE(?, brag),
                     comments = COALESCE(?, comments),
                     agent = CASE WHEN ? != '' THEN ? ELSE agent END,
@@ -3531,7 +3642,7 @@ def upsert_task(
                     (str(ui_element).strip() if ui_element is not None else None),
                     eff_title, platform, platform,
                     description, redact_secrets(description),
-                    target_date, eff_act, status, brag,
+                    target_date, eff_act, eff_st, st_at, brag,
                     redact_secrets(comments) if comments is not None else None,
                     agent or "", agent or "",
                     (str(cline_session_id).strip() if cline_session_id is not None else None),
@@ -3595,7 +3706,7 @@ def update_task_fields(task_id: int, fields: dict, db_path: Path | None = None) 
             if "brag" not in fields:
                 fields = dict(fields, brag="Blue")
             if "actual_date" not in fields and not str(cur["actual_date"] or "").strip():
-                fields = dict(fields, actual_date=now_iso[:10])
+                fields = dict(fields, actual_date=_dt.date.today().isoformat())
         locked = bool(cur["is_test_locked"])
         sets, vals = [], []
         changed_pairs: list[tuple[str, object, object]] = []
@@ -3606,6 +3717,8 @@ def update_task_fields(task_id: int, fields: dict, db_path: Path | None = None) 
                 v = 1 if fields[k] else 0
             elif k in ("workspace_id", "llm_slot"):
                 v = None if fields[k] in (None, "") else int(fields[k])
+            elif k == "verified_at":
+                v = to_epoch_ts(fields[k], allow_none=True)
             elif k == "config_override_json":
                 v = json.dumps(fields[k]) if isinstance(fields[k], (dict, list)) else str(fields[k] or "{}")
             else:
@@ -3624,6 +3737,9 @@ def update_task_fields(task_id: int, fields: dict, db_path: Path | None = None) 
                 )
             sets.append(f"{k} = ?")
             vals.append(v)
+            if k == "status":
+                sets.append("status_at = ?")
+                vals.append(_resolve_status_at(old_v, v, cur["status_at"], now_iso))
             if k in HISTORY_TRACKED_FIELDS:
                 changed_pairs.append((k, old_v, v))
         if not sets:
@@ -3726,13 +3842,9 @@ def query_projects_and_tasks(
         return True
 
     if include_permanently_deleted:
-        del_sql = "" if include_deleted else "WHERE COALESCE(is_deleted, 0) = 0 "
+        del_sql = "" if include_deleted else f"WHERE {_ACTIVE_STATUS_SQL} "
     else:
-        del_sql = (
-            "WHERE LOWER(COALESCE(status, '')) != 'deleted' "
-            if include_deleted
-            else "WHERE COALESCE(is_deleted, 0) = 0 AND LOWER(COALESCE(status, '')) != 'deleted' "
-        )
+        del_sql = f"WHERE {_NOT_DELETED_SQL} " if include_deleted else f"WHERE {_ACTIVE_STATUS_SQL} "
     with _connect(db_path) as con:
         projs = [dict(r) for r in con.execute(f"SELECT * FROM projects {del_sql}ORDER BY updated_at DESC, title ASC").fetchall()]
         tasks_rows = [dict(r) for r in con.execute(f"SELECT * FROM tasks {del_sql}ORDER BY updated_at DESC, title ASC").fetchall()]
@@ -4474,9 +4586,12 @@ def list_enhancements(
 ) -> list[dict]:
     """List recorded error reports and enhancement requests ordered by Priority then newest first."""
     init_db(db_path)
-    where: list[str] = [] if include_deleted else ["COALESCE(is_deleted, 0) = 0"]
-    if not include_permanently_deleted:
-        where.append("LOWER(COALESCE(status, '')) != 'deleted'")
+    where: list[str] = []
+    if include_permanently_deleted:
+        if not include_deleted:
+            where.append(_ACTIVE_STATUS_SQL)
+    else:
+        where.append(_NOT_DELETED_SQL if include_deleted else _ACTIVE_STATUS_SQL)
     params: list[Any] = []
     if outstanding_only:
         where.append("status != 'Closed'")
@@ -4515,135 +4630,115 @@ def list_enhancements(
 
 
 def soft_delete_entity(entity_type: str, entity_id: int, db_path: Path | None = None) -> dict:
-    """Soft-delete (hide) a Project, Workspace, or Task branch/leaf cleanly so it can be recovered later."""
+    """Soft-remove (hide) a Project, Workspace, Task, or Enhancement by setting status='Removed' (+ status_at)."""
     init_db(db_path)
     kind = str(entity_type or "").strip().lower()
     eid = int(entity_id)
-    ub, uf, now_iso = get_audit_context()
+    ub, uf, now_val = get_audit_context()
     affected = 0
+    nd = f"AND {_NOT_DELETED_SQL}"
     with _connect(db_path) as con:
         if kind == "project":
             affected += con.execute(
-                "UPDATE projects SET is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
-                (now_iso, ub, uf, now_iso, eid),
+                f"UPDATE projects SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}",
+                (now_val, ub, uf, now_val, eid),
             ).rowcount
             affected += con.execute(
-                "UPDATE workspaces SET is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? AND COALESCE(is_deleted, 0) = 0",
-                (now_iso, ub, uf, now_iso, eid),
+                f"UPDATE workspaces SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? AND {_ACTIVE_STATUS_SQL}",
+                (now_val, ub, uf, now_val, eid),
             ).rowcount
             affected += con.execute(
-                "UPDATE tasks SET is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? AND COALESCE(is_deleted, 0) = 0",
-                (now_iso, ub, uf, now_iso, eid),
+                f"UPDATE tasks SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? AND {_ACTIVE_STATUS_SQL}",
+                (now_val, ub, uf, now_val, eid),
             ).rowcount
         elif kind in ("workspace", "service", "folder"):
             affected += con.execute(
-                "UPDATE workspaces SET is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? OR parent_workspace_id = ?",
-                (now_iso, ub, uf, now_iso, eid, eid),
+                f"UPDATE workspaces SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE (id = ? OR parent_workspace_id = ?) {nd}",
+                (now_val, ub, uf, now_val, eid, eid),
             ).rowcount
         elif kind == "task":
             affected += con.execute(
-                "UPDATE tasks SET is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
-                (now_iso, ub, uf, now_iso, eid),
+                f"UPDATE tasks SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}",
+                (now_val, ub, uf, now_val, eid),
             ).rowcount
         elif kind in ("enhancement", "error", "error_report", "enhancement_request"):
             affected += con.execute(
-                "UPDATE enhancements SET is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
-                (now_iso, ub, uf, now_iso, eid),
+                f"UPDATE enhancements SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}",
+                (now_val, ub, uf, now_val, eid),
             ).rowcount
         else:
             raise ValueError(f"Unsupported entity_type for soft_delete_entity: {entity_type!r}")
-    return {"ok": affected > 0, "entity_type": kind, "entity_id": eid, "affected": affected, "deleted_at": now_iso}
+    return {"ok": affected > 0, "entity_type": kind, "entity_id": eid, "affected": affected, "status": "Removed", "status_at": now_val}
 
 
 def restore_deleted_entity(entity_type: str, entity_id: int, db_path: Path | None = None) -> dict:
-    """Recover a previously soft-deleted (removed) Project, Workspace, Task, or Error/Enhancement (never restores status='Deleted')."""
+    """Recover a previously removed (status='Removed') entity — never restores status='Deleted'."""
     init_db(db_path)
     kind = str(entity_type or "").strip().lower()
     eid = int(entity_id)
-    ub, uf, now_iso = get_audit_context()
+    ub, uf, now_val = get_audit_context()
     affected = 0
-    nd = "AND LOWER(COALESCE(status, '')) != 'deleted'"
+    rem = "AND LOWER(COALESCE(status, '')) = 'removed'"
     with _connect(db_path) as con:
         if kind == "project":
-            affected += con.execute(f"UPDATE projects SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}", (ub, uf, now_iso, eid)).rowcount
-            affected += con.execute(f"UPDATE workspaces SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? {nd}", (ub, uf, now_iso, eid)).rowcount
-            affected += con.execute(f"UPDATE tasks SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? {nd}", (ub, uf, now_iso, eid)).rowcount
+            affected += con.execute(f"UPDATE projects SET status = 'In Progress', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
+            affected += con.execute(f"UPDATE workspaces SET status = 'Active', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
+            affected += con.execute(f"UPDATE tasks SET status = 'Not Started', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
         elif kind in ("workspace", "service", "folder"):
             wrow = con.execute("SELECT project_id, parent_workspace_id FROM workspaces WHERE id = ?", (eid,)).fetchone()
-            affected += con.execute(f"UPDATE workspaces SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE (id = ? OR parent_workspace_id = ?) {nd}", (ub, uf, now_iso, eid, eid)).rowcount
+            affected += con.execute(f"UPDATE workspaces SET status = 'Active', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE (id = ? OR parent_workspace_id = ?) {rem}", (now_val, ub, uf, now_val, eid, eid)).rowcount
             if wrow and wrow["parent_workspace_id"] is not None:
-                con.execute(f"UPDATE workspaces SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}", (ub, uf, now_iso, int(wrow["parent_workspace_id"])))
+                con.execute(f"UPDATE workspaces SET status = 'Active', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {rem}", (now_val, ub, uf, now_val, int(wrow["parent_workspace_id"])))
             if wrow and wrow["project_id"] is not None:
-                con.execute(f"UPDATE projects SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}", (ub, uf, now_iso, int(wrow["project_id"])))
+                con.execute(f"UPDATE projects SET status = 'In Progress', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {rem}", (now_val, ub, uf, now_val, int(wrow["project_id"])))
         elif kind == "task":
             trow = con.execute("SELECT project_id FROM tasks WHERE id = ?", (eid,)).fetchone()
-            affected += con.execute(f"UPDATE tasks SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}", (ub, uf, now_iso, eid)).rowcount
+            affected += con.execute(f"UPDATE tasks SET status = 'Not Started', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
             if trow and trow["project_id"] is not None:
-                con.execute(f"UPDATE projects SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}", (ub, uf, now_iso, int(trow["project_id"])))
+                con.execute(f"UPDATE projects SET status = 'In Progress', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {rem}", (now_val, ub, uf, now_val, int(trow["project_id"])))
         elif kind in ("enhancement", "error", "error_report", "enhancement_request"):
-            affected += con.execute(f"UPDATE enhancements SET is_deleted = 0, deleted_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {nd}", (ub, uf, now_iso, eid)).rowcount
+            affected += con.execute(f"UPDATE enhancements SET status = 'Open', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
         else:
             raise ValueError(f"Unsupported entity_type for restore_deleted_entity: {entity_type!r}")
     return {"ok": affected > 0, "entity_type": kind, "entity_id": eid, "affected": affected}
 
 
 def hard_delete_entity(entity_type: str, entity_id: int, db_path: Path | None = None) -> dict:
-    """Mark a Project, Workspace, Service/Folder, Task, or Error/Enhancement (and child records) status='Deleted' so it is never shown in UI."""
+    """Mark a Project, Workspace, Service/Folder, Task, or Error/Enhancement (and children) status='Deleted' (+ status_at)."""
     init_db(db_path)
     kind = str(entity_type or "").strip().lower()
     eid = int(entity_id)
-    ub, uf, now_iso = get_audit_context()
+    ub, uf, now_val = get_audit_context()
     affected = 0
     with _connect(db_path) as con:
         con.execute("PRAGMA foreign_keys = ON;")
         if kind == "project":
-            affected += con.execute(
-                "UPDATE projects SET status = 'Deleted', is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
-                (now_iso, ub, uf, now_iso, eid),
-            ).rowcount
-            affected += con.execute(
-                "UPDATE workspaces SET status = 'Deleted', is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?",
-                (now_iso, ub, uf, now_iso, eid),
-            ).rowcount
-            affected += con.execute(
-                "UPDATE tasks SET status = 'Deleted', is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?",
-                (now_iso, ub, uf, now_iso, eid),
-            ).rowcount
-            affected += con.execute(
-                "UPDATE enhancements SET status = 'Deleted', is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?",
-                (now_iso, ub, uf, now_iso, eid),
-            ).rowcount
+            affected += con.execute("UPDATE projects SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?", (now_val, ub, uf, now_val, eid)).rowcount
+            affected += con.execute("UPDATE workspaces SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?", (now_val, ub, uf, now_val, eid)).rowcount
+            affected += con.execute("UPDATE tasks SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?", (now_val, ub, uf, now_val, eid)).rowcount
+            affected += con.execute("UPDATE enhancements SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?", (now_val, ub, uf, now_val, eid)).rowcount
         elif kind in ("workspace", "service", "folder"):
-            affected += con.execute(
-                "UPDATE workspaces SET status = 'Deleted', is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? OR parent_workspace_id = ?",
-                (now_iso, ub, uf, now_iso, eid, eid),
-            ).rowcount
+            affected += con.execute("UPDATE workspaces SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? OR parent_workspace_id = ?", (now_val, ub, uf, now_val, eid, eid)).rowcount
         elif kind == "task":
-            affected += con.execute(
-                "UPDATE tasks SET status = 'Deleted', is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? OR parent_task_id = ?",
-                (now_iso, ub, uf, now_iso, eid, eid),
-            ).rowcount
+            affected += con.execute("UPDATE tasks SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? OR parent_task_id = ?", (now_val, ub, uf, now_val, eid, eid)).rowcount
         elif kind in ("enhancement", "error", "error_report", "enhancement_request"):
-            affected += con.execute(
-                "UPDATE enhancements SET status = 'Deleted', is_deleted = 1, deleted_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
-                (now_iso, ub, uf, now_iso, eid),
-            ).rowcount
+            affected += con.execute("UPDATE enhancements SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?", (now_val, ub, uf, now_val, eid)).rowcount
         else:
             raise ValueError(f"Unsupported entity_type for hard_delete_entity: {entity_type!r}")
-    return {"ok": affected > 0, "entity_type": kind, "entity_id": eid, "affected": affected, "status": "Deleted", "deleted_at": now_iso}
+    return {"ok": affected > 0, "entity_type": kind, "entity_id": eid, "affected": affected, "status": "Deleted", "status_at": now_val}
 
 
 def list_deleted_entities(db_path: Path | None = None) -> list[dict]:
-    """Return all currently soft-removed (recoverable) Projects, Workspaces, and Tasks — never status='Deleted' records."""
+    """Return all currently removed (recoverable status='Removed') entities — never status='Deleted' records."""
     init_db(db_path)
     out: list[dict] = []
     with _connect(db_path) as con:
-        for r in con.execute("SELECT id, title, platform, folder_path, deleted_at FROM projects WHERE COALESCE(is_deleted, 0) = 1 AND LOWER(COALESCE(status, '')) != 'deleted' ORDER BY deleted_at DESC, id DESC").fetchall():
-            out.append({"entity_type": "project", "id": int(r["id"]), "label": f"Project: {r['title']} [{r['platform']}]", "detail": str(r["folder_path"] or ""), "deleted_at": str(r["deleted_at"] or "")})
-        for r in con.execute("SELECT id, target_type, title, host, os_type, deleted_at FROM workspaces WHERE COALESCE(is_deleted, 0) = 1 AND LOWER(COALESCE(status, '')) != 'deleted' ORDER BY deleted_at DESC, id DESC").fetchall():
-            out.append({"entity_type": "workspace", "id": int(r["id"]), "label": f"{str(r['target_type'] or 'workspace').title()}: {r['title']}", "detail": f"{r['host'] or ''} ({r['os_type'] or ''})".strip(), "deleted_at": str(r["deleted_at"] or "")})
-        for r in con.execute("SELECT id, title, platform, deleted_at FROM tasks WHERE COALESCE(is_deleted, 0) = 1 AND LOWER(COALESCE(status, '')) != 'deleted' ORDER BY deleted_at DESC, id DESC").fetchall():
-            out.append({"entity_type": "task", "id": int(r["id"]), "label": f"Task: {r['title']}", "detail": str(r["platform"] or ""), "deleted_at": str(r["deleted_at"] or "")})
+        for r in con.execute("SELECT id, title, platform, folder_path, status_at FROM projects WHERE LOWER(COALESCE(status, '')) = 'removed' ORDER BY status_at DESC, id DESC").fetchall():
+            out.append({"entity_type": "project", "id": int(r["id"]), "label": f"Project: {r['title']} [{r['platform']}]", "detail": str(r["folder_path"] or ""), "status_at": float(r["status_at"] or 0.0)})
+        for r in con.execute("SELECT id, target_type, title, host, os_type, status_at FROM workspaces WHERE LOWER(COALESCE(status, '')) = 'removed' ORDER BY status_at DESC, id DESC").fetchall():
+            out.append({"entity_type": "workspace", "id": int(r["id"]), "label": f"{str(r['target_type'] or 'workspace').title()}: {r['title']}", "detail": f"{r['host'] or ''} ({r['os_type'] or ''})".strip(), "status_at": float(r["status_at"] or 0.0)})
+        for r in con.execute("SELECT id, title, platform, status_at FROM tasks WHERE LOWER(COALESCE(status, '')) = 'removed' ORDER BY status_at DESC, id DESC").fetchall():
+            out.append({"entity_type": "task", "id": int(r["id"]), "label": f"Task: {r['title']}", "detail": str(r["platform"] or ""), "status_at": float(r["status_at"] or 0.0)})
     return out
 
 
@@ -4715,19 +4810,19 @@ def upsert_enhancement(
                 if eff_wid is None and tr["workspace_id"] is not None:
                     eff_wid = int(tr["workspace_id"])
         if item_id is None:
-            closed_ts = now_iso if st == "Closed" else ""
+            closed_ts = now_iso if st == "Closed" else None
             cur = con.execute(
                 """
                 INSERT INTO enhancements(
                     request_type, title, description, app_area, ui_element,
-                    priority, status, created_at, closed_at,
+                    priority, status, status_at, created_at, closed_at,
                     project_id, workspace_id, task_id,
                     project_name, workspace_name, task_title,
                     project_folder, notes, updated_by, updated_from, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    rtype, clean_title, desc, area, elem, prio, st, now_iso, closed_ts,
+                    rtype, clean_title, desc, area, elem, prio, st, now_iso, now_iso, closed_ts,
                     eff_pid, eff_wid, eff_tid, pname, wname, ttitle,
                     pdir, nts, ub, uf, now_iso,
                 ),
@@ -4737,13 +4832,14 @@ def upsert_enhancement(
             cur_row = con.execute("SELECT * FROM enhancements WHERE id = ?", (int(item_id),)).fetchone()
             if not cur_row:
                 raise ValueError(f"Enhancement item #{item_id} not found.")
-            prev_closed = str(cur_row["closed_at"] or "").strip()
-            closed_ts = (prev_closed or now_iso) if st == "Closed" else ""
+            prev_closed = to_epoch_ts(cur_row["closed_at"], allow_none=True)
+            closed_ts = (prev_closed or now_iso) if st == "Closed" else None
+            st_at = _resolve_status_at(cur_row["status"], st, cur_row["status_at"], now_iso)
             con.execute(
                 """
                 UPDATE enhancements
                 SET request_type = ?, title = ?, description = ?, app_area = ?, ui_element = ?,
-                    priority = ?, status = ?, closed_at = ?,
+                    priority = ?, status = ?, status_at = ?, closed_at = ?,
                     project_id = ?, workspace_id = ?, task_id = ?,
                     project_name = ?, workspace_name = ?, task_title = ?,
                     project_folder = ?, notes = ?,
@@ -4751,7 +4847,7 @@ def upsert_enhancement(
                 WHERE id = ?
                 """,
                 (
-                    rtype, clean_title, desc, area, elem, prio, st, closed_ts,
+                    rtype, clean_title, desc, area, elem, prio, st, st_at, closed_ts,
                     eff_pid, eff_wid, eff_tid, pname, wname, ttitle,
                     pdir, nts, ub, uf, now_iso, int(item_id),
                 ),
@@ -4762,31 +4858,34 @@ def upsert_enhancement(
 
 
 def close_enhancement(item_id: int, notes: str | None = None, db_path: Path | None = None) -> dict:
-    """Mark an item Closed and automatically stamp closed_at."""
+    """Mark an item Closed and automatically stamp closed_at & status_at."""
     init_db(db_path)
     ub, uf, now_iso = get_audit_context()
     with _connect(db_path) as con:
         cur = con.execute("SELECT * FROM enhancements WHERE id = ?", (int(item_id),)).fetchone()
         if not cur:
             return {}
-        closed_ts = str(cur["closed_at"] or "").strip() or now_iso
+        closed_ts = to_epoch_ts(cur["closed_at"], allow_none=True) or now_iso
+        st_at = _resolve_status_at(cur["status"], "Closed", cur["status_at"], now_iso)
         new_notes = redact_secrets(notes.strip()) if notes is not None else str(cur["notes"] or "")
         con.execute(
-            "UPDATE enhancements SET status = 'Closed', closed_at = ?, notes = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
-            (closed_ts, new_notes, ub, uf, now_iso, int(item_id)),
+            "UPDATE enhancements SET status = 'Closed', status_at = ?, closed_at = ?, notes = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
+            (st_at, closed_ts, new_notes, ub, uf, now_iso, int(item_id)),
         )
         row = con.execute("SELECT * FROM enhancements WHERE id = ?", (int(item_id),)).fetchone()
         return dict(row) if row else {}
 
 
 def reopen_enhancement(item_id: int, db_path: Path | None = None) -> dict:
-    """Reopen a Closed item and clear closed_at."""
+    """Reopen a Closed item, clear closed_at (NULL), and update status_at."""
     init_db(db_path)
     ub, uf, now_iso = get_audit_context()
     with _connect(db_path) as con:
+        cur = con.execute("SELECT status, status_at FROM enhancements WHERE id = ?", (int(item_id),)).fetchone()
+        st_at = _resolve_status_at(cur["status"] if cur else "", "Open", cur["status_at"] if cur else None, now_iso)
         con.execute(
-            "UPDATE enhancements SET status = 'Open', closed_at = '', updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
-            (ub, uf, now_iso, int(item_id)),
+            "UPDATE enhancements SET status = 'Open', status_at = ?, closed_at = NULL, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
+            (st_at, ub, uf, now_iso, int(item_id)),
         )
         row = con.execute("SELECT * FROM enhancements WHERE id = ?", (int(item_id),)).fetchone()
         return dict(row) if row else {}
@@ -4864,7 +4963,7 @@ def export_enhancements_for_cline(
             ctx_lbl = " / ".join(ctx_parts) if ctx_parts else "(App-Wide)"
             lines.append(
                 f"| #{it['id']} | **{it['priority']}** | {it['request_type']} | {it['status']} | {ctx_lbl} | "
-                f"{it['app_area']} | {it['ui_element']} | {it['title']} | {str(it.get('created_at') or '')[:16]} |"
+                f"{it['app_area']} | {it['ui_element']} | {it['title']} | {format_ts(it.get('created_at'), short=True)} |"
             )
         lines.extend(["", "## Detailed Item Specifications", ""])
         for it in enriched:
@@ -4877,7 +4976,7 @@ def export_enhancements_for_cline(
             ctx_line = " | ".join(x for x in ctx_parts if x) or "`(App-Wide)`"
             lines.extend([
                 f"### [#{it['id']}] ({it['priority']} | {it['request_type']}) {it['title']}",
-                f"- **Status:** `{it['status']}` | **Created:** `{it.get('created_at', '')}`",
+                f"- **Status:** `{it['status']}` | **Created:** `{format_ts(it.get('created_at'))}`",
                 f"- **Parent Context:** {ctx_line}",
                 f"- **Application Area:** `{it['app_area']}` -> **UI Element:** `{it['ui_element']}`",
                 f"- **Suggested Files:** {files_s}",
@@ -5201,13 +5300,13 @@ def upsert_target_on_con(
             INSERT INTO workspaces(
                 project_id, parent_workspace_id, target_type, canonical_key, short_name,
                 title, host, port, protocol, service_app, os_type, uri_or_path,
-                metadata_json, enabled, is_default, status, updated_by, updated_from, updated_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Active', ?, ?, ?)
+                metadata_json, enabled, is_default, status, status_at, updated_by, updated_from, updated_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Active', ?, ?, ?, ?)
             """,
             (
                 project_id, par_id, tt, ckey, sn, eff_title, clean_host, clean_port,
                 clean_proto, clean_sa, clean_os, clean_uri, meta_s,
-                1 if active else 0, ub, uf, now_iso,
+                1 if active else 0, now_iso, ub, uf, now_iso,
             ),
         )
         row = con.execute("SELECT * FROM workspaces WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -5565,10 +5664,11 @@ def list_targets(
 
     init_db(db_path)
     where, params = [], []
-    if not include_deleted:
-        where.append("COALESCE(is_deleted, 0) = 0")
-    if not include_permanently_deleted:
-        where.append("LOWER(COALESCE(status, '')) != 'deleted'")
+    if include_permanently_deleted:
+        if not include_deleted:
+            where.append(_ACTIVE_STATUS_SQL)
+    else:
+        where.append(_NOT_DELETED_SQL if include_deleted else _ACTIVE_STATUS_SQL)
     if roots_only:
         where.append("parent_workspace_id IS NULL")
     elif parent_target_id is not None:
