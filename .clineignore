@@ -5,14 +5,18 @@ Software/
 Cline/
 Data/
 History/
+Projects/
 **/cline_session/
 LocalLLM/
 Logs/
+Updates/
 hub.db
 __pycache__/
 **/__pycache__/
 **/*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Ignore archives, models, binaries, backups, logs & confidential credentials
 **/*.gguf
@@ -21,7 +25,9 @@ __pycache__/
 **/*.dll
 **/*.zip
 **/*.vsix
+**/*.xlsb
 **/*.bak_*
+Onboarding_Instruction.txt
 **/*.db-wal
 **/*.db-shm
 **/*.log

@@ -1,12 +1,24 @@
-# .ignore (Python — ripgrep/search_codebase ignore for non-git workspaces)
-# .clineignore (Python)
-# Virtual environments (prefer .venv/), bytecode, build outputs & test/lint caches
+# .ignore (ripgrep / search_codebase ignore for AI Primer Agent workspace)
+# Portable runtimes, model weights, archives, databases & caches (prevent search timeouts/pollution)
+Software/
+LocalLLM/
+Archive/
+Data/
+Cline/
+Projects/
+Tasks/
+Updates/
+History/
+Logs/
+Releases/
+**/cline_session/
 .venv/
 .build_venv/
 *_venv/
 venv/
 env/
 __pycache__/
+**/__pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
@@ -15,18 +27,21 @@ dist/
 build/
 *.egg-info/
 
-# Logs, transcripts, release binaries & non-code artifacts (prevent search pollution)
-Logs/
-History/
-Releases/
+# Logs, models, transcripts, release binaries & non-code artifacts
+**/*.gguf
+**/*.gguf.part
 **/*.log
 **/*.jsonl
 Cline_History*.txt
 **/*.exe
+**/*.dll
+**/*.zip
 **/*.lnk
+**/*.xlsb
 **/*.docx
 **/*.pdf
 **/*.pptx
+Onboarding_Instruction.txt
 
 # Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
 **/*.env

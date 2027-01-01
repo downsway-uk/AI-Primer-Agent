@@ -1968,6 +1968,51 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             app._refresh_context_strip()
             app._refresh_llm_dropdown()
             assert app.get_selected_llm_slots() == [1] and app.llm_choice_var.get() == "Auto Select"
+            # Manual selection (Auto Select OFF) MUST stay pinned even when chosen slot goes offline (never silently switches!)
+            app._llm_slot_states[2] = ("green", "Ready")
+            app._refresh_llm_dropdown()
+            app.set_selected_llm_slots([2])
+            assert app._llm_auto_var.get() is False and app.get_selected_llm_slots() == [2]
+            app._llm_slot_states[2] = ("red", "Offline")
+            app._refresh_llm_dropdown()
+            assert app._llm_auto_var.get() is False and app.get_selected_llm_slots() == [2], (
+                app._llm_auto_var.get(), app.get_selected_llm_slots(), app.llm_choice_var.get(),
+            )
+            assert "[Offline]" in app.llm_choice_var.get(), app.llm_choice_var.get()
+            app.set_selected_llm_slots(None)
+            assert app._llm_auto_var.get() is True and app.llm_choice_var.get() == "Auto Select"
+            # Verify Plan (Cloud) button enables ONLY in Plan mode when Cloud slot is online
+            app._llm_slot_states[3] = ("green", "Ready")
+            app.mode_var.set("Plan")
+            app._sync_verify_plan_btn()
+            assert str(app.verify_plan_cloud_btn.cget("state")) == "normal"
+            app.mode_var.set("Act")
+            app._sync_verify_plan_btn()
+            assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled"
+            app.mode_var.set("Plan")
+            app._llm_slot_states[3] = ("red", "Offline")
+            app._sync_verify_plan_btn()
+            assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled"
+            # Zero-restart live hot-switch: switching LLMs while Auto-Router is active MUST NOT restart Embedded Cline
+            restarts: list[bool] = []
+            orig_sh, orig_rtr_f, orig_ce_start = app._start_hidden, app._cline_started_with_router, app.cline_embed.start
+            orig_is_run = type(app.cline_embed).is_running
+            had_rtr = getattr(app, "_auto_router", None) is not None and getattr(app._auto_router, "is_running", False)
+            try:
+                if not had_rtr:
+                    app._ensure_auto_router()
+                app._start_hidden = False
+                app._cline_started_with_router = True
+                app.cline_embed.start = lambda *a, **kw: restarts.append(bool(kw.get("force_restart")))  # type: ignore[method-assign]
+                type(app.cline_embed).is_running = property(lambda _s: True)  # type: ignore[assignment]
+                app._sync_embedded_cline_llm(restart_if_running=True)
+                assert restarts == [], f"Auto-Router hot-switch must not restart Embedded Cline: {restarts}"
+            finally:
+                app._start_hidden, app._cline_started_with_router, app.cline_embed.start = orig_sh, orig_rtr_f, orig_ce_start
+                type(app.cline_embed).is_running = orig_is_run  # type: ignore[assignment]
+                if not had_rtr:
+                    bk.stop_auto_router()
+                    app._auto_router = None
         finally:
             app._llm_slot_states = orig_states_cu
         # Open Change LLM form for Slot 1 and verify 'Chat URL:' sits directly above 'API URL:' (no 'Base URL:')
@@ -2925,6 +2970,22 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
                 _adm_projs = bk.query_projects_db(db_path=_ai_admin_db)
                 _adm_issues = [t for pr in _adm_projs for t in (pr.get("tasks") or []) if t.get("item_type") == "Issue"]
                 assert len(_adm_issues) == 1 and "ClientWP" in _adm_issues[0]["title"] and "Prints Heading Edit" in _adm_issues[0]["title"], _adm_issues
+                # Verify tolerant deduplication: slightly different wording on open Issue updates existing Issue instead of creating duplicate
+                _res_iss_dup = bk.record_auto_issue(
+                    project_dir=_ai_proj,
+                    error_message="WP-CLI command failed (exit 1) while running task at 2027-01-01T15:00:00Z",
+                    source="task_failed",
+                    project_name="ClientWP",
+                    project_type="WordPress & Websites",
+                    trigger_task_title="Prints Heading Edit",
+                    trigger_task_id=None,
+                    trigger_task_dir=str(_ai_proj / "Tasks" / "Prints Heading Edit"),
+                    db_path=_ai_proj_db,
+                    log_dir=_ai_proj / "Logs",
+                    install_root=_ai_admin,
+                    mirror_to_admin_root=False,
+                )
+                assert _res_iss_dup["ok"] and _res_iss_dup["is_duplicate"] is True and _res_iss_dup["issue_id"] == _res_iss["issue_id"] and _res_iss_dup["occurrence_count"] == 2, _res_iss_dup
                 # Verify _pro_verify_task_cb auto-creates an Issue when a Task is saved with status='Failed'
                 _orig_db_i, _orig_ld_i, _orig_pd_i = app._db_path, app._log_dir, app.topic_dir_var.get()
                 try:

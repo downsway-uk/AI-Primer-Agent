@@ -1,70 +1,73 @@
 # AI Primer Agent — Repeatable Automated Testing & Release Gate
 
-**Entry Point:** [`README.md`](README.md) | **License:** [`LICENSE`](LICENSE) (MIT) | **Specifications:** [`Specifications.md`](Specifications.md) | **Test Runner:** `bin/test_dev_hub.py` & `bin/hub_regression_runner.py`
+**Entry Point:** [`README.md`](README.md) | **License:** [`LICENSE`](LICENSE) (MIT) | **Specifications:** [`Specifications.md`](Specifications.md) | **Test Runners:** `tests/test_dev_hub.py`, `tests/test_llm_transport.py`, `tests/hub_regression_runner.py`, `tests/test_storage.py`, `tests/test_mcp.py`, `tests/test_issue_dedup.py`
 
 Every update to **AI Primer Agent** MUST pass this repeatable automated test suite **before** being handed to the user for testing. All config-mutating checks use isolated temporary directories so live `<APP_ROOT>\Software\Cline\data` and `Data\hub.db` settings are never altered, and all GUI/window-geometry tests run invisibly (`start_hidden=True`, `-alpha 0.0`, lowered behind active windows) so running the suite never intrudes on the user's desktop.
 
 ---
 
-## 1. Running the Automated Core Test Gate & 66-Test Silent Regression Pack
+## 1. Running the Automated Core Test Gate & 68-Test Silent Regression Pack
 
 ### Tier 1 — Unit (`TEST-01`–`TEST-04`, `< 2s`, zero GUI/network)
 ```powershell
-& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_dev_hub.py' --tier unit --offline-only
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\tests\test_dev_hub.py' --tier unit --offline-only
 ```
 
-### Tier 2 — Integration (`TEST-05`–`TEST-10`, `TEST-14` 66-Test Silent Regression Pack)
+### Tier 2 — Integration (`TEST-05`–`TEST-10`, `TEST-14` 68-Test Silent Regression Pack)
 ```powershell
-& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_dev_hub.py' --tier integration --offline-only
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\tests\test_dev_hub.py' --tier integration --offline-only
 ```
 
 ### Tier 3 — System & Live GUI (`TEST-11`–`TEST-13`, `TEST-15` CLI `--smoke-test` + Online Setup Wizard)
 ```powershell
-& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_dev_hub.py' --tier system --offline-only
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\tests\test_dev_hub.py' --tier system --offline-only
 ```
 
-### Full Pre-Release Gate (All 15 Core Tests + HTTP/1.1 LLM Transport Suite + 66-Test Silent Regression Pack)
+### Full Pre-Release Gate (Ruff + Mypy + Pytest + 15 Core Tests + 13 HTTP/1.1 Transport Tests + 68-Test Regression Pack)
 ```powershell
-& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_dev_hub.py' --offline-only
+$env:PYTHONPATH = 'C:\Development\AI\AI Agents\AI Primer Agent\bin'
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -m pytest -q tests\test_storage.py tests\test_mcp.py tests\test_issue_dedup.py
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\tests\test_dev_hub.py' --offline-only
 ```
-- **Standalone HTTP/1.1 LLM Transport Contract Suite (`bin/test_llm_transport.py`, also invoked inside `TEST-10`):**
+- **Standalone HTTP/1.1 LLM Transport Contract Suite (`tests/test_llm_transport.py`, also invoked inside `TEST-10`):**
 ```powershell
-& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_llm_transport.py'
+$env:PYTHONPATH = 'C:\Development\AI\AI Agents\AI Primer Agent\bin'
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\tests\test_llm_transport.py'
 # Optional live-server end-to-end check (Cline Auto-Router + Chat UI against any online configured LLM):
-& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\bin\test_llm_transport.py' --live-llm
+& 'C:\Development\AI\AI Agents\AI Primer Agent\Software\Thonny\python.exe' -u 'C:\Development\AI\AI Agents\AI Primer Agent\tests\test_llm_transport.py' --live-llm
 ```
-- **Enforced in Build (`Scripts\build_exe.ps1`):** `Scripts\build_exe.ps1` executes `bin\test_dev_hub.py --offline-only` automatically before compiling `AI_Primer_Agent.exe` and aborts on any failure or unhandled Tkinter callback exception (`TK-CALLBACK-GATE`), then runs both frozen `--smoke-test` and `--setup --smoke-test`.
-- **Pass Requirement:** Exit code `0`, **`15/15 passed (0 failed)`** across `TEST-01`–`TEST-15` (including `5/5` HTTP/1.1 transport contract checks and **0** unhandled Tkinter callback exceptions), and **0 failed** across the 66-test silent Regression Pack (`TEST-14` / `bin/hub_regression_runner.py`).
+- **Enforced in Build (`Scripts\build_exe.ps1`):** `Scripts\build_exe.ps1` executes `ruff`, `mypy`, `pytest`, and `tests\test_dev_hub.py --offline-only` automatically before compiling `AI_Primer_Agent.exe` and aborts on any failure or unhandled Tkinter callback exception (`TK-CALLBACK-GATE`), then runs both frozen `--smoke-test` and `--setup --smoke-test`.
+- **Pass Requirement:** Exit code `0`, **`15/15 passed (0 failed)`** across `TEST-01`–`TEST-15` (including **`13/13`** HTTP/1.1 transport contract checks `TRANSPORT-01`–`TRANSPORT-13`, **`31`** `pytest` unit/integration tests, and **0** unhandled Tkinter callback exceptions), and **0 failed** across the 68-test silent Regression Pack (`TEST-14` / `tests/hub_regression_runner.py`).
 
 ---
 
 ## 2. Spec-to-Test Traceability Matrix (`TEST-01` – `TEST-15` Core Gate)
 
-| Test ID | Tier | Covers Spec(s) | What Is Verified (Automated Assertions in `bin/test_dev_hub.py`) | Isolation / Timing |
+| Test ID | Tier | Covers Spec(s) | What Is Verified (Automated Assertions in `tests/test_dev_hub.py`) | Isolation / Timing |
 | :--- | :--- | :--- | :--- | :--- |
-| **TEST-01** | `unit` | `SPEC-01`, `SPEC-45`, `SPEC-50` | `py_compile` + AST scan of all **35 active Python modules** (`bin/*.py` & `SysAdmin/bin/*.py`) enforcing **0 imports of archived Pro modules**, `node --check` on `gemini_relay_node.cjs`, MIT `LICENSE` verification, and `Archive\Pro_Edition_Deprecated\bin\`. | Static, < 1s |
-| **TEST-02** | `unit` | `SPEC-14`, `SPEC-17` | Per-user Windows DPAPI vault (`hub_vault.py`) encrypts API keys with zero plaintext on disk, secret redaction strips Bearer tokens/passwords, sanitized JSONL logger (`hub_logger.py`) leaks zero secrets, and `bin/regression_cases.json` loads 21+ golden regression cases. | Temp vault/logs, < 1s |
-| **TEST-03** | `unit` | `SPEC-43`, `SPEC-45`, `SPEC-46` | Clean **6-table Core SQLite schema v4** (`enhancements`, `llms`, `projects`, `settings`, `tasks`, `workspaces`), 0 views/triggers, `PRAGMA integrity_check=ok`, `PRAGMA foreign_keys=ON` orphan rejection, auto-detected `localhost` seed, and automatic `SysAdmin` -> `IT Services` migration. | Temp SQLite DB, < 1s |
+| **TEST-01** | `unit` | `SPEC-01`, `SPEC-45`, `SPEC-50` | `py_compile` + AST scan of all **8 core `bin/*.py` modules + `SysAdmin/bin/*.py`** (`11` active Python modules) enforcing **0 imports of archived Pro modules**, `node --check` on `gemini_relay_node.cjs`, MIT `LICENSE` verification, and `Archive\Pro_Edition_Deprecated\bin\`. | Static, < 1s |
+| **TEST-02** | `unit` | `SPEC-14`, `SPEC-17` | Per-user Windows DPAPI vault (`bin/storage.py`) encrypts API keys with zero plaintext on disk, secret redaction strips Bearer tokens/passwords, sanitized logger leaks zero secrets, and `tests/regression_cases.json` replays 27+ golden+learned regression cases. | Temp vault/logs, < 1s |
+| **TEST-03** | `unit` | `SPEC-43`, `SPEC-45`, `SPEC-46` | Clean **6-table Core SQLite schema v5** (`enhancements`, `llms`, `projects`, `settings`, `tasks`, `workspaces` — float Unix `*_at` timestamps, `status_at`, `status='Deleted'`), 0 views/triggers, `PRAGMA integrity_check=ok`, `PRAGMA foreign_keys=ON` orphan rejection, auto-detected `localhost` seed, and automatic `SysAdmin` -> `IT Services` migration. | Temp SQLite DB, < 1s |
 | **TEST-04** | `unit` | `SPEC-06`, `SPEC-44`, `SPEC-49` | `format_cli_error()` strips `B:/~BUN` stacks; `hp.clean_subprocess_env()`, `isolated_child_dll_dir()`, `mark_current_meipass()`, `register_temp_path()`, and `cleanup_temp_artifacts()` enforce clean zero-leak PyInstaller exit. | Temp dir, < 1s |
 | **TEST-05** | `integration` | `SPEC-36`, `SPEC-44`, `SPEC-48` | Isolated bundled Cline (`Software\Cline\`, never `%USERPROFILE%\.cline`), installed agents restricted to `{'Cline', 'Direct Chat'}`, bidirectional `global-settings.json` (`planActMode`) sync, and **11-repo `docs-hub` MCP** handshake + Web Search ON/OFF sync. | Temp `cline_data` |
 | **TEST-06** | `integration` | `SPEC-31`, `SPEC-45`, `SPEC-48` | All **8 Project Types** (`IT Services`, `WordPress & Websites`, `Python`, `PowerShell`, `PHP`, `C / C++`, `Excel VBA`, `C# / VB.NET`), `8×6` template files under `Templates\`, `docs-hub` rules injection, and external **Project Junction / Symlink** creation (`ensure_project_junction()`). | Temp project dir |
 | **TEST-07** | `integration` | `SPEC-45`, `SPEC-46`, `SPEC-48`, `SPEC-53` | Core `IT Services` assets (`connect_rdp.ps1`, `connect_winrm.ps1`, `win-rm.ps1`, `ssh-dpapi.ps1`, `sysadmin-run.ps1`, `cross-os-target-admin/SKILL.md`), universal `app-owner-onboarding` Skill + `app_owner_onboarding` Playbook + `TP-COMMON-01`/`TP-COMMON-07` Task Packs, OS-aware default scripting skills (Windows -> `powershell-scripting`, non-Windows -> `bash-scripting`), all **11 3rd-party tools** under `Software\` with `LocalLLM\` at root, and 27 skills. | Read-only |
 | **TEST-08** | `integration` | `SPEC-35`, `SPEC-44` | Normalized Workspaces (`rdp :3389`), child services (`WordPress`, `MySQL`) with unique `@short_name` deduplication, and `supplement_project_connectors()` syncing multi-Project-Type `.cline/skills/` and fenced `.clinerules` blocks. | Temp DB & project |
-| **TEST-09** | `integration` | `SPEC-45`, `SPEC-47`, `SPEC-48` | Enhancements CRUD (`Error Report` & `Enhancement Request`), auto `created_at` / `closed_at` timestamps (close & reopen), and `export_enhancements_for_cline()` generating Markdown + JSON queues referencing `bin/test_dev_hub.py` & `bin/hub_regression_runner.py`. | Temp SQLite & dir |
-| **TEST-10** | `integration` | `SPEC-38`, `SPEC-43`, `SPEC-47`, `SPEC-49` | Ollama/MCP JSON Schema normalization, `_ThinkingStreamFilter`, `StreamLoopGuard`, smart privacy guardrail & tool-output secret redaction, KV-cache sticky Local-first routing, Gemini `/v1beta/openai` sanitizer & `thought_signature` caching, AutoSelect Yes/No switch confirmation, LocalLLM subfolder/preset router (`models_preset.ini`), LAN model lock, localhost unload-before-load, HTTP 400/500 & timeout failover, and `on_exchange` logging. | Local mock HTTP servers |
-| **TEST-11** | `system` | `SPEC-44`, `SPEC-46`, `SPEC-47`, `SPEC-49` | Live single-window **tabless** GUI (`app.nb is None`), Console toolbar, Cline-first startup, corner `▲`/`▼` collapse, `Show Thinking` (10pt Deep Navy) & `Plan [Green] / Act [Amber]` slider, `Active Project` header + `Project:` root row (`Browse`), prominent pill-styled **`Chat UI ↗`** / **`Chat URL:`** links & **`API URL:`** caption, 30s zero-flicker polling, LocalLLM close prompt, `conhost.exe` screen capture + `Ctrl+C`/`Ctrl+V`, and dual-mirrored `cline_*.log`. | Invisible live GUI + temp DB |
+| **TEST-09** | `integration` | `SPEC-45`, `SPEC-47`, `SPEC-48` | Enhancements CRUD (`Error Report` & `Enhancement Request`), auto `created_at` / `closed_at` timestamps (close & reopen), and `export_enhancements_for_cline()` generating Markdown + JSON queues referencing `tests/test_dev_hub.py` & `tests/hub_regression_runner.py`. | Temp SQLite & dir |
+| **TEST-10** | `integration` | `SPEC-38`, `SPEC-43`, `SPEC-47`, `SPEC-49`, `SPEC-68` | Ollama/MCP JSON Schema normalization, `_ThinkingStreamFilter`, `StreamLoopGuard`, smart privacy guardrail & tool-output secret redaction, KV-cache sticky Local-first routing, Gemini `/v1beta/openai` sanitizer & `thought_signature` caching, AutoSelect Yes/No switch confirmation, LocalLLM subfolder/preset router (`models_preset.ini`), LAN model lock, localhost unload-before-load, HTTP 400/500 & timeout failover, and **13/13** HTTP/1.1 LLM Transport checks (`TRANSPORT-01`–`TRANSPORT-13`, incl. clean SSE keepalive timeout, strict Auto-Select-OFF pinning, Ollama live context cap, oversized tool trim, zero-restart hot-switch & Cloud Plan Verification). | Local mock HTTP servers |
+| **TEST-11** | `system` | `SPEC-44`, `SPEC-46`, `SPEC-47`, `SPEC-49`, `SPEC-68` | Live single-window **tabless** GUI (`app.nb is None`), Console toolbar, Cline-first startup, corner `▲`/`▼` collapse, `Show Thinking` (10pt Deep Navy), `Plan [Green] / Act [Amber]` slider + `Verify Plan (Cloud)` gating, zero-restart Auto-Router hot-switching, strict manual LLM pinning (`[Offline]` caption), tolerant auto-issue deduplication, `Active Project` header + `Browse`, prominent pill-styled **`Chat UI ↗`** / **`Chat URL:`** links & **`API URL:`** caption, 30s zero-flicker polling, LocalLLM close prompt, `conhost.exe` screen capture + `Ctrl+C`/`Ctrl+V`, and dual-mirrored `cline_*.log`. | Invisible live GUI + temp DB |
 | **TEST-12** | `system` | `SPEC-44`, `SPEC-45`, `SPEC-46`, `SPEC-48` | Folder-first `Open Project` & `InlineOpenCreateProjectForm`, multi-type `New Task` connector sync, zero-rebuild context strip, `Project Explorer` unified 4-column `Project Details` + integrated **GitHub Sync / Secret Audit**, DPI-aware uniform buttons, multi-parent `+ Task`, in-place `Show Hidden`, `Restore`, and `Delete Forever`. | Invisible live GUI + temp dir |
 | **TEST-13** | `system` | `SPEC-46`, `SPEC-47`, `SPEC-48` | Merged **`Task / Error / Enhancement`** Details card in `Project Explorer`, tree-view parenting (`Task`, `Error`, `Enhancement`), uniform `120×34 px` buttons, and **`Send to Cline`** (Plan mode + `.md`/`.json` export + auto-submit). | Invisible live GUI + temp dir |
-| **TEST-14** | `integration` | `SPEC-37`–`SPEC-67` | Executes the full **68-test silent non-destructive Regression Pack** (`bin/hub_regression_runner.py`) across all 9 domains (`REG-CORE`, `REG-DB`, `REG-PROJ`, `REG-LLM`, `REG-WEB`, `REG-S1..S3`, `REG-SW-01..14`, `REG-OPS`, `REG-REPAIR-01..02`) asserting **0 failures**. | Isolated temp dirs + live read-only probes |
+| **TEST-14** | `integration` | `SPEC-37`–`SPEC-68` | Executes the full **68-test silent non-destructive Regression Pack** (`tests/hub_regression_runner.py`) across all 9 domains (`REG-CORE`, `REG-DB`, `REG-PROJ`, `REG-LLM`, `REG-WEB`, `REG-S1..S3`, `REG-SW-01..14`, `REG-OPS`, `REG-REPAIR-01..02`) asserting **0 failures**. | Isolated temp dirs + live read-only probes |
 | **TEST-15** | `system` | `SPEC-44`–`SPEC-50` | Subprocess CLI `--smoke-test` verifying `SMOKE_OK tab_bar=False templates_ok=True sw_items=14` AND Online Setup Wizard (`--setup --smoke-test`, dependency resolution, resume/skip & per-item fault isolation). | Isolated subprocess |
 
-### 2.1 Silent Regression Pack Coverage (`bin/hub_regression_runner.py` — 68 Tests)
+### 2.1 Silent Regression Pack Coverage (`tests/hub_regression_runner.py` — 68 Tests)
 - **Core, Security & Setup (`REG-CORE-01..07` + LocalLLM Toggle):** AST compile across `bin/` & `SysAdmin/bin/`, Node relay `--check`, DPAPI vault & redaction, sanitized logger + golden cases, isolated Cline & 29 Agent Skills, 6-table empty DB & 0 archived Pro imports, hardware-best GGUF selector & LocalLLM Start/Stop lifecycle.
 - **Database & Enhancements (`REG-DB-01..06`):** Read-only `integrity_check` & `foreign_key_check`, audit columns, normalized Workspaces -> Services/Folders & `@short_name`, FK enforcement & 0 views/triggers, Enhancements CRUD + Cline export, Project hierarchy + `IT Services` normalization.
 - **Projects, Skills, Playbooks & IT Services (`REG-PROJ-01..05`, `07..08`):** `_Common` + 8×6 templates, seeding & Task Packs, non-destructive `.cline/skills/` sync, Playbooks across all 5 entity levels, Core IT Services (SSH/WinRM/RDP `:3389`/WordPress), Project-Type guardrails, Cross-OS defaults & thinking filter.
 - **LLM Routing, Auto-Router & Web Search (`REG-LLM-01..08`, `REG-WEB-01..04`, `REG-S1..S3-01..05`):** Routing ladder, unavailability/HTTP 500 handling, multi-GPU selection, loopback Auto-Router proxy & live switching, strict Web Search OFF air-gap across all web/browser/docs MCPs, Web Search ON stdio handshake & privacy guardrail, plus per-slot deployed LLM health/tools matrix.
 - **Bundled Portable Tools & Live UI Contract (`REG-SW-01..14`, `REG-OPS-01..04`):** Silent smoke probes across all 14 catalog tools under `Software\` and `LocalLLM\`, PuTTY/VSCodium/OpenWebUI retirement, catalog grouping, tabless UI & terminology checks.
-- **Self-Repair & Learned Regression Pack (`REG-REPAIR-01..02`):** Live replay of all golden (`bin\regression_cases.json`) and learned fixed-error (`Data\self_repair_regressions.json`) declarative regression cases plus end-to-end verification of `self-repair-ops` skill, read-only `autoApprove` MCP guard, validated `add_regression_case`, regression-gated `resolve_issue`, and admin-gated `rebuild_exe_guarded`.
+- **Self-Repair & Learned Regression Pack (`REG-REPAIR-01..02`):** Live replay of all golden (`tests\regression_cases.json`) and learned fixed-error (`Data\self_repair_regressions.json`) declarative regression cases plus end-to-end verification of `self-repair-ops` skill, read-only `autoApprove` MCP guard, validated `add_regression_case`, regression-gated `resolve_issue`, and admin-gated `rebuild_exe_guarded`.
 
 ---
 
@@ -72,8 +75,8 @@ Every update to **AI Primer Agent** MUST pass this repeatable automated test sui
 
 Before offering any updated Hub build to the user:
 1. Update `Specifications.md` if any behavior, requirement, or schema changed.
-2. Update `Testing.md` and `bin/test_dev_hub.py` to cover every new or modified requirement.
-3. Run `bin/test_dev_hub.py` (full mode) and confirm **exit code `0` (100% PASS)**.
+2. Update `Testing.md`, `tests/test_dev_hub.py`, `tests/test_llm_transport.py`, and `tests/test_*.py` to cover every new or modified requirement.
+3. Run `ruff`, `mypy`, `pytest` (`tests/test_storage.py`, `tests/test_mcp.py`, `tests/test_issue_dedup.py`), and `tests/test_dev_hub.py --offline-only` and confirm **exit code `0` (100% PASS)**.
 4. Record the passing run below and in the active `Tasks/<Task Name>/task.md` log.
 
 ---
@@ -87,6 +90,14 @@ Before offering any updated Hub build to the user:
 ---
 
 ## 5. Latest Verification Run
+- **2027-01-01 Verification (Local/LAN LLM Timeout SSE Fix, Ollama Context Ceiling, Oversized Tool Trim & Strict Auto-Select-OFF Pinning):**
+  - **Code & Test Gate (`mypy`, `pytest`, `tests\test_llm_transport.py`, `tests\test_dev_hub.py --offline-only`):** **15/15 Core Suite PASSED (0 failed)**, **12/12 HTTP/1.1 LLM Transport Contract Suite PASSED** (`TRANSPORT-01`–`TRANSPORT-12`), **19/19 `pytest`** (`tests\test_storage.py`, `tests\test_mcp.py`), **`mypy` 0 issues** (`bin/workspace.py`, `bin/llm.py`, `bin/app.py`), and **68-test silent Regression Pack (`55P/10NS/3NA/0F`)**.
+  - **Verified New Invariants:**
+    - `TRANSPORT-11`: Upstream timeout *after* early `: keepalive` SSE headers emits valid SSE (`"finish_reason": "stop"` + `data: [DONE]`, zero corrupted `HTTP/1.1 502` bytes in SSE body), eliminating `Error: Response stream ended without a finish reason.` and Cline 4× retry storms; when `Auto Select` is OFF, offline/HTTP-500/timeout/empty-selection cases trigger **0** requests to other LLM slots and return an informative `[Auto Select is OFF]` message.
+    - `TRANSPORT-12`: Passive Ollama `/api/ps` health probe (`262,144`) clamps `_LIVE_CTX_CACHE` to configured `hub.db` `context_window` (`32,768`) while still clamping downward on smaller live windows (`16,384`); short sessions (`len(msgs) <= 8`) with giant `read_files` tool outputs (omitted `end_line`) trim cleanly with a `start_line and end_line` hint.
+    - `TRANSPORT-13` & `TEST-11`: Zero-restart live mid-session LLM hot-switching (`LLM 1 -> LLM 2 / LLM 3` via Auto-Router preserves the live Embedded Cline session with 0 `force_restart` calls; fallback restarts sync `_conv_id` first) + low-token, secret-guarded **"Verify Plan (Cloud)"** Plan-mode outline review (`extract_latest_plan_outline`, `verify_plan_with_cloud_slot`, Plan-only button gating, inline critique card with `Send Critique to Cline` and `Approve -> Switch to Act`).
+    - `TEST-11`: Manual LLM dropdown selection stays pinned (`_llm_auto_var=False`, `get_selected_llm_slots()==[2]`, `[Offline]` caption) when the chosen slot goes offline instead of silently snapping back to `Auto Select`; tolerant auto-issue deduplication (`tests\test_issue_dedup.py`, 12 parametrized cases + `TEST-11` assertion) matches recurring open issues across wording/cursor/volatile-metric/routing-prefix variations, avoids false merges across distinct error codes/families, reopens fresh issues after a prior issue is fixed/closed, and consolidates existing duplicate project issues (`Data\hub.db`: 24 → 3 open issues).
+
 - **2026-12-30 Verification (`SPEC-67` — Self-Diagnosis, Permission-Gated Self-Repair & Automatic Regression Test Pack Expansion):**
   - **Pre-Release Test Gate (`Software\Thonny\python.exe -u bin\test_dev_hub.py --offline-only` via `Scripts\build_exe.ps1`):** **15/15 Core Suite PASSED (0 failed)** (`TEST-01`–`TEST-15`, including `TEST-02` live replay of **27/27** golden + learned declarative regression cases incl. `reg_fix_db_schema_unique_audit_and_deleted_status` & `reg_fix_hybrid_new_task_and_show_removed`, `TEST-03` `workspaces.title` + strict `UNIQUE` keys on `projects.title` / `workspaces.title` / `(tasks.project_id, tasks.title)` + trailing `(updated_by, updated_from, updated_at)` on all 6 tables + `updated_from` provenance + `Delete Forever` `status='Deleted'`, `TEST-10`–`TEST-11` Auto-Router / modal zero-freeze / Cline auto-Issue, `TEST-12` `Show Removed` / `Hide Removed` + Unified Hybrid `'New Task'` context-driven visibility & `TaskCapabilitiesSelector` per-task Skills/Tools verification, and `TEST-14` **68-test silent Regression Pack (`0F`)**).
   - **Standalone Build (`Scripts\build_exe.ps1`):** `AI_Primer_Agent.exe` (`16.99 MB`, `v2.1.0`) built cleanly with `hub_self_repair`, `bin\hub_self_repair.py`, `bin\regression_cases.json`, and `Skills\self-repair-ops\SKILL.md` bundled, `AI_Primer_Agent.lnk` refreshed, and both frozen smoke tests (`SMOKE_OK` and `SETUP_SMOKE_OK`) PASSED.

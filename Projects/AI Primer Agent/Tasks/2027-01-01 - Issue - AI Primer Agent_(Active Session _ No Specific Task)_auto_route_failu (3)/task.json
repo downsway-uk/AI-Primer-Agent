@@ -1,0 +1,81 @@
+{
+  "title": "[AI Primer Agent / (Active Session / No Specific Task)] auto_route_failure: available server task ([WinError 10054] An existing connection..",
+  "entity_type": "task",
+  "project_type": "Python",
+  "sub_category": "General",
+  "template_id": "",
+  "template_title": "General",
+  "workspace_os": "Windows 11",
+  "services": [],
+  "folders": [
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent"
+  ],
+  "values": {
+    "project": "AI Primer Agent (C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent)",
+    "triggering_task": "(Active Session / No Specific Task)",
+    "error_source": "auto_route_failure",
+    "summary": "available server task ([WinError 10054] An existing connection was forcibly closed by the remote host)"
+  },
+  "brief_markdown": "# Task: [AI Primer Agent / (Active Session / No Specific Task)] auto_route_failure: available server task ([WinError 10054] An existing connection..\n\n- **Project Type:** Python\n- **Sub-Category / Template:** General — General\n- **Workspace:** localhost (`127.0.0.1`, OS: Windows 11)\n- **Safety Mode:** `guarded_write`\n\n## Folders\n1. `C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent`\n\n## Structured Requirements\n- **Project:** AI Primer Agent (C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent)\n- **Triggering Task:** (Active Session / No Specific Task)\n- **Error Source:** auto_route_failure\n- **Summary:** available server task ([WinError 10054] An existing connection was forcibly closed by the remote host)\n\n## Execution Instructions for Cline\nRespect the Workspace OS, Services, Folders, Safety Mode, and Active Skills above. Verify with concrete evidence before declaring completion.\n",
+  "item_type": "Issue",
+  "priority": "High",
+  "status": "Open",
+  "app_area": "auto_route_failure",
+  "ui_element": "AI Primer Agent / (Active Session / No Specific Task)",
+  "description": "Auto-created Issue triggered by 'auto_route_failure'.\nProject: AI Primer Agent (Python) — C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent\nTask: (Active Session / No Specific Task)\nActive LLM: LLM 2: LAN Server (Dell-XEON) (qwen3.8-flash-next:q8_0)\nWorkspace: localhost\nDetected At: 2027-01-01T13:03:30\nLog File: C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent\\Logs\\cline_20270101_123816.log\n\nError Details:\navailable server task ([WinError 10054] An existing connection was forcibly closed by the remote host)",
+  "comments": "Auto-detected from auto_route_failure at 2027-01-01T13:03:30",
+  "created_at": "2027-01-01T13:03:30",
+  "parent_kind": "project",
+  "parent_iid": "project",
+  "trigger_project_name": "AI Primer Agent",
+  "trigger_project_dir": "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent",
+  "trigger_project_type": "Python",
+  "trigger_task_title": "(Active Session / No Specific Task)",
+  "trigger_task_id": null,
+  "trigger_task_dir": "",
+  "error_source": "auto_route_failure",
+  "error_message": "available server task ([WinError 10054] An existing connection was forcibly closed by the remote host)",
+  "log_file": "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent\\Logs\\cline_20270101_123816.log",
+  "extra": {
+    "slot": 2,
+    "name": "LAN Server (Dell-XEON)",
+    "model": "qwen3.8-flash-next:q8_0",
+    "status": 0,
+    "reason": "available server task",
+    "error": "[WinError 10054] An existing connection was forcibly closed by the remote host",
+    "ctx_len": 93369,
+    "elapsed_ms": 299967
+  },
+  "occurrence_count": 3,
+  "first_seen_at": "2027-01-01T13:03:30",
+  "last_seen_at": "2027-01-01T14:07:29",
+  "occurrences": [
+    {
+      "ts": "2027-01-01T13:03:30",
+      "source": "auto_route_failure",
+      "task_title": "(Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task ([WinError 10054] An existing connection was forcibly closed by the remote host)"
+    },
+    {
+      "ts": "2027-01-01T13:08:58",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "context-escalated task (context ~45,629 tok) ([WinError 10054] An existing connection was forcibly closed by the remote host)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 110
+    },
+    {
+      "ts": "2027-01-01T14:07:29",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task ([WinError 10054] An existing connection was forcibly closed by the remote host)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 120
+    }
+  ]
+}

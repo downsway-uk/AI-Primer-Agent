@@ -9,10 +9,12 @@ from __future__ import annotations
 
 #!/usr/bin/env python3
 
+import difflib
 import os
 import re
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 IS_WINDOWS = sys.platform == "win32"
@@ -1063,19 +1065,22 @@ _ALLOWED_ROOT_EXES = frozenset({
 })
 
 SYNC_EXCLUDE_TOP_DIRS = {
-    ".git", ".cline", ".vscode", "archive", "backups", "cline", "data", "history",
-    "localllm", "logs", "node_modules", "releases", "software", "__pycache__",
+    ".git", ".cline", ".vscode", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    "archive", "backups", "cline", "data", "history", "localllm", "logs",
+    "node_modules", "releases", "software", "updates", "__pycache__",
 }
 SYNC_EXCLUDE_ANY_DIRS = {
-    ".git", "__pycache__", "node_modules", "__archive", "archive", "logs", "history", "backups", "tmp", "cline_session",
+    ".git", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    "__archive", "archive", "logs", "history", "backups", "tmp", "cline_session",
 }
 SYNC_EXCLUDE_SUFFIXES = (
-    ".exe", ".msi", ".7z", ".zip", ".lnk", ".dpapi", ".db", ".db-wal", ".db-shm",
+    ".exe", ".msi", ".7z", ".zip", ".lnk", ".xlsb", ".dpapi", ".db", ".db-wal", ".db-shm",
     ".bak", ".pyc", ".pyo", ".log", ".gguf", ".gguf.part", ".pem", ".key", ".pfx",
 )
 SYNC_EXCLUDE_FILENAMES = {
     ".suite_root.txt", ".portable_install", "hub.db", "vault.dpapi",
     "secrets.json", "sessions.db", "gemini_ide_tools.txt", "inventory.md",
+    "onboarding_instruction.txt",
 }
 
 DEFAULT_GITIGNORE = """# AI Primer Agent — Runtime, Secrets & Large Binaries (NEVER commit to GitHub)
@@ -1483,6 +1488,7 @@ def sync_workspace_to_github_folder(
                 copied += 1
 
     dst_resolved = dst.resolve()
+    desired_cmp = {k.lower() for k in desired_rels} if IS_WINDOWS else desired_rels
     removed = 0
     empty_dirs: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(dst, topdown=True, followlinks=False):
@@ -1519,7 +1525,8 @@ def sync_workspace_to_github_folder(
             continue
         for fn in filenames:
             rel_key = "/".join(rel_dir + (fn,))
-            if rel_key not in desired_rels:
+            cmp_key = rel_key.lower() if IS_WINDOWS else rel_key
+            if cmp_key not in desired_cmp:
                 fp = cur_p / fn
                 try:
                     if fp.parent.resolve().is_relative_to(dst_resolved):
@@ -8349,9 +8356,11 @@ def probe_llm_slot(
                 return "amber", f"Model unavailable: could not verify '{model}' on server"
 
         live_ctx = detect_server_context_window(base_url, model, timeout=1.0)
+        cfg_ctx = int(slot.get("context_window") or 0)
+        eff_live_ctx = min(live_ctx, cfg_ctx) if (live_ctx > 0 and cfg_ctx > 0) else live_ctx
         if slot_num:
-            if live_ctx > 0:
-                _LIVE_CTX_CACHE[slot_num] = live_ctx
+            if eff_live_ctx > 0:
+                _LIVE_CTX_CACHE[slot_num] = eff_live_ctx
             else:
                 _LIVE_CTX_CACHE.pop(slot_num, None)
         cache_k = (int(slot_num or 0), base_url.rstrip("/").lower(), model.lower())
@@ -10457,6 +10466,377 @@ def load_task_cline_session(
     return {"ok": True, "session_id": sid, "message_count": msg_count, "hydrated": hydrated}
 
 
+_RESOLVED_ISSUE_STATUSES: frozenset[str] = frozenset({
+    "closed", "completed", "done", "resolved", "removed", "deleted",
+})
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_TERM_NOISE_RE = re.compile(r"[█▓▒░▄▀■▪●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+")
+_ROUTE_PREFIX_RE = re.compile(
+    r"^(?:available server task|fast local task|sticky local kv-cache task|"
+    r"context-escalated task(?:\s*\([^)]*\))?|"
+    r"secret in tool output(?:\s*\([^)]*\))?\s*kept private|"
+    r"sensitive prompt kept private|large-prompt cloud task|"
+    r"override @\w+(?:\s*\([^)]*\))?)\s*",
+    re.I,
+)
+_ISSUE_STOPWORDS: frozenset[str] = frozenset({
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "to", "of", "in",
+    "on", "at", "for", "from", "by", "with", "as", "or", "and", "that", "this",
+    "it", "not", "no", "has", "have", "had", "into", "while", "when", "after",
+    "before", "during", "error", "err", "warning", "exception", "task", "llm",
+})
+_ISSUE_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("timeout", re.compile(r"\b(?:timed?\s*out|timeout|upstream\s+silent\s+for|deadline\s+exceeded)\b", re.I)),
+    ("conn_reset", re.compile(r"(?:winerror\s*10054|econnreset|connection\s+reset|forcibly\s+closed|broken\s+pipe|remote\s+end\s+closed)", re.I)),
+    ("conn_refused", re.compile(r"(?:winerror\s*10061|econnrefused|connection\s+refused|unreachable|failed\s+to\s+establish\s+a\s+new\s+connection)", re.I)),
+    ("stream_incomplete", re.compile(r"(?:response\s+stream\s+ended\s+without\s+a\s+finish\s+reason|stream\s+ended\s+unexpectedly|incomplete\s+chunked\s+read|premature\s+eof)", re.I)),
+    ("ctx_overflow", re.compile(r"(?:exceeds\s+the\s+available\s+context|context_length_exceeded|maximum\s+context\s+length|context\s+window\s+exceeded|prompt\s+is\s+too\s+long)", re.I)),
+    ("oom", re.compile(r"(?:out\s+of\s+memory|insufficient\s+memory|failed\s+to\s+allocate|cuda\s+out\s+of\s+memory)", re.I)),
+    ("model_load", re.compile(r"(?:failed\s+to\s+load\s+model|model\s+not\s+found|model\s+unavailable|no\s+model\s+currently\s+running)", re.I)),
+    ("auth", re.compile(r"(?:\bhttp\s*40[13]\b|unauthorized|invalid\s+api\s+key|authentication\s+failed|permission\s+denied)", re.I)),
+    ("rate_limit", re.compile(r"(?:\bhttp\s*429\b|rate\s*limit|quota\s+exceeded|too\s+many\s+requests)", re.I)),
+    ("tls", re.compile(r"(?:certificate\s+verify\s+failed|ssl\s*error|tls\s+handshake|ssl:)", re.I)),
+    ("dns", re.compile(r"(?:getaddrinfo\s+failed|name\s+or\s+service\s+not\s+known|nodename\s+nor\s+servname)", re.I)),
+    ("json_parse", re.compile(r"(?:jsondecodeerror|invalid\s+json|expecting\s+value\s+line)", re.I)),
+    ("db_lock", re.compile(r"(?:database\s+is\s+locked|sqlite.*locked)", re.I)),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IssueSignature:
+    """Normalized multi-signal fingerprint of an automated Issue for tolerant deduplication."""
+    source: str
+    core_text: str
+    tokens: frozenset[str]
+    ngrams: frozenset[str]
+    codes: frozenset[str]
+    families: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class IssueMatchResult:
+    """Outcome of comparing two IssueSignatures."""
+    matched: bool
+    score: float
+    reason: str
+
+
+def _clean_issue_display_text(text: str) -> str:
+    """Strip ANSI escape sequences and trailing terminal cursor glyphs while preserving readable text."""
+    s = _ANSI_ESCAPE_RE.sub("", str(text or ""))
+    s = _TERM_NOISE_RE.sub("", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_raw_error_body(error_message: str, title: str = "") -> str:
+    """Extract the most informative error text from a raw message, DB description, or issue title."""
+    txt = str(error_message or "").strip()
+    if "Error Details:" in txt:
+        txt = txt.split("Error Details:", 1)[1].strip()
+    elif "## Error / Failure Details" in txt:
+        part = txt.split("## Error / Failure Details", 1)[1]
+        m_blk = re.search(r"```(?:text)?\s*(.*?)```", part, re.S)
+        if m_blk:
+            txt = m_blk.group(1).strip()
+    if not txt and title:
+        t = re.sub(r"^\[[^\]]+\]\s*[a-z0-9_.-]+:\s*", "", str(title).strip(), flags=re.I)
+        txt = re.sub(r"\s*\(\d+\)\s*$", "", t).strip()
+    return _clean_issue_display_text(txt)
+
+
+def _stem_token(tok: str) -> str:
+    if len(tok) > 5 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 4 and tok.endswith("ed"):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("es"):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def extract_issue_signature(
+    error_message: str,
+    *,
+    source: str = "",
+    title: str = "",
+) -> IssueSignature:
+    """Build a volatile-stripped, multi-signal IssueSignature tolerant of small wording differences."""
+    src = re.sub(r"[^a-z0-9_]+", "_", str(source or "").strip().lower()).strip("_")
+    raw = _extract_raw_error_body(error_message, title=title)
+    unwrapped = re.sub(r"\[(?:tool secrets redacted|archived [^\]]+|compacted [^\]]+)\]", " ", raw, flags=re.I).strip()
+    m_rt = _ROUTE_PREFIX_RE.match(unwrapped)
+    if m_rt:
+        rem = unwrapped[m_rt.end():].strip()
+        if rem.startswith("(") and rem.endswith(")") and len(rem) > 2:
+            rem = rem[1:-1].strip()
+        elif rem.startswith("(") and rem.endswith(("..", "...")):
+            rem = rem[1:].rstrip(".").strip()
+        if rem:
+            unwrapped = rem
+    unwrapped = re.sub(r"^(?:(?:error|exception|warning|auto-router|llm\s*\d+\s*(?:error)?)\s*:\s*)+", "", unwrapped, flags=re.I).strip()
+
+    codes: set[str] = set()
+    for m in re.finditer(r"\bwinerror\s*(\d+)\b", unwrapped, re.I):
+        codes.add(f"winerror:{m.group(1)}")
+    for m in re.finditer(r"\berrno\s*(\d+)\b", unwrapped, re.I):
+        codes.add(f"errno:{m.group(1)}")
+    for m in re.finditer(r"\b(?:http|status(?:\s+code)?)\s*[:=]?\s*([45]\d{2})\b", unwrapped, re.I):
+        codes.add(f"http:{m.group(1)}")
+    for m in re.finditer(r"\bexit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]?\s*(\d+)\b", unwrapped, re.I):
+        codes.add(f"exit:{m.group(1)}")
+    families = {fam for fam, rx in _ISSUE_FAMILY_PATTERNS if rx.search(unwrapped) or rx.search(raw)}
+
+    norm = unwrapped.lower()
+    norm = re.sub(r"\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?z?", " ", norm)
+    norm = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", norm)
+    norm = re.sub(r"https?://\S+", " ", norm)
+    norm = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", " ", norm)
+    norm = re.sub(r"[a-z]:\\[^\s\"'`]+", " ", norm)
+    norm = re.sub(r"\b0x[0-9a-f]+\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{16,}\b", " ", norm)
+    norm = re.sub(r"~?\b\d[\d,]*(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|tok|tokens|kb|mb|gb|bytes?)\b", " ", norm)
+    norm = re.sub(r"\(\s*\d+\s*\)\s*$", " ", norm)
+    norm = re.sub(r"(?<!winerror\s)(?<!errno\s)(?<!http\s)\b\d+\b", " ", norm)
+    norm = re.sub(r"\.{2,}", " ", norm)
+    norm = re.sub(r"[^a-z0-9]+", " ", norm)
+    core_text = re.sub(r"\s+", " ", norm).strip()
+
+    raw_toks = [_stem_token(t) for t in core_text.split() if len(t) >= 2]
+    filtered = [t for t in raw_toks if t not in _ISSUE_STOPWORDS]
+    tok_set = frozenset(filtered if filtered else raw_toks)
+    compact = f" {core_text} "
+    ngrams = frozenset(compact[i:i + 3] for i in range(max(0, len(compact) - 2))) if core_text else frozenset()
+    return IssueSignature(source=src, core_text=core_text, tokens=tok_set, ngrams=ngrams, codes=frozenset(codes), families=frozenset(families))
+
+
+def compare_issue_signatures(sig_a: IssueSignature, sig_b: IssueSignature) -> IssueMatchResult:
+    """Determine whether two IssueSignatures represent the same underlying issue (tolerant of small wording changes)."""
+    a_by_kind: dict[str, set[str]] = {}
+    b_by_kind: dict[str, set[str]] = {}
+    for c in sig_a.codes:
+        k, _, v = c.partition(":")
+        a_by_kind.setdefault(k, set()).add(v)
+    for c in sig_b.codes:
+        k, _, v = c.partition(":")
+        b_by_kind.setdefault(k, set()).add(v)
+    for k in a_by_kind.keys() & b_by_kind.keys():
+        if not (a_by_kind[k] & b_by_kind[k]):
+            return IssueMatchResult(False, 0.0, f"conflicting_{k}_code")
+    if sig_a.families and sig_b.families and not (sig_a.families & sig_b.families):
+        return IssueMatchResult(False, 0.0, "different_error_family")
+
+    same_source = (not sig_a.source) or (not sig_b.source) or (sig_a.source == sig_b.source)
+    if sig_a.core_text and sig_a.core_text == sig_b.core_text:
+        return IssueMatchResult(True, 1.0, "exact_normalized_core")
+
+    min_tok = min(len(sig_a.tokens), len(sig_b.tokens))
+    union_tok = len(sig_a.tokens | sig_b.tokens)
+    inter_tok = len(sig_a.tokens & sig_b.tokens)
+    tok_jacc = (inter_tok / union_tok) if union_tok else 0.0
+    tok_cont = (inter_tok / min_tok) if min_tok else 0.0
+    union_ng = len(sig_a.ngrams | sig_b.ngrams)
+    ng_jacc = (len(sig_a.ngrams & sig_b.ngrams) / union_ng) if union_ng else 0.0
+    seq_r = difflib.SequenceMatcher(None, sig_a.core_text, sig_b.core_text).ratio() if (sig_a.core_text and sig_b.core_text) else 0.0
+    lex = 0.40 * tok_jacc + 0.30 * ng_jacc + 0.30 * seq_r
+    eff_lex = max(lex, 0.85 * tok_cont if (min_tok >= 2 and ng_jacc >= 0.32) else 0.0)
+
+    shared_codes = sig_a.codes & sig_b.codes
+    shared_families = sig_a.families & sig_b.families
+    if same_source and (shared_codes or shared_families):
+        floor = 0.86 if shared_codes else 0.82
+        return IssueMatchResult(True, round(max(eff_lex, floor), 3), f"same_source+{','.join(sorted(shared_codes or shared_families))}")
+    if shared_codes and eff_lex >= 0.55:
+        return IssueMatchResult(True, round(max(eff_lex, 0.80), 3), f"shared_code+{','.join(sorted(shared_codes))}")
+    if same_source and (eff_lex >= 0.58 or (tok_cont >= 0.75 and min_tok >= 3 and ng_jacc >= 0.38)):
+        return IssueMatchResult(True, round(eff_lex, 3), "fuzzy_wording_match")
+    if (not same_source) and min_tok >= 3 and eff_lex >= 0.78:
+        return IssueMatchResult(True, round(eff_lex, 3), "cross_source_fuzzy_match")
+    return IssueMatchResult(False, round(eff_lex, 3), "below_threshold")
+
+
+def _issue_row_signature(row: dict[str, Any]) -> tuple[IssueSignature, str]:
+    """Derive (IssueSignature, error_text) from an existing Issue DB row and its task.json when present."""
+    src = str(row.get("app_area") or "").strip()
+    title = str(row.get("title") or "").strip()
+    err_txt = ""
+    tdir = str(row.get("task_dir") or "").strip()
+    if tdir:
+        jp = Path(tdir) / TASK_JSON_NAME
+        if jp.is_file():
+            try:
+                doc = json.loads(jp.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(doc, dict):
+                    err_txt = str(doc.get("error_message") or "").strip()
+                    if not src:
+                        src = str(doc.get("error_source") or "").strip()
+            except Exception:
+                pass
+    if not err_txt:
+        err_txt = _extract_raw_error_body(str(row.get("description") or ""), title=title)
+    return extract_issue_signature(err_txt, source=src, title=title), err_txt
+
+
+def find_matching_open_issue(
+    project_dir: str | Path,
+    error_message: str,
+    *,
+    source: str = "",
+    db_path: Path | None = None,
+) -> tuple[dict[str, Any], IssueMatchResult] | None:
+    """Find the best matching active (unfixed) Issue for project_dir using tolerant multi-signal matching."""
+    active_db = Path(db_path).resolve() if db_path is not None else _hp.get_default_db_path().resolve()
+    if not active_db.is_file():
+        return None
+    pnorm = str(Path(project_dir).expanduser().resolve()).lower().rstrip("\\/")
+    cand_sig = extract_issue_signature(error_message, source=source)
+    try:
+        with db._connect(active_db) as con:
+            prows = con.execute(
+                "SELECT id, folder_path FROM projects WHERE LOWER(COALESCE(status, '')) != 'deleted'"
+            ).fetchall()
+            pids = [int(r["id"]) for r in prows if str(r["folder_path"] or "").lower().rstrip("\\/") == pnorm]
+            if not pids:
+                return None
+            ph = ",".join("?" for _ in pids)
+            rows = [
+                dict(r)
+                for r in con.execute(
+                    f"SELECT * FROM tasks WHERE project_id IN ({ph}) AND LOWER(COALESCE(item_type, '')) = 'issue' ORDER BY id ASC",
+                    pids,
+                ).fetchall()
+            ]
+    except Exception:
+        return None
+    best: tuple[dict[str, Any], IssueMatchResult] | None = None
+    for row in rows:
+        if str(row.get("status") or "").strip().lower() in _RESOLVED_ISSUE_STATUSES:
+            continue
+        esig, _ = _issue_row_signature(row)
+        mres = compare_issue_signatures(cand_sig, esig)
+        if mres.matched and (best is None or mres.score > best[1].score):
+            best = (row, mres)
+    return best
+
+
+def _update_issue_recurrence_files(
+    issue_dir: Path,
+    occ_entry: dict[str, Any],
+    *,
+    fallback_first_seen: str = "",
+) -> int:
+    """Append an occurrence to an existing Issue's task.json and task.md, returning the new occurrence_count."""
+    jp, mp = issue_dir / TASK_JSON_NAME, issue_dir / TASK_MD_NAME
+    doc: dict[str, Any] = {}
+    if jp.is_file():
+        try:
+            loaded = json.loads(jp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except Exception:
+            doc = {}
+    occs = list(doc.get("occurrences") or []) if isinstance(doc.get("occurrences"), list) else []
+    prev_cnt = max(1, int(doc.get("occurrence_count") or (len(occs) + 1 if not occs else len(occs))))
+    if not occs:
+        occs.append({
+            "ts": str(doc.get("created_at") or fallback_first_seen or occ_entry.get("ts") or ""),
+            "source": str(doc.get("error_source") or occ_entry.get("source") or ""),
+            "task_title": str(doc.get("trigger_task_title") or ""),
+            "llm_info": str(doc.get("llm_info") or ""),
+            "error": str(doc.get("error_message") or "")[:360],
+        })
+    new_cnt = prev_cnt + 1
+    occs.append(occ_entry)
+    doc["occurrence_count"] = new_cnt
+    doc["first_seen_at"] = str(doc.get("first_seen_at") or doc.get("created_at") or fallback_first_seen or occ_entry.get("ts") or "")
+    doc["last_seen_at"] = str(occ_entry.get("ts") or "")
+    doc["occurrences"] = occs[-30:]
+    if issue_dir.is_dir():
+        try:
+            jp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        except OSError:
+            pass
+        try:
+            cur_md = mp.read_text(encoding="utf-8", errors="ignore") if mp.is_file() else ""
+            marker = "\n## Recurrence History\n"
+            base_md = cur_md.split(marker, 1)[0].rstrip() if marker in cur_md else cur_md.rstrip()
+            rec_lines = [
+                "", "## Recurrence History",
+                f"- **Occurrences:** `{new_cnt}` | **First Seen:** `{doc['first_seen_at']}` | **Last Seen:** `{doc['last_seen_at']}`",
+            ]
+            for idx_o, o in enumerate(doc["occurrences"][-20:], max(1, new_cnt - len(doc["occurrences"][-20:]) + 1)):
+                err_sn = _clean_issue_display_text(str(o.get("error") or ""))[:180]
+                llm_s = f" | LLM: `{o['llm_info']}`" if o.get("llm_info") else ""
+                why_s = f" ({o['match_reason']}, score={o['match_score']})" if o.get("match_reason") else ""
+                rec_lines.append(f"- **#{idx_o}** `{o.get('ts', '')}`{llm_s}{why_s}: {err_sn}")
+            mp.write_text((base_md + "\n" + "\n".join(rec_lines)).lstrip() + "\n", encoding="utf-8", newline="\n")
+        except OSError:
+            pass
+    return new_cnt
+
+
+def _record_issue_recurrence(
+    existing_row: dict[str, Any],
+    match_res: IssueMatchResult,
+    *,
+    pdir: Path, pname: str, ptype: str, t_title: str, trigger_task_id: int | None,
+    t_dir_s: str, src_lbl: str, clean_err: str, one_line_err: str, llm_info: str,
+    now_iso: str, active_log_file: str, eff_log_dir: Path,
+    db_path: Path | None, install_root: Path | None, mirror_to_admin_root: bool,
+) -> dict:
+    """Update an existing open Issue with a new occurrence instead of spawning a duplicate."""
+    active_db = Path(db_path).resolve() if db_path is not None else _hp.get_default_db_path().resolve()
+    issue_id = int(existing_row["id"])
+    issue_title = str(existing_row.get("title") or "")
+    issue_dir = Path(str(existing_row.get("task_dir") or ""))
+    occ_entry = {
+        "ts": now_iso, "source": src_lbl, "task_title": t_title,
+        "llm_info": vault.redact_secrets(str(llm_info or ""))[:160],
+        "log_file": active_log_file, "error": one_line_err[:360],
+        "match_score": match_res.score, "match_reason": match_res.reason,
+    }
+    occ_count = _update_issue_recurrence_files(
+        issue_dir, occ_entry, fallback_first_seen=str(existing_row.get("created_date") or now_iso),
+    )
+    comm = (
+        f"Occurrences: {occ_count} (last seen {now_iso}) | Source: {src_lbl} "
+        f"| Matched ({match_res.reason}, score={match_res.score:.2f})"
+    )
+    try:
+        t_rec = db.update_task_fields(issue_id, {"comments": comm}, db_path=active_db)
+    except Exception:
+        t_rec = dict(existing_row, comments=comm)
+    ev_details = {
+        "issue_id": issue_id, "issue_title": issue_title, "issue_dir": str(issue_dir),
+        "source": src_lbl, "project_name": pname, "project_dir": str(pdir), "project_type": ptype,
+        "task_title": t_title, "task_id": trigger_task_id, "task_dir": t_dir_s,
+        "error": one_line_err[:360], "occurrence_count": occ_count,
+        "match_score": match_res.score, "match_reason": match_res.reason,
+    }
+    try:
+        log_event("issue", "auto_issue_recurred", status="warn", details=ev_details, log_dir=eff_log_dir, project_dir=str(pdir), task_dir=str(issue_dir))
+    except Exception:
+        pass
+    admin_mirrored = False
+    admin_root = Path(install_root).resolve() if install_root is not None else _hp.get_install_root().resolve()
+    if mirror_to_admin_root:
+        admin_logs = admin_root / LOGS_DIR_NAME
+        try:
+            if admin_logs.resolve() != eff_log_dir.resolve():
+                log_event("issue", "auto_issue_recurred", status="warn", details=ev_details, log_dir=admin_logs)
+                admin_mirrored = True
+        except Exception:
+            pass
+    return {
+        "ok": True, "created": False, "is_duplicate": True, "occurrence_count": occ_count,
+        "match_score": match_res.score, "match_reason": match_res.reason,
+        "issue_id": issue_id, "title": issue_title, "issue_dir": str(issue_dir),
+        "md_path": str(issue_dir / TASK_MD_NAME), "json_path": str(issue_dir / TASK_JSON_NAME),
+        "project_name": pname, "project_dir": str(pdir), "task_title": t_title,
+        "admin_mirrored": admin_mirrored, "record": t_rec,
+    }
+
+
 def _render_auto_issue_md(brief_md: str, ctx: dict, clean_err: str, safe_extra: dict) -> str:
     lines = [
         brief_md.rstrip(), "", "## Issue Triggering Context",
@@ -10558,8 +10938,9 @@ def record_auto_issue(
     log_dir: Path | None = None,
     install_root: Path | None = None,
     mirror_to_admin_root: bool = True,
+    allow_duplicate: bool = False,
 ) -> dict:
-    """Create an 'Issue' under <project_dir>\\Tasks\\ (Task template), log to Logs\\cline_*.log, and mirror to master install root."""
+    """Create a deduplicated 'Issue' under <project_dir>\\Tasks\\ (or record a recurrence on a matching open Issue)."""
     import cline as hpb
 
     pdir = Path(project_dir).expanduser().resolve() if str(project_dir or "").strip() else _hp.get_app_root().resolve()
@@ -10569,19 +10950,33 @@ def record_auto_issue(
     src_lbl = str(source or "error").strip() or "error"
     t_title = (trigger_task_title or "").strip() or "(Active Session / No Specific Task)"
     t_dir_s = str(trigger_task_dir or "").strip()
-    clean_err = vault.redact_secrets(str(error_message or "Unknown error")).strip() or "Unknown error"
+    clean_err = _clean_issue_display_text(vault.redact_secrets(str(error_message or "Unknown error"))) or "Unknown error"
     one_line_err = re.sub(r"\s+", " ", clean_err).strip()
     short_err = (one_line_err[:62] + "...") if len(one_line_err) > 65 else one_line_err
     now_iso, today = _dt.datetime.now().isoformat(timespec="seconds"), _dt.date.today().isoformat()
+    eff_log_dir = Path(log_dir) if log_dir is not None else (pdir / LOGS_DIR_NAME)
+    active_log_file = str(hlog.events_log_path(eff_log_dir))
+
+    if not allow_duplicate:
+        existing_hit = find_matching_open_issue(pdir, clean_err, source=src_lbl, db_path=db_path)
+        if existing_hit is not None:
+            ex_row, mres = existing_hit
+            return _record_issue_recurrence(
+                ex_row, mres,
+                pdir=pdir, pname=pname, ptype=ptype, t_title=t_title, trigger_task_id=trigger_task_id,
+                t_dir_s=t_dir_s, src_lbl=src_lbl, clean_err=clean_err, one_line_err=one_line_err,
+                llm_info=llm_info, now_iso=now_iso, active_log_file=active_log_file,
+                eff_log_dir=eff_log_dir, db_path=db_path, install_root=install_root,
+                mirror_to_admin_root=mirror_to_admin_root,
+            )
 
     issue_title = f"[{pname} / {t_title}] {src_lbl}: {short_err}"[:140]
     safe_slug = re.sub(r"\s+", " ", re.sub(r'[<>:"/\\|?*]+', "_", f"{pname}_{t_title}_{src_lbl}")).strip(" ._")[:68] or "Auto_Issue"
     issue_dir = _alloc_auto_issue_dir(pdir, today, safe_slug)
-    eff_log_dir = Path(log_dir) if log_dir is not None else (pdir / LOGS_DIR_NAME)
-    active_log_file = str(hlog.events_log_path(eff_log_dir))
     ws_dict = dict(workspace or {})
     ws_summary = str(ws_dict.get("name") or ws_dict.get("host") or "localhost (127.0.0.1)")
     safe_extra = hlog.sanitize_value(extra_details) if isinstance(extra_details, dict) else {}
+    sig_now = extract_issue_signature(clean_err, source=src_lbl, title=issue_title)
 
     brief = hpb.compile_structured_brief(
         entity_type="task", title=issue_title, project_type=ptype, workspace=ws_dict, template=None,
@@ -10604,7 +10999,18 @@ def record_auto_issue(
     brief.update({
         "item_type": "Issue", "priority": "High", "status": "Open", "app_area": src_lbl,
         "ui_element": f"{pname} / {t_title}"[:120], "description": issue_desc,
-        "comments": f"Auto-detected from {src_lbl} at {now_iso}", "created_at": now_iso,
+        "comments": f"Occurrences: 1 (first seen {now_iso}) | Source: {src_lbl}", "created_at": now_iso,
+        "first_seen_at": now_iso, "last_seen_at": now_iso, "occurrence_count": 1,
+        "llm_info": vault.redact_secrets(str(llm_info or ""))[:160],
+        "issue_signature": {
+            "source": sig_now.source, "core_text": sig_now.core_text,
+            "codes": sorted(sig_now.codes), "families": sorted(sig_now.families),
+        },
+        "occurrences": [{
+            "ts": now_iso, "source": src_lbl, "task_title": t_title,
+            "llm_info": vault.redact_secrets(str(llm_info or ""))[:160],
+            "log_file": active_log_file, "error": one_line_err[:360],
+        }],
         "parent_kind": "project", "parent_iid": "project",
         "trigger_project_name": pname, "trigger_project_dir": str(pdir), "trigger_project_type": ptype,
         "trigger_task_title": t_title, "trigger_task_id": trigger_task_id, "trigger_task_dir": t_dir_s,
@@ -10622,10 +11028,158 @@ def record_auto_issue(
         mirror_to_admin_root=mirror_to_admin_root,
     )
     return {
-        "ok": True, "issue_id": (int(t_rec["id"]) if isinstance(t_rec, dict) and t_rec.get("id") else None),
+        "ok": True, "created": True, "is_duplicate": False, "occurrence_count": 1,
+        "issue_id": (int(t_rec["id"]) if isinstance(t_rec, dict) and t_rec.get("id") else None),
         "title": issue_title, "issue_dir": str(issue_dir), "md_path": str(md_path), "json_path": str(json_path),
         "project_name": pname, "project_dir": str(pdir), "task_title": t_title,
         "admin_mirrored": admin_mirrored, "record": t_rec,
+    }
+
+
+def _pick_canonical_issue_title(keep: dict[str, Any], dups: list[tuple[dict[str, Any], IssueMatchResult, str]]) -> str:
+    keep_title = _clean_issue_display_text(str(keep.get("title") or ""))
+    if keep_title.startswith("Issue - ") and dups:
+        better = next(
+            (_clean_issue_display_text(str(d[0].get("title") or "")) for d in dups if str(d[0].get("title") or "").startswith("[")),
+            "",
+        )
+        if better:
+            keep_title = better
+    return re.sub(r"\s*\(\d+\)\s*$", "", keep_title).strip() or keep_title
+
+
+def _merge_duplicate_issue_into_canonical(
+    active_db: Path,
+    keep: dict[str, Any],
+    dup_row: dict[str, Any],
+    mres: IssueMatchResult,
+    derr: str,
+    now_ts_val: float,
+) -> tuple[str, str]:
+    """Merge one duplicate Issue row + folder into its canonical surviving Issue; return (dup_ts, removed_dir_or_empty)."""
+    keep_id, keep_dir = int(keep["id"]), Path(str(keep.get("task_dir") or ""))
+    dup_id, dup_dir = int(dup_row["id"]), Path(str(dup_row.get("task_dir") or ""))
+    dup_ts, dup_llm = str(dup_row.get("created_date") or ""), ""
+    if dup_dir.is_dir() and (dup_dir / TASK_JSON_NAME).is_file():
+        try:
+            ddoc = json.loads((dup_dir / TASK_JSON_NAME).read_text(encoding="utf-8", errors="ignore"))
+            dup_ts = str(ddoc.get("last_seen_at") or ddoc.get("created_at") or dup_ts)
+            dup_llm = str(ddoc.get("llm_info") or "")
+        except Exception:
+            pass
+    _update_issue_recurrence_files(
+        keep_dir,
+        {
+            "ts": dup_ts, "source": str(dup_row.get("app_area") or ""),
+            "task_title": str(dup_row.get("ui_element") or ""),
+            "llm_info": dup_llm, "error": derr[:360],
+            "match_score": mres.score, "match_reason": mres.reason,
+            "merged_from_issue_id": dup_id,
+        },
+        fallback_first_seen=str(keep.get("created_date") or ""),
+    )
+    with db._connect(active_db) as con:
+        con.execute(
+            "UPDATE tasks SET status = 'Deleted', status_at = ?, title = ?, task_dir = ?, comments = ?, updated_at = ? WHERE id = ?",
+            (
+                now_ts_val,
+                f"{str(dup_row.get('title') or '')} [merged into #{keep_id}]",
+                f"{str(dup_row.get('task_dir') or '')} [merged #{dup_id}->#{keep_id}]",
+                f"Merged duplicate occurrence into Issue #{keep_id} ({mres.reason}, score={mres.score:.2f})",
+                now_ts_val,
+                dup_id,
+            ),
+        )
+        con.commit()
+    removed = ""
+    if dup_dir.is_dir() and dup_dir.resolve() != keep_dir.resolve() and "- Issue -" in dup_dir.name and dup_dir.parent.name.lower() == TASKS_DIR_NAME.lower():
+        try:
+            shutil.rmtree(dup_dir)
+            removed = str(dup_dir)
+        except OSError:
+            pass
+    return dup_ts, removed
+
+
+def deduplicate_project_issues(
+    db_path: Path | None = None,
+    *,
+    project_id: int | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Consolidate duplicate active Issues per project using tolerant signature matching and tidy duplicate folders."""
+    active_db = Path(db_path).resolve() if db_path is not None else _hp.get_default_db_path().resolve()
+    if not active_db.is_file():
+        return {"ok": False, "error": f"DB not found: {active_db}", "total_before": 0, "total_after": 0, "merged_count": 0}
+    with db._connect(active_db) as con:
+        sql = "SELECT * FROM tasks WHERE LOWER(COALESCE(item_type, '')) = 'issue' ORDER BY project_id ASC, id ASC"
+        params: tuple[Any, ...] = ()
+        if project_id is not None:
+            sql = "SELECT * FROM tasks WHERE project_id = ? AND LOWER(COALESCE(item_type, '')) = 'issue' ORDER BY id ASC"
+            params = (int(project_id),)
+        rows = [
+            dict(r) for r in con.execute(sql, params).fetchall()
+            if str(r["status"] or "").strip().lower() not in _RESOLVED_ISSUE_STATUSES
+        ]
+
+    by_proj: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        by_proj.setdefault(int(row["project_id"]), []).append(row)
+
+    kept_summary: list[dict[str, Any]] = []
+    merged_ids: list[int] = []
+    removed_dirs: list[str] = []
+    now_ts_val = time.time()
+
+    for pid, p_rows in by_proj.items():
+        clusters: list[tuple[dict[str, Any], IssueSignature, list[tuple[dict[str, Any], IssueMatchResult, str]]]] = []
+        for row in p_rows:
+            rsig, rerr = _issue_row_signature(row)
+            hit_idx, hit_res = -1, None
+            for ci, (_keep, ksig, _dups) in enumerate(clusters):
+                mres = compare_issue_signatures(rsig, ksig)
+                if mres.matched and (hit_res is None or mres.score > hit_res.score):
+                    hit_idx, hit_res = ci, mres
+            if hit_idx >= 0 and hit_res is not None:
+                clusters[hit_idx][2].append((row, hit_res, rerr))
+            else:
+                clusters.append((row, rsig, []))
+
+        for keep, _ksig, dups in clusters:
+            keep_id = int(keep["id"])
+            keep_title = _pick_canonical_issue_title(keep, dups)
+            occ_total = 1 + len(dups)
+            kept_summary.append({
+                "project_id": pid, "issue_id": keep_id, "title": keep_title,
+                "occurrences": occ_total, "merged_ids": [int(d[0]["id"]) for d in dups],
+            })
+            if dry_run or not dups:
+                if (not dry_run) and keep_title != str(keep.get("title") or ""):
+                    try:
+                        db.update_task_fields(keep_id, {"title": keep_title}, db_path=active_db)
+                    except Exception:
+                        pass
+                continue
+            last_ts = str(keep.get("created_date") or "")
+            for dup_row, mres, derr in dups:
+                dup_ts, rem_d = _merge_duplicate_issue_into_canonical(active_db, keep, dup_row, mres, derr, now_ts_val)
+                last_ts = dup_ts or last_ts
+                merged_ids.append(int(dup_row["id"]))
+                if rem_d:
+                    removed_dirs.append(rem_d)
+            comm = f"Occurrences: {occ_total} (last seen {last_ts}) | Consolidated {len(dups)} duplicate occurrence(s)"
+            with db._connect(active_db) as con:
+                con.execute(
+                    "UPDATE tasks SET title = ?, comments = ?, updated_at = ? WHERE id = ?",
+                    (keep_title, comm, now_ts_val, keep_id),
+                )
+                con.commit()
+
+    return {
+        "ok": True, "dry_run": dry_run, "projects_checked": len(by_proj),
+        "total_before": len(rows), "total_after": len(kept_summary),
+        "merged_count": len(merged_ids), "merged_ids": merged_ids,
+        "removed_dirs_count": len(removed_dirs), "kept_issues": kept_summary,
     }
 
 

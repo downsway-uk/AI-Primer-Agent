@@ -16,20 +16,48 @@
 
 > **Project Documentation & Direct Download**
 > - **Project Overview:** [`Project.md`](Project.md) & [`Projects/AI Primer Agent/Project.md`](Projects/AI%20Primer%20Agent/Project.md)
-> - **Detailed Specifications (`SPEC-01`–`SPEC-56`):** [`Specifications.md`](Specifications.md)
+> - **Detailed Specifications (`SPEC-01`–`SPEC-68`):** [`Specifications.md`](Specifications.md)
 > - **Automated Testing & Release Checklist (`TEST-01`–`TEST-15`):** [`Testing.md`](Testing.md)
 > - **Portable Windows Download (Single Executable — Built-In First-Run Setup):**
->   - **[Download `AI_Primer_Agent.exe` (~15.8 MB)](AI_Primer_Agent.exe?raw=1)**
+>   - **[Download `AI_Primer_Agent.exe` (~22 MB)](AI_Primer_Agent.exe?raw=1)**
 
 ---
 
-## Get Up & Running in 3 Steps (Windows — No Python, Git, or Admin Rights Needed)
+## Install on Windows 11, macOS, or Linux
 
-1. **Download One File:** Click **[`AI_Primer_Agent.exe`](AI_Primer_Agent.exe?raw=1)** (~15.8 MB) and save it into any folder where you want AI Primer Agent to live (for example, `D:\AI-Primer-Agent` or a folder in your user profile).
-2. **Run First-Time Setup Automatically:** Double-click **`AI_Primer_Agent.exe`**. On first run, it automatically opens its built-in setup screen targeting that folder:
-   - Downloads the free open-source core tools it needs (Python, Node.js, Git, GitHub CLI, and Cline) into a self-contained `Software\` subfolder — no Windows system changes or Administrator rights required.
-   - Automatically scans your PC and local network for any running AI (LLM) servers, or lets you deploy a local AI server and download a model from Hugging Face (or connect a Cloud API key) as **`LLM 1`**.
-3. **Start Working:** Click **Save LLM 1 & Launch AI Primer Agent**. Your chosen folder opens automatically as your default project, and you can add `LLM 2` / `LLM 3` or open any other project folder anytime from the main Console.
+### Windows 11 (No Python, Git, or Admin Rights Required)
+**Option 1 — One-Command PowerShell Installer:**
+```powershell
+irm https://raw.githubusercontent.com/downsway-uk/AI-Primer-Agent/main/install.ps1 | iex
+```
+Downloads `AI_Primer_Agent.exe` into `%USERPROFILE%\AI-Primer-Agent`, adds a Start Menu shortcut, and launches built-in First-Run Setup.
+
+**Option 2 — Direct Portable Download:**
+1. Click **[`AI_Primer_Agent.exe`](AI_Primer_Agent.exe?raw=1)** (~22 MB) and save it into any writable folder (for example, `D:\AI-Primer-Agent`).
+2. Double-click **`AI_Primer_Agent.exe`** — on first run it automatically downloads the free open-source tools it needs (Python, Node.js, Git, GitHub CLI, and Cline) into a self-contained `Software\` subfolder, detects or deploys your local AI server (`LocalLLM`) or Cloud API key as **`LLM 1`**, and opens directly into the Console.
+
+---
+
+### macOS (Apple Silicon & Intel) & Linux (Ubuntu / Debian / Fedora / Arch)
+**One-Command Installer:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/downsway-uk/AI-Primer-Agent/main/install.sh | bash
+```
+- Checks prerequisites (`git`, `python3` with `tkinter` & `venv`, `node`/`npm`) and prints the exact `brew` / `apt` / `dnf` / `pacman` command if anything is missing.
+- Clones `https://github.com/downsway-uk/AI-Primer-Agent` into `~/AI-Primer-Agent` (customizable via `--dir <path>`).
+- Sets up an isolated Python environment (`Software/venv`) and isolated Cline CLI (`Software/Cline`) without polluting your system packages.
+- Creates native launchers:
+  - **macOS:** `~/Applications/AI Primer Agent.app`, `AI Primer Agent.command`, and `~/.local/bin/ai-primer-agent`
+  - **Linux:** App Menu entry (`~/.local/share/applications/ai-primer-agent.desktop`), `ai-primer-agent.sh`, and `~/.local/bin/ai-primer-agent`
+
+**Manual Source Launch (macOS / Linux):**
+```bash
+git clone https://github.com/downsway-uk/AI-Primer-Agent.git
+cd AI-Primer-Agent
+python3 -m venv Software/venv && Software/venv/bin/pip install -r requirements.txt
+npm --prefix Software/Cline install cline
+Software/venv/bin/python bin/app.py
+```
 
 ---
 
@@ -37,7 +65,7 @@
 
 ### Run From Source (No Extra Python Packages Required)
 ```powershell
-& '.\Software\Thonny\python.exe' '.\bin\dev_hub.py'
+& '.\Software\Thonny\python.exe' '.\bin\app.py'
 ```
 
 ### Build the Portable Windows Executable
@@ -53,7 +81,7 @@ Builds and smoke-tests the single unified `AI_Primer_Agent.exe` directly in the 
 
 ### Run the Automated Verification Tests
 ```powershell
-& '.\Software\Thonny\python.exe' -u '.\bin\test_dev_hub.py' --offline-only
+& '.\Software\Thonny\python.exe' -u '.\tests\test_dev_hub.py' --offline-only
 ```
 
 ---
@@ -63,8 +91,8 @@ Builds and smoke-tests the single unified `AI_Primer_Agent.exe` directly in the 
 - **Simple Single-Window Workspace:** Brings together the embedded Cline AI assistant, an **Active Project** status bar, a visual **Project Explorer** (to organize projects, target computers, tasks, error reports, and enhancements), and one-click **Send to Cline** planning in one clean window backed by a small local database.
 - **Portable, Self-Contained Layout:** Keeps all supporting open-source tools (Python, Node.js, Git, GitHub CLI, OpenSSH, Cline, and optional web/debugging tools) inside a single `Software\` folder and local AI models in `LocalLLM\`, leaving the rest of Windows untouched and requiring no Administrator rights.
 - **Clean Project Setup & Ready-Made Templates:** Supports 8 common project types (`IT Services`, `WordPress & Websites`, `Python`, `PowerShell`, `PHP`, `C / C++`, `Excel VBA`, and `C# / VB.NET`). When you open an existing folder, the setup form automatically identifies non-code clutter (such as old chat logs, Word/PDF documents, shortcuts, and build folders) so you can exclude them from AI searches or move reference documents into `docs\reference\`, keeping the AI focused on real project files.
-- **Flexible Local, Network & Cloud AI Models:** Connects to a local AI server running on your own PC (`llama.cpp`), a shared AI server on your local network (such as Ollama), or cloud AI providers (such as Google Gemini). You can start or stop the local AI server with a single switch, open any server's web chat page with one click, and rely on built-in safeguards that prevent accidental model changes on shared network servers.
-- **Reliable Long Sessions & Smart Safety Controls:** Automatically summarizes older conversation history during long sessions while preserving your active `Plan` / `Act` mode and remembering files you already edited — keeping local AI responses fast and consistent. Before switching AI providers it asks for your confirmation, detects repetitive AI loops, and keeps passwords, API keys, and private keys encrypted locally (using Windows DPAPI) so sensitive data is never sent to cloud AI services.
+- **Flexible Local, Network & Cloud AI Models:** Connects to a local AI server running on your own PC (`llama.cpp`), a shared AI server on your local network (such as Ollama), or cloud AI providers (such as Google Gemini). You can start or stop the local AI server with a single switch, hot-switch between LLM 1 / LLM 2 / LLM 3 mid-task without restarting Cline, pin strictly to a chosen LLM when `Auto Select` is OFF (zero automatic switching, with informative messages on failure), or click **Verify Plan (Cloud)** in Plan mode for a low-token, secret-guarded Cloud second opinion before switching to Act mode.
+- **Reliable Long Sessions, Tolerant Issue Tracking & Smart Safety Controls:** Automatically caps oversized single tool reads, respects configured Local/LAN context ceilings, summarizes older conversation history while preserving active `Plan`/`Act` mode and edited files, terminates SSE streams cleanly on timeout, deduplicates recurring errors using tolerant multi-signal fingerprinting (updating occurrence history rather than spawning duplicate issues), detects repetitive AI loops, and keeps passwords, API keys, and private keys encrypted locally (using Windows DPAPI) so sensitive data is never sent to cloud AI services.
 - **Built-In IT System Administration & Official Documentation Lookup:** Includes safe, read-only-first administration helpers for managing Windows, macOS, and Linux computers via standard PowerShell/WinRM, OpenSSH, and Remote Desktop (without leaving permanent keys behind on client machines). Optional web search and official technical documentation lookup (covering Microsoft Learn, Python, PHP, WordPress, Linux, networking standards, and CVE security advisories) can be switched on or off at any time for offline work.
 - **Built-In GitHub Publishing & Pre-Push Checks:** Integrates portable Git, GitHub CLI, and GitHub Desktop so projects can be synced cleanly to GitHub with automatic checks that block accidental passwords, private keys, or oversized files before anything is pushed.
 - **Clean Shutdown & Antivirus-Friendly Operation:** Closing the application cleanly shuts down Cline, asks whether you want to stop the local AI server, clears temporary files automatically, and operates reliably alongside standard antivirus software (such as Kaspersky) without requiring security exemptions.

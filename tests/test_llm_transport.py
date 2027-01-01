@@ -657,6 +657,234 @@ def test_local_kv_prewarm_and_instant_user_cancel() -> str:
     return "LocalLLM KV-cache pre-warm OK"
 
 
+def test_sse_timeout_after_keepalive_and_manual_no_switch() -> str:
+    # 1) Upstream hangs past upstream_timeout AFTER early SSE keepalive headers were already sent ->
+    #    MUST emit valid SSE chunk with finish_reason="stop" + data: [DONE], NEVER raw "HTTP/1.1 502"!
+    class _SlowTimeoutH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *_a: Any) -> None: return
+        def do_GET(self) -> None:
+            raw = json.dumps({"data": [{"id": "m-slow", "status": {"value": "loaded"}}]}).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
+            time.sleep(2.5)
+
+    slow_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowTimeoutH)
+    threading.Thread(target=slow_srv.serve_forever, daemon=True).start()
+    backup_hits: list[int] = []
+    ok_srv, ok_port = _start_http11_mock(model_id="m-backup", reply_text="SHOULD_NOT_RUN")
+    req_cls: Any = ok_srv.RequestHandlerClass
+    orig_do_post = req_cls.do_POST
+
+    def _counting_post(self_h: Any) -> None:
+        backup_hits.append(1)
+        orig_do_post(self_h)
+
+    req_cls.do_POST = _counting_post
+    err_srv, err_port = _start_http11_mock(model_id="m-err500", fail_status=500)
+    try:
+        slow_port = int(slow_srv.server_address[1])
+        slots_slow = [
+            {"slot": 1, "name": "Local Backup", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{ok_port}/v1", "model": "m-backup", "context_window": 32768, "enabled": 1},
+            {"slot": 2, "name": "LAN Slow", "tier": "LAN", "provider": "openai", "base_url": f"http://127.0.0.1:{slow_port}/v1", "model": "m-slow", "context_window": 32768, "enabled": 1},
+        ]
+        rtr_to = ar.AutoRouterServer(
+            slots_provider=lambda: slots_slow,
+            states_provider=lambda: {1: ("green", "Ready"), 2: ("green", "Ready")},
+            selected_slots_provider=lambda: [2],
+            is_auto_select_provider=lambda: False,
+            upstream_timeout=0.75,
+            sse_keepalive_sec=0.2,
+        )
+        rtr_to.start()
+        try:
+            req_to = urllib.request.Request(
+                f"{rtr_to.base_url}/chat/completions",
+                data=json.dumps({"model": "auto-router", "stream": True, "messages": [{"role": "user", "content": "Hi"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_to, timeout=5.0) as resp_to:
+                raw_sse = resp_to.read().decode("utf-8", errors="replace")
+            assert resp_to.status == 200 and ": keepalive" in raw_sse, raw_sse[:300]
+            assert "HTTP/1.1 502" not in raw_sse and '"finish_reason": "stop"' in raw_sse and "data: [DONE]" in raw_sse, raw_sse[:400]
+            assert "[Auto Select is OFF]" in raw_sse and "LAN Slow" in raw_sse, raw_sse[:400]
+            assert backup_hits == [], f"Manual mode MUST NEVER switch to Slot 1 on timeout: {backup_hits}"
+        finally:
+            rtr_to.stop()
+
+        slots_man = [
+            {"slot": 1, "name": "Local Online", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{ok_port}/v1", "model": "m-backup", "context_window": 32768, "enabled": 1},
+            {"slot": 2, "name": "LAN Pinned", "tier": "LAN", "provider": "openai", "base_url": f"http://127.0.0.1:{err_port}/v1", "model": "m-err500", "context_window": 32768, "enabled": 1},
+        ]
+        for label, sel_list, st_map, expect_sub in (
+            ("offline", [2], {1: ("green", "Ready"), 2: ("red", "Offline: unreachable")}, "currently offline"),
+            ("http500", [2], {1: ("green", "Ready"), 2: ("green", "Ready")}, "failed to complete"),
+            ("empty", [], {1: ("green", "Ready"), 2: ("green", "Ready")}, "No LLM Server / Model is currently selected"),
+        ):
+            def _mk_slots(s: list[dict[str, Any]] = slots_man) -> list[dict[str, Any]]:
+                return s
+
+            def _mk_states(m: dict[int, tuple[str, str]] = st_map) -> dict[int, tuple[str, str]]:
+                return m
+
+            def _mk_sel(sl: list[int] = sel_list) -> list[int]:
+                return sl
+
+            rtr_m = ar.AutoRouterServer(
+                slots_provider=_mk_slots,
+                states_provider=_mk_states,
+                selected_slots_provider=_mk_sel,
+                is_auto_select_provider=lambda: False,
+            )
+            rtr_m.start()
+            try:
+                req_m = urllib.request.Request(
+                    f"{rtr_m.base_url}/chat/completions",
+                    data=json.dumps({"model": "auto-router", "stream": True, "messages": [{"role": "user", "content": f"Test {label}"}]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_m, timeout=5.0) as resp_m:
+                    txt_m = resp_m.read().decode("utf-8", errors="replace")
+                assert "[Auto Select is OFF]" in txt_m and expect_sub in txt_m and "data: [DONE]" in txt_m, (label, txt_m[:400])
+                assert "Local Online" in txt_m, (label, txt_m[:400])
+                assert backup_hits == [], f"Manual mode switched to Slot 1 during {label}!"
+            finally:
+                rtr_m.stop()
+    finally:
+        slow_srv.shutdown(); slow_srv.server_close()
+        ok_srv.shutdown(); ok_srv.server_close()
+        err_srv.shutdown(); err_srv.server_close()
+    return "SSE keepalive timeout clean finish_reason + strict Auto-Select-OFF pinning (0 switches) OK"
+
+
+def test_ollama_ctx_cap_and_oversized_tool_trim() -> str:
+    live_ctx_val = [262144]
+
+    class _OllProbeH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *_a: Any) -> None: return
+        def _send(self, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+        def do_GET(self) -> None:
+            if self.path.startswith("/api/ps"):
+                return self._send({"models": [{"name": "qwen-lan:q8_0", "context_length": live_ctx_val[0]}]})
+            if self.path.endswith("/models") or self.path.startswith("/api/tags"):
+                return self._send({"data": [{"id": "qwen-lan:q8_0"}], "models": [{"name": "qwen-lan:q8_0"}]})
+            self._send({})
+
+    osrv = ThreadingHTTPServer(("127.0.0.1", 0), _OllProbeH)
+    threading.Thread(target=osrv.serve_forever, daemon=True).start()
+    try:
+        oport = int(osrv.server_address[1])
+        slot = {"slot": 8, "name": "LAN Ollama", "tier": "LAN", "provider": "openai", "base_url": f"http://127.0.0.1:{oport}/ollama/v1", "model": "qwen-lan:q8_0", "context_window": 32768, "enabled": 1}
+        bk._LIVE_CTX_CACHE.pop(8, None)
+        col, msg = bk.probe_llm_slot(slot, web_search_on=False, verify_inference=False)
+        assert col in ("green", "amber") and bk.get_live_slot_context(8) == 32768, (col, msg, bk.get_live_slot_context(8))
+        live_ctx_val[0] = 16384
+        col2, msg2 = bk.probe_llm_slot(slot, web_search_on=False, verify_inference=False)
+        assert col2 in ("green", "amber") and bk.get_live_slot_context(8) == 16384, (col2, msg2, bk.get_live_slot_context(8))
+
+        short_giant = {
+            "model": "qwen-lan:q8_0",
+            "messages": [
+                {"role": "system", "content": "You are Cline."},
+                {"role": "user", "content": "Read module headers."},
+                {"role": "assistant", "content": "Reading.", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "t1", "content": ("def fn_line(): pass\n" * 8000)},
+            ],
+        }
+        assert ar.estimate_payload_tokens(short_giant) > 45000
+        bk.set_live_slot_context(8, 32768)
+        rtr = ar.AutoRouterServer(slots_provider=lambda: [slot], states_provider=lambda: {8: ("green", "Ready")})
+        out_b, cinfo = rtr._maybe_proactive_compact_for_slot(short_giant, slot, is_cloud_slot=False)
+        assert cinfo.get("compacted") is True and ar.estimate_payload_tokens(out_b) < 25000, cinfo
+        assert "start_line and end_line" in str(out_b["messages"][-1]["content"]), str(out_b["messages"][-1]["content"])[:300]
+    finally:
+        bk._LIVE_CTX_CACHE.pop(8, None)
+        osrv.shutdown(); osrv.server_close()
+    return "Ollama 262k probe cap to hub.db context_window + short-session oversized tool trim OK"
+
+
+def test_live_mid_session_llm_switch_and_cloud_plan_verify() -> str:
+    # 1) Live mid-session hot-switch across LLM 1 -> LLM 2 on same AutoRouterServer without restart
+    s1, p1 = _start_http11_mock(model_id="qwen-local", reply_text="LOCAL_PLAN_V1")
+    s2, p2 = _start_http11_mock(model_id="gemini-cloud", reply_text="CLOUD_RESUMED_OK")
+    active_sel = [[1]]
+    try:
+        slots = [
+            {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": f"http://127.0.0.1:{p1}/v1", "model": "qwen-local", "context_window": 32768, "enabled": 1},
+            {"slot": 3, "name": "Cloud", "tier": "Cloud", "provider": "openai", "base_url": f"http://127.0.0.1:{p2}/v1", "model": "gemini-cloud", "context_window": 1000000, "enabled": 1},
+        ]
+        rtr = ar.AutoRouterServer(
+            slots_provider=lambda: slots,
+            states_provider=lambda: {1: ("green", "Ready"), 3: ("green", "Ready")},
+            selected_slots_provider=lambda: active_sel[0],
+            is_auto_select_provider=lambda: False,
+        )
+        rtr.start()
+        try:
+            msgs = [{"role": "user", "content": "Draft a plan to refactor bin/llm.py"}]
+            req1 = urllib.request.Request(f"{rtr.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "stream": True, "messages": msgs}).encode("utf-8"), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req1, timeout=5.0) as r1:
+                assert "LOCAL_PLAN_V1" in r1.read().decode("utf-8") and rtr.last_route.get("slot") == 1
+            # Switch manually to Slot 3 mid-session (same AutoRouterServer, zero restart) and resume!
+            active_sel[0] = [3]
+            msgs_t2 = msgs + [
+                {"role": "assistant", "content": "LOCAL_PLAN_V1", "tool_calls": [{"id": "tc_loc_1", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "tc_loc_1", "content": "file content ok"},
+                {"role": "user", "content": "Review the plan above and continue."},
+            ]
+            req2 = urllib.request.Request(f"{rtr.base_url}/chat/completions", data=json.dumps({"model": "auto-router", "stream": True, "messages": msgs_t2}).encode("utf-8"), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req2, timeout=5.0) as r2:
+                assert "CLOUD_RESUMED_OK" in r2.read().decode("utf-8") and rtr.last_route.get("slot") == 3
+        finally:
+            rtr.stop()
+    finally:
+        s1.shutdown(); s1.server_close()
+        s2.shutdown(); s2.server_close()
+
+    # 2) Low-token Cloud Plan Verification: secret redaction, strict-secret block & verdict parsing
+    turns = [
+        ("user", "Refactor storage schema safely using fake_token=sk-dummy1234567890abcdef123456"),
+        ("assistant", "Checking files."),
+        ("assistant", "Implementation Plan:\n1. Add migration helper in bin/storage.py.\n2. Run pytest & mypy.\n3. Verify rollback path."),
+        ("assistant", "Ready."),
+    ]
+    ureq, plan = ar.extract_latest_plan_outline(turns)
+    assert "sk-dummy1234567890abcdef123456" not in ureq and "Implementation Plan:" in plan, (ureq, plan)
+
+    cloud_slot = {"slot": 3, "name": "Cloud Gemini", "tier": "Cloud", "provider": "gemini", "model": "gemini-4-neon", "context_window": 1000000, "max_tokens": 4096, "enabled": 1}
+    fake_pem = "Use dummy " + "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+    blocked = ar.verify_plan_with_cloud_slot(cloud_slot, fake_pem, plan)
+    assert blocked["ok"] is False and blocked.get("blocked_sensitive") is True, blocked
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _mock_chat(slot: dict[str, Any], prompt: str, **kw: Any) -> tuple[bool, str, dict[str, Any]]:
+        seen_calls.append({"slot": slot, "prompt": prompt, "kw": kw})
+        return True, "1. **Verdict:** `REVISE` — add an explicit SQLite backup step.\n2. **Risks:** Missing rollback test.", {"duration_ms": 420}
+
+    rev = ar.verify_plan_with_cloud_slot(cloud_slot, "Refactor storage schema safely", plan, project_name="AI Primer Agent", project_type="Python", chat_fn=_mock_chat)
+    assert rev["ok"] is True and rev["verdict"] == "REVISE" and "SQLite backup" in rev["critique"] and len(seen_calls) == 1, rev
+    assert seen_calls[0]["kw"].get("web_search_enabled") is False
+    gem_in = {
+        "model": "gemini-4-neon",
+        "messages": [
+            {"role": "assistant", "content": None, "reasoning_content": "qwen internal thoughts", "tool_calls": [{"id": "q_tc_1", "type": "function", "function": {"name": "read_files", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "q_tc_1", "content": "ok"},
+            {"role": "user", "content": "Verify above."},
+        ],
+    }
+    gem_out = ar.sanitize_payload_for_provider(gem_in, "gemini", "https://generativelanguage.googleapis.com/v1beta/openai")
+    a0 = gem_out["messages"][0]
+    assert "reasoning_content" not in a0 and a0["tool_calls"][0]["extra_content"]["google"]["thought_signature"] == ar._GEMINI_DUMMY_THOUGHT_SIG, a0
+    return "Live mid-session LLM hot-switch (zero restart) + Cloud Plan Verification OK"
+
+
 def run_all(*, live_llm: bool = False) -> tuple[int, int, list[tuple[str, bool, str]]]:
     tests = [
         ("TRANSPORT-01", test_cline_http11_post_header_pause_and_keepalives),
@@ -669,6 +897,9 @@ def run_all(*, live_llm: bool = False) -> tuple[int, int, list[tuple[str, bool, 
         ("TRANSPORT-08", test_switch_prompt_never_nags_twice_and_actionable_options),
         ("TRANSPORT-09", test_prelaunch_cline_session_archive_and_trim),
         ("TRANSPORT-10", test_local_kv_prewarm_and_instant_user_cancel),
+        ("TRANSPORT-11", test_sse_timeout_after_keepalive_and_manual_no_switch),
+        ("TRANSPORT-12", test_ollama_ctx_cap_and_oversized_tool_trim),
+        ("TRANSPORT-13", test_live_mid_session_llm_switch_and_cloud_plan_verify),
     ]
     if live_llm:
         tests.append(("TRANSPORT-LIVE", run_live_llm_smoke))

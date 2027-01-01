@@ -8,7 +8,7 @@ Option 1 (PowerShell one-liner):
   irm https://raw.githubusercontent.com/downsway-uk/AI-Primer-Agent/main/install.ps1 | iex
 
 Option 2 (Single portable file):
-  1. Place AI_Primer_Agent.exe (~16.6 MB) in any writable folder (e.g. D:\AI-Primer-Agent).
+  1. Place AI_Primer_Agent.exe (~22 MB) in any writable folder (e.g. D:\AI-Primer-Agent).
   2. Double-click AI_Primer_Agent.exe to run the built-in First-Run Setup (downloads
      self-contained Python, Node.js, Git, GitHub CLI, and Cline into Software\ and
      sets up LocalLLM or your Cloud LLM as LLM 1).

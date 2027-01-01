@@ -1,0 +1,21 @@
+{
+  "title": "Local/LAN LLM Timeout, SSE Finish-Reason Bug & Strict Auto-Select-OFF Pinning",
+  "item_type": "Issue",
+  "status": "Completed",
+  "created_at": "2027-01-01",
+  "project": "AI Primer Agent",
+  "files_changed": [
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\bin\\workspace.py",
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\bin\\llm.py",
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\bin\\app.py",
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\tests\\test_llm_transport.py",
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\tests\\test_dev_hub.py",
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Testing.md"
+  ],
+  "verification": {
+    "mypy": "0 issues (bin/workspace.py, bin/llm.py, bin/app.py)",
+    "pytest": "19/19 PASSED",
+    "test_llm_transport": "12/12 PASSED (TRANSPORT-01..TRANSPORT-12)",
+    "test_dev_hub_offline": "15/15 PASSED (0 failed, 68-test regression pack 0F)"
+  }
+}

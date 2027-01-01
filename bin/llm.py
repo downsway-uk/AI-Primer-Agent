@@ -5614,6 +5614,8 @@ def sanitize_payload_for_provider(
             if not isinstance(m, dict):
                 continue
             mc = dict(m)
+            for rk in ("reasoning_content", "reasoning", "thought", "reasoning_details"):
+                mc.pop(rk, None)
             if mc.get("role") == "developer":
                 mc["role"] = "system"
             if mc.get("content") is None and not mc.get("tool_calls"):
@@ -5939,6 +5941,127 @@ def _fold_middle_messages(
             chosen_msg = {"role": "user", "content": digest}
             work["messages"] = msgs[:head_end] + [chosen_msg] + msgs[tail_start:]
     return folded, tail_start, chosen_msg, arch_path
+
+
+def trim_oversized_local_tool_outputs(
+    body: dict[str, Any],
+    max_ctx_tokens: int,
+    *,
+    is_cloud: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Cap individual giant role=='tool' payloads on Local/LAN slots (e.g. read_files without end_line)."""
+    if is_cloud or not isinstance(body, dict):
+        return body, 0
+    raw_msgs = body.get("messages")
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return body, 0
+    slot_ctx = max(8192, int(max_ctx_tokens or 32768))
+    per_tool_cap = max(32000, min(64000, int(slot_ctx * 1.1)))
+    trimmed = 0
+    new_msgs: list[Any] = []
+    for m in raw_msgs:
+        if isinstance(m, dict) and m.get("role") == "tool":
+            txt = _msg_content_to_text(m.get("content"))
+            if len(txt) > per_tool_cap:
+                m_copy = dict(m)
+                _set_msg_text(
+                    m_copy,
+                    _trim_text_head_tail(
+                        txt,
+                        per_tool_cap,
+                        "oversized tool output — call read_files with explicit start_line and end_line",
+                    ),
+                )
+                new_msgs.append(m_copy)
+                trimmed += 1
+                continue
+        new_msgs.append(m)
+    return (dict(body, messages=new_msgs), trimmed) if trimmed else (body, 0)
+
+
+def _list_other_online_slots(
+    exclude_nums: set[int],
+    all_slots: list[dict[str, Any]],
+    states: dict[int, tuple[str, str]],
+) -> list[str]:
+    return [
+        f"LLM {int(s['slot'])} ({s.get('name', '')} / {s.get('model', '')})"
+        for s in sorted(all_slots, key=lambda x: int(x.get("slot") or 0))
+        if int(s.get("slot") or 0) not in exclude_nums
+        and s.get("enabled", 1)
+        and (s.get("model") or "").strip()
+        and (states.get(int(s["slot"])) or ("green", ""))[0] == "green"
+    ]
+
+
+def _format_manual_slot_unavailable_message(
+    pinned_slots: list[dict[str, Any]],
+    states: dict[int, tuple[str, str]],
+    reason: str,
+    all_slots: list[dict[str, Any]],
+) -> str:
+    """Build an informative message when Auto Select is OFF and the selected LLM cannot run."""
+    other_online = _list_other_online_slots({int(p.get("slot") or 0) for p in pinned_slots}, all_slots, states)
+    other_note = f"\n\nOther online LLMs currently available: {', '.join(other_online)}." if other_online else ""
+    if not pinned_slots:
+        return (
+            "[Auto Select is OFF] No LLM Server / Model is currently selected.\n\n"
+            "Auto Select is disabled, so AI Primer Agent will not automatically switch to another LLM.\n\n"
+            "Options to continue:\n"
+            "- Select an online LLM in the Active Project LLM dropdown, OR\n"
+            "- Enable 'Auto Select' to route automatically across online LLMs."
+            + other_note
+        )
+    s0 = pinned_slots[0]
+    snum, sname = int(s0.get("slot") or 0), str(s0.get("name") or f"LLM {s0.get('slot', '')}")
+    smodel = str(s0.get("model") or "").strip() or "(no model configured)"
+    st_col, st_msg = states.get(snum) or ("green", "")
+    if not s0.get("enabled", 1):
+        detail = f"LLM {snum} ({sname} / {smodel}) is currently disabled."
+    elif not (s0.get("model") or "").strip():
+        detail = f"LLM {snum} ({sname}) has no model configured."
+    elif st_col == "amber":
+        detail = f"LLM {snum} ({sname} / {smodel}) is not ready yet ({st_msg or 'Loading / Warning'})."
+    elif st_col == "red":
+        detail = f"LLM {snum} ({sname} / {smodel}) is currently offline ({st_msg or 'Server unreachable'})."
+    else:
+        detail = reason or f"LLM {snum} ({sname} / {smodel}) cannot handle this request as configured."
+    return (
+        f"[Auto Select is OFF] Selected LLM {snum}: {sname} ({smodel}) could not process this request.\n"
+        f"Reason: {detail}\n\n"
+        "Auto Select is disabled, so AI Primer Agent did not automatically switch to another LLM.\n\n"
+        "Options to continue:\n"
+        f"- Start, enable, or wait for LLM {snum} ({sname}) to become ready,\n"
+        "- Click 'Clear Cline' to reduce context or adjust Context Window in LLM 'Setup',\n"
+        "- Manually select another online LLM in the Active Project dropdown, OR\n"
+        "- Enable 'Auto Select' if you want automatic switching across available LLMs."
+        + other_note
+    )
+
+
+def _format_manual_slot_failure_message(
+    slot: dict[str, Any],
+    error_detail: str,
+    all_slots: list[dict[str, Any]],
+    states: dict[int, tuple[str, str]],
+) -> str:
+    """Build an informative runtime-failure message when Auto Select is OFF (never switches LLM)."""
+    snum, sname = int(slot.get("slot") or 0), str(slot.get("name") or f"LLM {slot.get('slot', '')}")
+    smodel = str(slot.get("model") or "").strip() or "(unknown model)"
+    clean_err = re.sub(r"\s+", " ", str(error_detail or "Unknown upstream error")).strip()[:260]
+    other_online = _list_other_online_slots({snum}, all_slots, states)
+    other_note = f"\n\nOther online LLMs currently available: {', '.join(other_online)}." if other_online else ""
+    return (
+        f"[Auto Select is OFF] Selected LLM {snum}: {sname} ({smodel}) failed to complete this request.\n"
+        f"Error: {clean_err}\n\n"
+        "Auto Select is disabled, so AI Primer Agent did not automatically switch to another LLM.\n\n"
+        "Options to continue:\n"
+        f"- Verify {sname} is healthy/not overloaded and retry,\n"
+        "- Click 'Clear Cline' to shrink context or adjust Context Window / model in LLM 'Setup',\n"
+        "- Manually select another online LLM in the Active Project dropdown, OR\n"
+        "- Enable 'Auto Select' to allow automatic failover."
+        + other_note
+    )
 
 
 def compact_payload_for_context(
@@ -6588,13 +6711,23 @@ class AutoRouterServer:
         *,
         is_cloud_slot: bool,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Proactively archive & prune stale context on Local/LAN slots only at KV-cache-friendly boundaries."""
+        """Proactively archive & prune stale context on Local/LAN slots at KV-cache-friendly boundaries."""
         msgs = req_body.get("messages")
-        if is_cloud_slot or not isinstance(msgs, list) or len(msgs) <= 8:
+        if is_cloud_slot or not isinstance(msgs, list) or len(msgs) <= 1:
             return req_body, {"compacted": False}
         snum = int(slot.get("slot") or 0)
         slot_ctx = max(8192, int(bk._effective_slot_context(slot) or 32768))
         est_tok = estimate_payload_tokens(req_body)
+        watermark_thresh = int(slot_ctx * 0.72)
+        if len(msgs) <= 8 and est_tok <= watermark_thresh:
+            return req_body, {"compacted": False}
+        trimmed_tools = 0
+        before_trim_tok = est_tok
+        if est_tok > watermark_thresh:
+            req_body, trimmed_tools = trim_oversized_local_tool_outputs(req_body, slot_ctx, is_cloud=False)
+            if trimmed_tools:
+                est_tok = estimate_payload_tokens(req_body)
+                msgs = req_body.get("messages") or msgs
         conv_key = _compaction_anchor_key(msgs, 0)
         anc_key = _compaction_anchor_key(msgs, slot_ctx)
         cur_mode = detect_latest_session_mode(msgs)
@@ -6606,22 +6739,32 @@ class AutoRouterServer:
         is_cold = (prev_slot != snum)
         mode_flipped = bool(prev_mode and cur_mode and cur_mode != prev_mode)
         cold_thresh = max(18000, int(slot_ctx * 0.45))
-        watermark_thresh = int(slot_ctx * 0.72)
 
         trigger = ""
         target_ratio, low_ratio, bypass_anc, min_tail = 0.72, 0.45, False, 10
-        if mode_flipped and est_tok > 20000:
+        if mode_flipped and est_tok > 20000 and len(msgs) > 8:
             trigger, target_ratio, low_ratio, bypass_anc, min_tail = "mode_switch", 0.48, 0.40, True, 8
-        elif is_cold and est_tok > cold_thresh:
+        elif is_cold and est_tok > cold_thresh and len(msgs) > 8:
             trigger, target_ratio, low_ratio, bypass_anc, min_tail = "cold_resume", 0.45, 0.38, False, 8
         elif has_anchor or est_tok > watermark_thresh:
-            trigger, target_ratio, low_ratio, bypass_anc, min_tail = "watermark", 0.72, 0.45, False, 10
+            trigger, target_ratio, low_ratio, bypass_anc, min_tail = "watermark", 0.72, 0.45, False, min(10, max(2, len(msgs) - 2))
 
         with self._lock:
             if len(self._session_state) >= 16 and conv_key not in self._session_state:
                 self._session_state.pop(next(iter(self._session_state)))
             self._session_state[conv_key] = {"slot": snum, "mode": cur_mode or prev_mode}
         if not trigger:
+            if trimmed_tools:
+                summary = f"Trimmed {trimmed_tools} oversized tool output(s): ~{before_trim_tok:,} → ~{est_tok:,} tok"
+                self._emit_status(summary)
+                return req_body, {
+                    "compacted": est_tok < before_trim_tok,
+                    "reused_anchor": False,
+                    "before_tokens": before_trim_tok,
+                    "after_tokens": est_tok,
+                    "trimmed_tools": trimmed_tools,
+                    "summary": summary,
+                }
             return req_body, {"compacted": False}
         arch_dir = self._get_archive_dir()
         with self._lock:
@@ -6631,6 +6774,15 @@ class AutoRouterServer:
                 anchor_cache=self._compaction_anchors, anchor_key=anc_key,
                 archive_dir=arch_dir, trigger_reason=trigger,
                 min_tail_msgs=min_tail, bypass_anchor=bypass_anc,
+            )
+        if trimmed_tools and not cinfo.get("compacted"):
+            cinfo = dict(
+                cinfo,
+                compacted=est_tok < before_trim_tok,
+                before_tokens=before_trim_tok,
+                after_tokens=est_tok,
+                trimmed_tools=trimmed_tools,
+                summary=f"Trimmed {trimmed_tools} oversized tool output(s): ~{before_trim_tok:,} → ~{est_tok:,} tok",
             )
         if cinfo.get("compacted") and not cinfo.get("reused_anchor"):
             self._emit_status(cinfo["summary"])
@@ -6824,8 +6976,11 @@ class AutoRouterServer:
         t_req_start: float,
         base_url: str = "",
         is_cloud_slot: bool = False,
+        sse_sent_ref: list[bool] | None = None,
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, bool]:
         """Run blocking upstream open on a worker while flushing SSE keepalives & live prefill progress."""
+        if sse_sent_ref is not None and sse_headers_sent:
+            sse_sent_ref[0] = True
         if not (want_stream and (is_cold_load or allow_early_sse or sse_headers_sent)):
             conn, resp = open_fn()
             return conn, resp, sse_headers_sent
@@ -6848,6 +7003,8 @@ class AutoRouterServer:
             handler.wfile.write(b": loading model\n\n")
             handler.wfile.flush()
             sse_headers_sent = True
+            if sse_sent_ref is not None:
+                sse_sent_ref[0] = True
         last_ka, last_ui = time.monotonic(), t_wait
         ka_iv = self._sse_keepalive_sec
         early_hdr_delay = min(2.0, ka_iv)
@@ -6858,6 +7015,8 @@ class AutoRouterServer:
                 handler.wfile.write(b": keepalive\n\n")
                 handler.wfile.flush()
                 sse_headers_sent = True
+                if sse_sent_ref is not None:
+                    sse_sent_ref[0] = True
                 last_ka = now
             elif sse_headers_sent and (now - last_ka >= ka_iv):
                 handler.wfile.write(b": loading model\n\n" if is_cold_load else b": keepalive\n\n")
@@ -7327,7 +7486,11 @@ class AutoRouterServer:
                 sel_nums = self._selected_slots_provider()
             except Exception:
                 sel_nums = None
-        if sel_nums:
+        is_auto_select = self._is_auto_select_active(sel_nums)
+        if not is_auto_select:
+            sel_set = {int(x) for x in (sel_nums or [])}
+            slots = [s for s in all_slots if int(s.get("slot") or 0) in sel_set]
+        elif sel_nums:
             sel_set = {int(x) for x in sel_nums}
             slots = [s for s in all_slots if int(s.get("slot") or 0) in sel_set] or all_slots
         else:
@@ -7337,27 +7500,33 @@ class AutoRouterServer:
             cd_snap = dict(self._cooldown_until)
             prev_r_snap = dict(self._last_route)
         ctx_mgmt_note = ""
-        # Proactively archive & compact for an online Local/sticky slot BEFORE build_failover_ladder() so
-        # Auto-Router does NOT needlessly escalate to LAN/Cloud and spam switch popups when Local fits cleanly!
+        # Proactively archive & compact for an online Local/LAN slot BEFORE build_failover_ladder() so
+        # Auto-Router does NOT needlessly escalate or timeout on oversized Local/LAN payloads.
         last_u_pre, _ = _extract_texts(body)
         pre_ov = _detect_inline_override(last_u_pre)
-        if pre_ov not in ("lan", "cloud", "llm2", "llm3") and isinstance(body.get("messages"), list) and len(body["messages"]) > 8:
+        raw_msgs_pre = body.get("messages")
+        if isinstance(raw_msgs_pre, list) and len(raw_msgs_pre) > 1:
             now_m = time.monotonic()
-            online_local = [
+            online_non_cloud = [
                 s for s in sorted(slots, key=lambda x: int(x.get("slot") or 0))
                 if s.get("enabled", 1)
                 and (s.get("model") or "").strip()
-                and (s.get("tier") or "Local") == "Local"
+                and (s.get("tier") or "Local") != "Cloud"
                 and (states.get(int(s["slot"])) or ("green", ""))[0] not in ("red", "amber")
                 and cd_snap.get(int(s["slot"]), 0.0) <= now_m
             ]
-            pref_loc = None
-            if prev_r_snap.get("slot"):
-                pref_loc = next((s for s in online_local if int(s["slot"]) == int(prev_r_snap["slot"])), None)
-            if pref_loc is None and online_local:
-                pref_loc = online_local[0]
-            if pref_loc is not None:
-                body, pre_cinfo = self._maybe_proactive_compact_for_slot(body, pref_loc, is_cloud_slot=False)
+            online_local = [s for s in online_non_cloud if (s.get("tier") or "Local") == "Local"]
+            pref_pre: dict[str, Any] | None = None
+            if not is_auto_select:
+                pref_pre = online_non_cloud[0] if online_non_cloud else None
+            elif pre_ov not in ("cloud", "llm3") and len(raw_msgs_pre) > 8:
+                cand_pool = online_local if (online_local and pre_ov not in ("lan", "llm2")) else online_non_cloud
+                if prev_r_snap.get("slot"):
+                    pref_pre = next((s for s in cand_pool if int(s["slot"]) == int(prev_r_snap["slot"])), None)
+                if pref_pre is None and cand_pool:
+                    pref_pre = cand_pool[0]
+            if pref_pre is not None and (len(raw_msgs_pre) > 8 or not is_auto_select):
+                body, pre_cinfo = self._maybe_proactive_compact_for_slot(body, pref_pre, is_cloud_slot=False)
                 if pre_cinfo.get("compacted") and not pre_cinfo.get("reused_anchor"):
                     ctx_mgmt_note = f" [archived {pre_cinfo['before_tokens']:,}→{pre_cinfo['after_tokens']:,} tok]"
         ladder, reason, est_tokens, is_sens = build_failover_ladder(body, slots, states, cooldown_until=cd_snap)
@@ -7425,12 +7594,24 @@ class AutoRouterServer:
             self._emit_status(reason)
             self._emit_exchange({
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "slot": 0, "name": "Auto-Router", "model": AUTO_ROUTER_MODEL_ID,
+                "slot": int(slots[0]["slot"]) if (not is_auto_select and slots) else 0,
+                "name": str(slots[0].get("name") or "Auto-Router") if (not is_auto_select and slots) else "Auto-Router",
+                "model": str(slots[0].get("model") or AUTO_ROUTER_MODEL_ID) if (not is_auto_select and slots) else AUTO_ROUTER_MODEL_ID,
                 "provider": "auto-router", "base_url": self.base_url, "reason": reason,
                 "status": 503, "ok": False, "elapsed_ms": 0,
                 "error_body": bk.vault.redact_secrets(str(reason)),
                 "request": summarize_exchange_payload(body, include_full_on_error=True),
             })
+            if not is_auto_select:
+                manual_msg = _format_manual_slot_unavailable_message(slots, states, reason, all_slots)
+                self._send_synthetic_chat_reply(
+                    handler,
+                    str(slots[0].get("model") or AUTO_ROUTER_MODEL_ID) if slots else AUTO_ROUTER_MODEL_ID,
+                    manual_msg,
+                    want_stream=bool(body.get("stream")),
+                    slot_num=int(slots[0]["slot"]) if slots else 0,
+                )
+                return
             low_r = (reason or "").lower()
             if "no active (online)" in low_r or "no enabled llm" in low_r:
                 srv_lbl, has_pllm = _describe_primary_server_hint(all_slots)
@@ -7505,8 +7686,9 @@ class AutoRouterServer:
         declined_action = ""
         conv_key_sw = _compaction_anchor_key(body.get("messages") or [], 0)
         attempted_slots: set[int] = set()
+        last_attempted_slot: dict[str, Any] | None = None
         sse_headers_sent = False
-        queue_slots: list[tuple[dict[str, Any], bool]] = [(s, False) for s in ladder]
+        queue_slots: list[tuple[dict[str, Any], bool]] = [(s, False) for s in (ladder if is_auto_select else ladder[:1])]
         idx = 0
         while idx < len(queue_slots):
             slot, stay_compacted = queue_slots[idx]
@@ -7579,6 +7761,7 @@ class AutoRouterServer:
                             queue_slots.insert(idx, (cur_slot_obj, True))
                         continue
             attempted_slots.add(snum)
+            last_attempted_slot = slot
             base_url, model_id, api_key = _resolve_slot_upstream(
                 slot, vault_path=self._vault_path, data_dir=self._data_dir,
             )
@@ -7699,6 +7882,7 @@ class AutoRouterServer:
                     handler.wfile.write(out_g)
                 return
             conn: http.client.HTTPConnection | None = None
+            sse_sent_ref: list[bool] = [sse_headers_sent]
             try:
                 slot_name = str(slot.get("name") or f"LLM {snum}")
                 load_info = self._probe_slot_load_state(slot, model_id, api_key) if not is_cloud_slot else {"online": True, "available": True, "state": "loaded", "backend": "cloud"}
@@ -7725,7 +7909,7 @@ class AutoRouterServer:
                     handler, open_fn, want_stream=want_stream, sse_headers_sent=sse_headers_sent,
                     snum=snum, model_id=model_id, slot_name=slot_name, is_cold_load=is_cold_load,
                     allow_early_sse=allow_early_sse, t_req_start=t_req_start,
-                    base_url=base_url, is_cloud_slot=is_cloud_slot,
+                    base_url=base_url, is_cloud_slot=is_cloud_slot, sse_sent_ref=sse_sent_ref,
                 )
                 status = int(resp.status)
                 # Ollama OOM / HTTP 500 fallback when expanded num_ctx was too large for the remote host:
@@ -7956,6 +8140,7 @@ class AutoRouterServer:
                     conn.close()
                 return
             except Exception as ex:
+                sse_headers_sent = bool(sse_headers_sent or sse_sent_ref[0])
                 last_err = f"LLM {snum} error: {ex}"
                 fail_err_for_switch = last_err
                 self._emit_exchange({
@@ -7970,6 +8155,20 @@ class AutoRouterServer:
                 _abort_http_conn(conn, locals().get("resp"))
                 continue
         self._emit_thinking({"phase": "done", "model": "", "slot": 0})
+        if (not is_auto_select) and last_attempted_slot is not None:
+            manual_fail = _format_manual_slot_failure_message(last_attempted_slot, last_err, all_slots, states)
+            m_id = str(last_attempted_slot.get("model") or AUTO_ROUTER_MODEL_ID)
+            m_snum = int(last_attempted_slot.get("slot") or 0)
+            if sse_headers_sent:
+                self._write_sse_chunk(handler, {"id": "chatcmpl-fail", "object": "chat.completion.chunk", "created": int(time.time()), "model": m_id, "choices": [{"index": 0, "delta": {"content": manual_fail}, "finish_reason": "stop"}]})
+                handler.wfile.write(b"data: [DONE]\n\n")
+                handler.wfile.flush()
+                return
+            if want_stream:
+                self._send_synthetic_chat_reply(handler, m_id, manual_fail, want_stream=True, slot_num=m_snum)
+                return
+            handler._send_json(502, {"error": {"message": manual_fail, "type": "manual_llm_failed"}})
+            return
         final_err_msg = declined_msg if (declined_msg and len(attempted_slots) <= 1) else f"Auto-Router failover exhausted: {last_err}"
         final_code = 409 if (declined_msg and len(attempted_slots) <= 1) else 502
         if not attempted_slots:
@@ -7982,7 +8181,16 @@ class AutoRouterServer:
                 "request": summarize_exchange_payload(body, include_full_on_error=False),
             })
         if sse_headers_sent:
-            msg_out = declined_msg if (declined_msg and len(attempted_slots) <= 1) else f"[Auto-Router] Request failed: {last_err}"
+            msg_out = (
+                declined_msg
+                if (declined_msg and len(attempted_slots) <= 1)
+                else (
+                    f"[Auto-Router] Request failed: {last_err}\n\n"
+                    "Options to continue:\n"
+                    "- Retry once the LLM server is responsive, or click 'Clear Cline' to reduce context,\n"
+                    "- Adjust Context Window / model in LLM 'Setup', OR select another online LLM."
+                )
+            )
             self._write_sse_chunk(handler, {"id": "chatcmpl-fail", "object": "chat.completion.chunk", "created": int(time.time()), "model": AUTO_ROUTER_MODEL_ID, "choices": [{"index": 0, "delta": {"content": msg_out}, "finish_reason": "stop"}]})
             handler.wfile.write(b"data: [DONE]\n\n")
             handler.wfile.flush()
@@ -8099,3 +8307,127 @@ def stop_auto_router() -> None:
         if _ACTIVE_ROUTER is not None:
             _ACTIVE_ROUTER.stop()
             _ACTIVE_ROUTER = None
+
+
+def extract_latest_plan_outline(
+    turns: list[tuple[str, str]],
+    *,
+    max_user_chars: int = 3000,
+    max_plan_chars: int = 12000,
+) -> tuple[str, str]:
+    """Extract the redacted (user_request, latest_plan_outline) pair from a Cline session's turns."""
+    user_req = ""
+    plan_txt = ""
+    for role, raw in turns:
+        r = str(role or "").strip().lower()
+        t = bk.vault.redact_secrets(str(raw or "")).strip()
+        if not t:
+            continue
+        if r == "user":
+            if not user_req or len(t) >= 40:
+                user_req = t
+        elif r == "assistant":
+            # Prefer substantive outlines/plans over trivial 1-line acks
+            if len(t) >= 80 or not plan_txt:
+                plan_txt = t
+    if len(user_req) > max_user_chars:
+        user_req = _trim_text_head_tail(user_req, max_user_chars, "user prompt")
+    if len(plan_txt) > max_plan_chars:
+        plan_txt = _trim_text_head_tail(plan_txt, max_plan_chars, "plan outline")
+    return user_req, plan_txt
+
+
+def build_cloud_plan_verification_prompt(
+    user_request: str,
+    plan_outline: str,
+    *,
+    project_name: str = "",
+    project_type: str = "",
+) -> tuple[str, str]:
+    """Build (system_prompt, user_prompt) for a low-token Cloud LLM verification of a Local LLM plan."""
+    sys_p = (
+        "You are a senior software & systems reviewer providing a concise, critical second opinion "
+        "on a proposed Plan-mode implementation outline produced by a local LLM before the user approves Act mode. "
+        "Focus strictly on real bugs, missed edge cases, security/data-loss risks, missing tests, and concrete improvements. "
+        "Respond with clear Markdown sections:\n"
+        "1. **Verdict:** `APPROVE`, `REVISE`, or `BLOCK` (1-line summary)\n"
+        "2. **Risks, Bugs & Edge Cases**\n"
+        "3. **Missing Checks, Files or Tests**\n"
+        "4. **Concrete Plan Improvements** (actionable bullets the local LLM should apply before Act mode)"
+    )
+    proj_hdr = f"Project: {project_name}" + (f" ({project_type})" if project_type else "") if project_name else "Project: (unspecified)"
+    usr_p = (
+        f"{proj_hdr}\n\n"
+        f"## User Task / Request\n{user_request or '(not captured)'}\n\n"
+        f"## Proposed Plan / Outline from Local LLM\n{plan_outline}\n\n"
+        "Review this outline critically before I switch from Plan mode to Act mode."
+    )
+    return sys_p, usr_p
+
+
+def verify_plan_with_cloud_slot(
+    cloud_slot: dict[str, Any],
+    user_request: str,
+    plan_outline: str,
+    *,
+    project_name: str = "",
+    project_type: str = "",
+    vault_path: Path | None = None,
+    data_dir: Path | None = None,
+    timeout: float = 90.0,
+    chat_fn: Callable[..., tuple[bool, str, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Run a secret-guarded, low-token Cloud LLM verification of a Local LLM's Plan-mode outline."""
+    if not isinstance(cloud_slot, dict) or not (cloud_slot.get("model") or "").strip():
+        return {"ok": False, "error": "No configured Cloud LLM slot is available."}
+    if not (plan_outline or "").strip():
+        return {"ok": False, "error": "No Local LLM plan or outline was found in the active session yet."}
+    sens_lvl, sens_why = detect_payload_sensitivity(user_request or "", plan_outline or "", "")
+    if sens_lvl == "strict":
+        return {
+            "ok": False,
+            "blocked_sensitive": True,
+            "error": f"Blocked sending plan to Cloud: {sens_why or 'sensitive data detected'}. Remove secrets before verifying with Cloud.",
+        }
+    safe_user = bk.vault.redact_secrets(user_request or "")
+    safe_plan = bk.vault.redact_secrets(plan_outline or "")
+    sys_p, usr_p = build_cloud_plan_verification_prompt(
+        safe_user, safe_plan, project_name=project_name, project_type=project_type,
+    )
+    snum = int(cloud_slot.get("slot") or 3)
+    sname = str(cloud_slot.get("name") or f"LLM {snum}")
+    smodel = str(cloud_slot.get("model") or "").strip()
+    sender = chat_fn or bk.send_direct_chat_message
+    ok, txt, meta = sender(
+        cloud_slot,
+        usr_p,
+        history=[],
+        system_prompt=sys_p,
+        context_window=int(cloud_slot.get("context_window") or 128000),
+        max_tokens=min(4096, int(cloud_slot.get("max_tokens") or 2048)),
+        timeout=timeout,
+        slot_num=snum,
+        vault_path=vault_path,
+        data_dir=data_dir,
+        web_search_enabled=False,
+    )
+    if not ok:
+        return {
+            "ok": False, "cloud_slot": snum, "cloud_name": sname, "cloud_model": smodel,
+            "error": str(txt or "Cloud verification failed."), "elapsed_ms": int((meta or {}).get("duration_ms") or 0),
+        }
+    verdict = "REVISE"
+    up_txt = (txt or "").upper()
+    for cand in ("BLOCK", "REVISE", "APPROVE"):
+        if re.search(rf"\b{cand}\b", up_txt[:400]):
+            verdict = cand
+            break
+    return {
+        "ok": True,
+        "verdict": verdict,
+        "critique": str(txt or "").strip(),
+        "cloud_slot": snum,
+        "cloud_name": sname,
+        "cloud_model": smodel,
+        "elapsed_ms": int((meta or {}).get("duration_ms") or 0),
+    }

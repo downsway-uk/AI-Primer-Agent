@@ -373,6 +373,8 @@ class DevSysAdminHubApp(tk.Tk):
         self._q: queue.Queue = queue.Queue()
         self._chat_proc: subprocess.Popen | None = None
         self._conv_id: str | None = None
+        self._cline_started_with_router: bool = False
+        self._verify_plan_busy: bool = False
         self._trace: list[str] = []
         self._slots: list[SlotFrame] = []
         self._target_hdrs: list[tk.Label] = []
@@ -908,14 +910,15 @@ class DevSysAdminHubApp(tk.Tk):
         eff_t_title = (task_title or str(act_t.get("title") or "") or getattr(self, "_task_name", "") or "").strip()
         eff_t_id = task_id if task_id is not None else (int(act_t["db_id"]) if act_t.get("db_id") else None)
         eff_t_dir = (task_dir or str(act_t.get("task_dir") or "") or getattr(self, "_task_dir", "") or "").strip()
-        # Deduplicate identical errors within a 120s cooldown window (unless force=True)
+        # Short 10s burst guard on normalized signature; persistent tolerant deduplication lives in record_auto_issue()
         now_t = time.monotonic()
         dedup_map = getattr(self, "_auto_issue_dedup", None)
         if not isinstance(dedup_map, dict):
             dedup_map = {}
             self._auto_issue_dedup = dedup_map
-        sig = (str(source).strip().lower(), pdir.lower(), eff_t_title.lower(), re.sub(r"\s+", " ", clean_msg)[:140].lower())
-        if (not force) and (now_t - float(dedup_map.get(sig, -1e9))) < 120.0:
+        nsig = bk.extract_issue_signature(clean_msg, source=source)
+        sig = (nsig.source, pdir.lower(), nsig.core_text[:120], tuple(sorted(nsig.codes | nsig.families)))
+        if (not force) and (now_t - float(dedup_map.get(sig, -1e9))) < 10.0:
             return None
         dedup_map[sig] = now_t
         self._creating_auto_issue = True
@@ -941,7 +944,11 @@ class DevSysAdminHubApp(tk.Tk):
             if isinstance(res, dict) and res.get("ok"):
                 try:
                     if hasattr(self, "activity_var"):
-                        self.activity_var.set(f"Auto-Issue created: {str(res.get('title') or '')[:95]}")
+                        if res.get("is_duplicate"):
+                            occ_n = int(res.get("occurrence_count") or 2)
+                            self.activity_var.set(f"Existing Issue recurred ({occ_n}x): {str(res.get('title') or '')[:82]}")
+                        else:
+                            self.activity_var.set(f"Auto-Issue created: {str(res.get('title') or '')[:95]}")
                     gf = getattr(self, "_cline_gate_frame", None)
                     if gf is not None and gf.winfo_exists() and hasattr(gf, "_reload_hierarchy_tree"):
                         gf._reload_hierarchy_tree()
@@ -1549,8 +1556,19 @@ class DevSysAdminHubApp(tk.Tk):
         self.cline_mode_act_lbl.pack(side="left")
         self.cline_mode_plan_lbl.bind("<Button-1>", lambda _e: self._set_cline_mode("Plan", send_key=True))
         self.cline_mode_act_lbl.bind("<Button-1>", lambda _e: self._set_cline_mode("Act", send_key=True))
+        self.verify_plan_cloud_btn = tk.Button(
+            left_ctrl, text="Verify Plan (Cloud)", command=self._verify_plan_with_cloud,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=0,
+        )
+        self.verify_plan_cloud_btn.pack(side="left", padx=(10, 0))
+        self._bind_hover(
+            self.verify_plan_cloud_btn,
+            "Send the Local LLM's latest Plan-mode outline (secret-redacted, low-token) to your online Cloud LLM for a second opinion before approving Act mode.",
+        )
         self.mode_var.trace_add("write", lambda *_a: self._on_mode_var_changed())
         self._sync_cline_mode_labels()
+        self._sync_verify_plan_btn()
         mode_tip = (
             "Toggle Cline mode between Plan (read-only analysis & planning) and Act (execute edits & commands). "
             "Syncs live with the embedded Cline terminal (Tab) and persists across sessions."
@@ -2431,7 +2449,7 @@ class DevSysAdminHubApp(tk.Tk):
                 vault_path=self._vault_path,
                 on_route=lambda info: self._q.put(("auto_route_hit", info)),
                 show_thinking_provider=lambda: bool(self.show_thinking_var.get()) if hasattr(self, "show_thinking_var") else True,
-                selected_slots_provider=lambda: (None if self._llm_auto_var.get() else (self.get_selected_llm_slots() or None)),
+                selected_slots_provider=lambda: (None if self._llm_auto_var.get() else self.get_selected_llm_slots()),
                 on_thinking_progress=lambda info: self._q.put(("thinking_progress", info)),
                 on_exchange=lambda rec: self._q.put(("auto_route_exchange", rec)),
                 local_ctx_expander=self._expand_local_llm_context_for_router,
@@ -2480,6 +2498,135 @@ class DevSysAdminHubApp(tk.Tk):
             if getattr(self.cline_mode_act_lbl, "_last_lbl_st", None) != want_a:
                 self.cline_mode_act_lbl._last_lbl_st = want_a  # type: ignore[attr-defined]
                 self.cline_mode_act_lbl.configure(fg=want_a[0], font=("Segoe UI", 9, want_a[1]))
+        self._sync_verify_plan_btn()
+
+    def _find_online_cloud_slot(self) -> dict | None:
+        """Return the first enabled + online Cloud LLM slot (if any)."""
+        for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot", 99))):
+            snum = int(s.get("slot") or 0)
+            is_cloud = (str(s.get("tier") or "") == "Cloud") or (str(s.get("provider") or "").strip().lower() == "gemini")
+            if is_cloud and s.get("enabled", 1) and (s.get("model") or "").strip() and self._llm_slot_health_mode(snum) == "online":
+                return s
+        return None
+
+    def _sync_verify_plan_btn(self) -> None:
+        """Enable 'Verify Plan (Cloud)' only in Plan mode when an online Cloud LLM is available."""
+        btn = getattr(self, "verify_plan_cloud_btn", None)
+        if btn is None:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+            is_plan = (self.mode_var.get().strip().lower() == "plan") if hasattr(self, "mode_var") else True
+            cloud_s = self._find_online_cloud_slot()
+            busy = bool(getattr(self, "_verify_plan_busy", False))
+            if busy:
+                btn.configure(state="disabled", text="Verifying...", bg=BTN_DIS_BG, fg=BTN_DIS_FG, relief="flat", cursor="arrow")
+                self._hover_tips[btn] = "Waiting for Cloud LLM plan verification..."
+            elif is_plan and cloud_s is not None:
+                btn.configure(state="normal", text="Verify Plan (Cloud)", bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, relief="raised", cursor="hand2")
+                self._hover_tips[btn] = (
+                    f"Ask Cloud LLM {cloud_s['slot']} ({cloud_s.get('model', '')}) to critically verify "
+                    "the Local LLM's latest Plan-mode outline (secret-redacted, low-token) before approving Act mode."
+                )
+            else:
+                reason_tip = (
+                    "Switch to Plan mode to verify a proposed outline with Cloud before actioning."
+                    if not is_plan else
+                    "Enable an online Cloud LLM (e.g. LLM 3 Gemini) to verify Local LLM plans."
+                )
+                btn.configure(state="disabled", text="Verify Plan (Cloud)", bg=BTN_DIS_BG, fg=BTN_DIS_FG, relief="flat", cursor="arrow")
+                self._hover_tips[btn] = reason_tip
+        except tk.TclError:
+            pass
+
+    def _verify_plan_with_cloud(self) -> bool:
+        """Extract the Local LLM's latest Plan-mode outline and send a low-token verification request to Cloud LLM."""
+        if getattr(self, "_verify_plan_busy", False):
+            return False
+        cloud_s = self._find_online_cloud_slot()
+        if cloud_s is None:
+            self.activity_var.set("No online Cloud LLM available — enable LLM 3 (Cloud) to verify plans.")
+            return False
+        wdir = (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "") or str(IDE_ROOT)
+        turns: list[tuple[str, str]] = []
+        try:
+            sess = bk.get_cline_session(session_id=self._conv_id, cwd=wdir)
+            if sess and sess.get("messages_path"):
+                self._conv_id = str(sess.get("session_id") or self._conv_id or "") or None
+                turns = bk.read_session_turns(str(sess["messages_path"]))
+        except Exception:
+            turns = []
+        if not turns:
+            turns = list(self._chat_turns or [])
+        user_req, plan_txt = bk.har.extract_latest_plan_outline(turns)
+        if not plan_txt:
+            self.activity_var.set("No Local LLM plan/outline found in the active session yet — ask Cline to propose a plan first.")
+            return False
+        self._verify_plan_busy = True
+        self._sync_verify_plan_btn()
+        self.activity_var.set(f"Verifying plan with Cloud LLM {cloud_s['slot']} ({cloud_s.get('model', '')})...")
+        pname = getattr(self, "_project_name", "") or Path(wdir).name
+        ptype = self.platform_var.get().strip() if hasattr(self, "platform_var") else ""
+        slot_snap = dict(cloud_s)
+
+        def _worker() -> None:
+            res = bk.har.verify_plan_with_cloud_slot(
+                slot_snap, user_req, plan_txt,
+                project_name=pname, project_type=ptype, vault_path=self._vault_path,
+            )
+            self._q.put(("cloud_plan_review", res))
+
+        threading.Thread(target=_worker, daemon=True, name="cloud-plan-verify").start()
+        return True
+
+    def _show_cloud_plan_review_card(self, res: dict) -> None:
+        """Render the Cloud LLM's second-opinion plan critique inline inside the Console."""
+        self._verify_plan_busy = False
+        self._sync_verify_plan_btn()
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = str((res or {}).get("error") or "Cloud plan verification failed.")
+            self.activity_var.set(f"Cloud Plan Verify: {err[:120]}")
+            return
+        verdict = str(res.get("verdict") or "REVISE").upper()
+        critique = str(res.get("critique") or "").strip()
+        mdl = str(res.get("cloud_model") or "Cloud LLM")
+        el_s = float(res.get("elapsed_ms") or 0) / 1000.0
+        self.activity_var.set(f"Cloud Plan Review complete ({verdict}, {mdl}, {el_s:.1f}s).")
+        if self._start_hidden:
+            return
+        panel = tk.Frame(self._console_inline_host, bg=UI_BG, bd=1, relief="groove")
+        hdr = tk.Frame(panel, bg=UI_HDR_BG, bd=1, relief="groove")
+        hdr.pack(fill="x")
+        v_col = "#1e7a46" if verdict == "APPROVE" else ("#b91c1c" if verdict == "BLOCK" else "#b45309")
+        tk.Label(
+            hdr, text=f"Cloud Plan Verification ({mdl}) — Verdict: {verdict}",
+            bg=UI_HDR_BG, fg=v_col, font=("Segoe UI", 10, "bold"), anchor="w", padx=10, pady=4,
+        ).pack(side="left", fill="x", expand=True)
+        txt = tk.Text(panel, wrap="word", font=("Segoe UI", 9), bg="#ffffff", fg="#111827", padx=10, pady=8, relief="flat")
+        txt.insert("1.0", critique)
+        txt.configure(state="disabled")
+        txt.pack(fill="both", expand=True, padx=8, pady=6)
+        btns = tk.Frame(panel, bg=UI_BG, padx=8, pady=6)
+        btns.pack(fill="x")
+
+        def _send_critique() -> None:
+            self._close_console_inline_panel()
+            compact = re.sub(r"\s+", " ", critique).strip()[:1600]
+            prompt = f"Cloud LLM ({mdl}) second-opinion review of your plan ({verdict}) — please revise the plan to address these points before we switch to Act mode: {compact}"
+            if hasattr(self, "cline_embed") and self.cline_embed is not None and self.cline_embed.is_running:
+                self.cline_embed.send_prompt_text(prompt, auto_submit=True)
+                self.activity_var.set("Sent Cloud critique to Cline — awaiting revised plan.")
+
+        def _approve_act() -> None:
+            self._close_console_inline_panel()
+            self._set_cline_mode("Act", send_key=True)
+            self.activity_var.set("Switched to Act mode after Cloud plan review.")
+
+        tk.Button(btns, text="Send Critique to Cline", command=_send_critique, bg=BTN_EN_BG, fg=BTN_EN_FG, font=("Segoe UI", 9, "bold"), padx=10, pady=3, cursor="hand2").pack(side="left", padx=(0, 8))
+        tk.Button(btns, text="Approve -> Switch to Act", command=_approve_act, bg="#d97706", fg="#ffffff", font=("Segoe UI", 9, "bold"), padx=10, pady=3, cursor="hand2").pack(side="left", padx=(0, 8))
+        tk.Button(btns, text="Close", command=self._close_console_inline_panel, bg=BTN_EN_BG, fg=BTN_EN_FG, font=("Segoe UI", 9), padx=10, pady=3, cursor="hand2").pack(side="right")
+        self._show_console_inline_panel(panel)
 
     def _on_mode_var_changed(self) -> None:
         if getattr(self, "_syncing_cline_mode", False):
@@ -3078,12 +3225,13 @@ class DevSysAdminHubApp(tk.Tk):
             pass
 
     def _sync_embedded_cline_llm(self, *, restart_if_running: bool = False) -> dict | None:
-        """Write Hub's active LLM (or in-process Auto-Router proxy when Auto Select is on) strictly to <APP_ROOT>\\Cline\\data."""
+        """Write Hub's active LLM (or in-process Auto-Router proxy) to <APP_ROOT>\\Cline\\data; hot-switch without restarting when already routed via Auto-Router."""
         slot = self._select_preferred_hub_llm_slot()
         if slot is None:
             return None
+        use_router = self._use_auto_router_for_cline()
         try:
-            if self._use_auto_router_for_cline():
+            if use_router:
                 bk.bootstrap_portable_cline_config(
                     self._llm_slots, preferred_slot=slot, vault_path=self._vault_path,
                 )
@@ -3114,7 +3262,26 @@ class DevSysAdminHubApp(tk.Tk):
             and self.cline_embed.is_running
             and self.agent_var.get() == "Cline"
         ):
+            # When Embedded Cline is already talking to the loopback Auto-Router, slot changes take effect
+            # immediately on the next turn — preserve the live session with ZERO restart!
+            if use_router and getattr(self, "_cline_started_with_router", False):
+                if hasattr(self, "activity_var"):
+                    if self._llm_auto_var.get():
+                        self.activity_var.set("Switched to Auto Select — live Cline session preserved.")
+                    else:
+                        sn_s = int(slot.get("slot", 1))
+                        self.activity_var.set(
+                            f"Switched active LLM -> LLM {sn_s}: {slot.get('name', '')} ({slot.get('model', '')}) — live Cline session preserved."
+                        )
+                return slot
             wdir = self.topic_dir_var.get().strip() or str(IDE_ROOT)
+            # Sync live session ID before any fallback restart so Cline resumes the current task instead of opening blank
+            try:
+                live_sess = bk.get_cline_session(session_id=self._conv_id, cwd=wdir)
+                if live_sess and live_sess.get("session_id"):
+                    self._conv_id = str(live_sess["session_id"])
+            except Exception:
+                pass
             self.cline_embed.start(wdir, self._conv_id, force_restart=True)
         return slot
 
@@ -3127,7 +3294,9 @@ class DevSysAdminHubApp(tk.Tk):
         args = bk.resolve_cline_invocation(bin_path) + bk.portable_cline_cli_args() + ["--tui", "-c", work_dir]
         if getattr(self, "mode_var", None) is not None and self.mode_var.get().strip().lower() == "plan":
             args.append("-p")
-        if self._use_auto_router_for_cline():
+        use_router = self._use_auto_router_for_cline()
+        self._cline_started_with_router = bool(use_router)
+        if use_router:
             args.extend(["-P", "openai-compatible", "-m", bk.AUTO_ROUTER_MODEL_ID])
         elif slot:
             cli_prov = bk.cline_cli_provider_id(slot)
@@ -4944,17 +5113,17 @@ class DevSysAdminHubApp(tk.Tk):
             self._probe_all_llm_slots(force=True)
 
     def get_selected_llm_slots(self) -> list[int]:
-        """Return active (enabled + online) slot numbers (all active slots if Auto Select, else user's checked active subset)."""
-        active_nums = [int(s["slot"]) for s in self._active_online_llm_slots()]
-        if not active_nums:
-            return []
+        """Return active slot numbers if Auto Select is ON, else strictly the user's checked slot(s) (never auto-switches)."""
         if self._llm_auto_var.get():
-            return active_nums
-        picked = [n for n in active_nums if n in self._llm_sel_vars and bool(self._llm_sel_vars[n].get())]
-        return picked if picked else active_nums
+            return [int(s["slot"]) for s in self._active_online_llm_slots()]
+        return [
+            int(s["slot"])
+            for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot", 99)))
+            if int(s.get("slot") or 0) in self._llm_sel_vars and bool(self._llm_sel_vars[int(s["slot"])].get())
+        ]
 
     def set_selected_llm_slots(self, slot_nums: list[int] | None) -> None:
-        """Programmatically select Auto Select (None/empty) or one/more active LLM slot numbers."""
+        """Programmatically select Auto Select (None/empty) or one/more configured LLM slot numbers."""
         if not slot_nums:
             self._llm_auto_var.set(True)
             for v in self._llm_sel_vars.values():
@@ -4962,36 +5131,58 @@ class DevSysAdminHubApp(tk.Tk):
         else:
             wanted = {int(n) for n in slot_nums}
             self._llm_auto_var.set(False)
+            for n in wanted:
+                if n not in self._llm_sel_vars:
+                    self._llm_sel_vars[n] = tk.BooleanVar(value=True)
             for n, v in self._llm_sel_vars.items():
                 v.set(n in wanted)
         self._on_llm_choice_change(from_auto=not bool(slot_nums))
 
     def _update_llm_choice_caption(self) -> None:
         active = self._active_online_llm_slots()
-        if not active:
-            self.llm_choice_var.set("No Active LLMs")
+        if self._llm_auto_var.get():
+            if not active:
+                self.llm_choice_var.set("No Active LLMs")
+                if hasattr(self, "llm_cb"):
+                    self._bind_hover(
+                        self.llm_cb,
+                        f"No active (online) LLM servers/models are available. {self._offline_llm_action_hint().capitalize()} or enable/configure an online LLM server in Active Project.",
+                    )
+                return
             if hasattr(self, "llm_cb"):
-                self._bind_hover(
-                    self.llm_cb,
-                    f"No active (online) LLM servers/models are available. {self._offline_llm_action_hint().capitalize()} or enable/configure an online LLM server in Active Project.",
-                )
+                self._bind_hover(self.llm_cb, "Select 'Auto Select' or pick specific active (online) AI models.")
+            self.llm_choice_var.set("Auto Select")
+            return
+        # Auto Select is OFF: NEVER silently revert to Auto Select when the chosen LLM goes offline/loading/disabled.
+        active_ids = {int(s["slot"]) for s in active}
+        picked_all = [
+            s for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot", 99)))
+            if int(s.get("slot") or 0) in self._llm_sel_vars and bool(self._llm_sel_vars[int(s["slot"])].get())
+        ]
+        if not picked_all:
+            self.llm_choice_var.set("No LLM Selected" if active else "No Active LLMs")
+            if hasattr(self, "llm_cb"):
+                self._bind_hover(self.llm_cb, "Auto Select is OFF and no LLM is selected. Pick an LLM or enable Auto Select.")
             return
         if hasattr(self, "llm_cb"):
-            self._bind_hover(self.llm_cb, "Select 'Auto Select' or pick specific active (online) AI models.")
-        if self._llm_auto_var.get():
-            self.llm_choice_var.set("Auto Select")
-            return
-        picked = [s for s in active if int(s["slot"]) in self._llm_sel_vars and self._llm_sel_vars[int(s["slot"])].get()]
-        if not picked:
-            self._llm_auto_var.set(True)
-            self.llm_choice_var.set("Auto Select")
-        elif len(picked) == 1:
-            s = picked[0]
+            self._bind_hover(self.llm_cb, "Auto Select is OFF — pinned strictly to your selected LLM(s). No automatic switching.")
+        if len(picked_all) == 1:
+            s = picked_all[0]
+            snum = int(s["slot"])
             mdl = (s.get("model") or "").strip() or "(no model)"
-            self.llm_choice_var.set(f"LLM {s['slot']} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl})")
+            st_tag = ""
+            if snum not in active_ids:
+                hm = self._llm_slot_health_mode(snum)
+                if not s.get("enabled", 1):
+                    st_tag = " [Disabled]"
+                elif hm in ("loading", "checking", "warning"):
+                    st_tag = " [Loading]"
+                else:
+                    st_tag = " [Offline]"
+            self.llm_choice_var.set(f"LLM {snum} [{s.get('tier', 'Local')}]: {s.get('name', '')} ({mdl}){st_tag}")
         else:
-            names = " + ".join(f"LLM {s['slot']} [{s.get('tier', 'Local')}]" for s in picked)
-            self.llm_choice_var.set(f"Multi ({len(picked)}): {names}")
+            names = " + ".join(f"LLM {s['slot']} [{s.get('tier', 'Local')}]" for s in picked_all)
+            self.llm_choice_var.set(f"Multi ({len(picked_all)}): {names}")
 
     def _refresh_llm_dropdown(self) -> None:
         self.llm_menu.delete(0, "end")
@@ -5004,9 +5195,9 @@ class DevSysAdminHubApp(tk.Tk):
             command=lambda: self._on_llm_choice_change(from_auto=True),
         )
         self.llm_menu.add_separator()
-        valid_nums = {int(s["slot"]) for s in active_slots}
+        configured_nums = {int(s["slot"]) for s in (self._llm_slots or [])}
         for old_k in list(self._llm_sel_vars):
-            if old_k not in valid_nums:
+            if old_k not in configured_nums:
                 self._llm_sel_vars.pop(old_k, None)
         if not active_slots:
             self.llm_menu.add_command(label="(No Active / Online LLM Servers)", state="disabled")
@@ -5053,6 +5244,7 @@ class DevSysAdminHubApp(tk.Tk):
             )
         self.llm_menu.add_cascade(label="Enable / Disable Models", menu=en_sub)
         self._update_llm_choice_caption()
+        self._sync_verify_plan_btn()
 
     def _on_llm_choice_change(self, from_auto: bool = False, toggled_slot: int | None = None) -> None:
         if from_auto:
@@ -8983,11 +9175,11 @@ class DevSysAdminHubApp(tk.Tk):
         is_actionable, _intent_why = bk.classify_prompt_intent(prompt)
         use_direct_conversational = is_direct_chat or (cli_agent == "Cline" and not is_actionable)
 
-        # Auto Select / multi-model routing across the selected LLM pool (LLM 1 Local -> LLM 2 LAN -> LLM 3 Cloud)
+        # Auto Select routing (only when Auto Select is explicitly ON; manual mode stays strictly on the user's LLM)
         selected_nums = set(self.get_selected_llm_slots())
         pool = [s for s in self._llm_slots if int(s["slot"]) in selected_nums]
-        active_slot_obj: dict | None = pool[0] if len(pool) == 1 else None
-        if (self._llm_auto_var.get() or len(pool) > 1) and self._llm_slot_states and not self._start_hidden:
+        active_slot_obj: dict | None = pool[0] if pool else None
+        if self._llm_auto_var.get() and self._llm_slot_states and not self._start_hidden:
             min_ctx = bk.estimate_request_context_tokens(prompt, is_cline=(cli_agent == "Cline" and not use_direct_conversational))
             chosen, route_msg = bk.select_auto_llm(
                 prompt, pool, self._llm_slot_states, min_context_tokens=min_ctx,
@@ -9006,6 +9198,33 @@ class DevSysAdminHubApp(tk.Tk):
             except Exception as ex:
                 self._append_chat("Error:", "err", f"Auto Select failed activating {chosen['name']}: {ex}")
                 return
+        elif not self._llm_auto_var.get():
+            if active_slot_obj is None:
+                self._append_chat(
+                    "Error:", "err",
+                    "[Auto Select is OFF] No LLM is selected. Select an online LLM in the Active Project dropdown or enable 'Auto Select'.",
+                )
+                self._update_send_state(set_activity=True)
+                return
+            snum_sel = int(active_slot_obj["slot"])
+            hm_sel = self._llm_slot_health_mode(snum_sel) if hasattr(self, "_llm_slot_health_mode") else "online"
+            if (not active_slot_obj.get("enabled", 1)) or hm_sel != "online":
+                st_detail = (self._llm_slot_states.get(snum_sel) or ("", hm_sel))[1] or hm_sel
+                self._append_chat(
+                    "Error:", "err",
+                    f"[Auto Select is OFF] Selected LLM {snum_sel} ({active_slot_obj.get('name', '')} / {active_slot_obj.get('model', '')}) "
+                    f"is not ready ({st_detail}). No automatic switch was attempted — start/enable it, select another LLM, or enable 'Auto Select'.",
+                )
+                self._update_send_state(set_activity=True)
+                return
+            try:
+                if not self._start_hidden:
+                    bk.activate_llm_slot(active_slot_obj)
+            except Exception as ex:
+                self._append_chat("Error:", "err", f"Failed activating {active_slot_obj.get('name', 'LLM')}: {ex}")
+                return
+            self._llm_in_use_slot = snum_sel
+            self._sync_llm_in_use_badges()
         elif active_slot_obj is not None:
             try:
                 if not self._start_hidden:
@@ -9146,7 +9365,7 @@ class DevSysAdminHubApp(tk.Tk):
         env = bk.build_portable_cline_env()
         env["SYSADMIN_GUI_APPROVAL"] = "1"
         env.pop("NODE_TLS_REJECT_UNAUTHORIZED", None)
-        allow_auto_failover = bool(self._llm_auto_var.get() or len(pool) > 1)
+        allow_auto_failover = bool(self._llm_auto_var.get())
         pool_snapshot = [dict(s) for s in pool]
         states_snapshot = dict(self._llm_slot_states)
         active_slot_snapshot = dict(active_slot_obj) if active_slot_obj else None
@@ -9721,6 +9940,9 @@ class DevSysAdminHubApp(tk.Tk):
                     self._refresh_llm_dropdown()
                     self._update_send_state(set_activity=False)
                     self._sync_console_toolbar_visibility()
+                    self._sync_verify_plan_btn()
+                elif kind == "cloud_plan_review":
+                    self._show_cloud_plan_review_card(payload if isinstance(payload, dict) else {})
                 elif kind in ("llm_known_servers", "llm_known_servers_scan"):
                     self._known_llm_servers = list(payload or [])
                 elif kind == "cline_console_error":

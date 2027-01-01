@@ -1,0 +1,73 @@
+# .ignore (ripgrep / search_codebase ignore for AI Primer Agent workspace)
+# Portable runtimes, model weights, archives, databases & caches (prevent search timeouts/pollution)
+Software/
+LocalLLM/
+Archive/
+Data/
+Cline/
+Projects/
+Tasks/
+Updates/
+History/
+Logs/
+Releases/
+**/cline_session/
+.venv/
+.build_venv/
+*_venv/
+venv/
+env/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Logs, models, transcripts, release binaries & non-code artifacts
+**/*.gguf
+**/*.gguf.part
+**/*.log
+**/*.jsonl
+Cline_History*.txt
+**/*.exe
+**/*.dll
+**/*.zip
+**/*.lnk
+**/*.xlsb
+**/*.docx
+**/*.pdf
+**/*.pptx
+Onboarding_Instruction.txt
+
+# Credentials, keys, secrets & sensitive exports (never send to Cloud LLMs)
+**/*.env
+**/*.env.*
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.kdbx
+**/*.dpapi
+**/*vault*
+**/*secret*
+**/*credential*
+**/*password*
+
+# HUB:AUTO_IGNORE:START
+# Detected pre-existing non-code / reference / build artifacts
+.suite_root.txt
+AI_Primer_Agent.exe
+AI_Primer_Agent.lnk
+Issues.txt
+Issues2.txt
+Issues3.txt
+Issues4.txt
+Issues5.txt
+Issues6.txt
+project_brief.md
+QUICKSTART.txt
+# HUB:AUTO_IGNORE:END

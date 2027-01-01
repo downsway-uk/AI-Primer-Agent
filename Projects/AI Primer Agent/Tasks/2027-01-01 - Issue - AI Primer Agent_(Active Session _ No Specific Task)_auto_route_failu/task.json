@@ -1,0 +1,221 @@
+{
+  "title": "[AI Primer Agent / (Active Session / No Specific Task)] auto_route_failure: secret in tool output (credential assignment) kept private (ti..",
+  "entity_type": "task",
+  "project_type": "Python",
+  "sub_category": "General",
+  "template_id": "",
+  "template_title": "General",
+  "workspace_os": "Windows 11",
+  "services": [],
+  "folders": [
+    "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent"
+  ],
+  "values": {
+    "project": "AI Primer Agent (C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent)",
+    "triggering_task": "(Active Session / No Specific Task)",
+    "error_source": "auto_route_failure",
+    "summary": "secret in tool output (credential assignment) kept private (timed out)"
+  },
+  "brief_markdown": "# Task: [AI Primer Agent / (Active Session / No Specific Task)] auto_route_failure: secret in tool output (credential assignment) kept private (ti..\n\n- **Project Type:** Python\n- **Sub-Category / Template:** General — General\n- **Workspace:** localhost (`127.0.0.1`, OS: Windows 11)\n- **Safety Mode:** `guarded_write`\n\n## Folders\n1. `C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent`\n\n## Structured Requirements\n- **Project:** AI Primer Agent (C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent)\n- **Triggering Task:** (Active Session / No Specific Task)\n- **Error Source:** auto_route_failure\n- **Summary:** secret in tool output (credential assignment) kept private (timed out)\n\n## Execution Instructions for Cline\nRespect the Workspace OS, Services, Folders, Safety Mode, and Active Skills above. Verify with concrete evidence before declaring completion.\n",
+  "item_type": "Issue",
+  "priority": "High",
+  "status": "Open",
+  "app_area": "auto_route_failure",
+  "ui_element": "AI Primer Agent / (Active Session / No Specific Task)",
+  "description": "Auto-created Issue triggered by 'auto_route_failure'.\nProject: AI Primer Agent (Python) — C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent\nTask: (Active Session / No Specific Task)\nActive LLM: LLM 2: LAN Server (Dell-XEON) (qwen3.8-flash-next:q8_0)\nWorkspace: localhost\nDetected At: 2027-01-01T12:18:58\nLog File: C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent\\Logs\\cline_20270101_121331.log\n\nError Details:\nsecret in tool output (credential assignment) kept private (timed out)",
+  "comments": "Auto-detected from auto_route_failure at 2027-01-01T12:18:58",
+  "created_at": "2027-01-01T12:18:58",
+  "parent_kind": "project",
+  "parent_iid": "project",
+  "trigger_project_name": "AI Primer Agent",
+  "trigger_project_dir": "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent",
+  "trigger_project_type": "Python",
+  "trigger_task_title": "(Active Session / No Specific Task)",
+  "trigger_task_id": null,
+  "trigger_task_dir": "",
+  "error_source": "auto_route_failure",
+  "error_message": "secret in tool output (credential assignment) kept private (timed out)",
+  "log_file": "C:\\Development\\AI\\AI Agents\\AI Primer Agent\\Projects\\AI Primer Agent\\Logs\\cline_20270101_121331.log",
+  "extra": {
+    "slot": 2,
+    "name": "LAN Server (Dell-XEON)",
+    "model": "qwen3.8-flash-next:q8_0",
+    "status": 0,
+    "reason": "secret in tool output (credential assignment) kept private",
+    "error": "timed out",
+    "ctx_len": 98625,
+    "elapsed_ms": 300024
+  },
+  "occurrence_count": 17,
+  "first_seen_at": "2027-01-01T12:18:58",
+  "last_seen_at": "2027-01-01T14:59:41",
+  "occurrences": [
+    {
+      "ts": "2027-01-01T12:18:58",
+      "source": "auto_route_failure",
+      "task_title": "(Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "secret in tool output (credential assignment) kept private (timed out)"
+    },
+    {
+      "ts": "2027-01-01T12:58:30",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 108
+    },
+    {
+      "ts": "2027-01-01T13:15:01",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 111
+    },
+    {
+      "ts": "2027-01-01T13:24:35",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 112
+    },
+    {
+      "ts": "2027-01-01T13:37:36",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 113
+    },
+    {
+      "ts": "2027-01-01T13:42:37",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 114
+    },
+    {
+      "ts": "2027-01-01T13:47:37",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 115
+    },
+    {
+      "ts": "2027-01-01T13:52:38",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 116
+    },
+    {
+      "ts": "2027-01-01T14:02:47",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 119
+    },
+    {
+      "ts": "2027-01-01T14:19:51",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 121
+    },
+    {
+      "ts": "2027-01-01T14:24:51",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 122
+    },
+    {
+      "ts": "2027-01-01T14:29:52",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 123
+    },
+    {
+      "ts": "2027-01-01T14:34:52",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 124
+    },
+    {
+      "ts": "2027-01-01T14:44:41",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 126
+    },
+    {
+      "ts": "2027-01-01T14:49:41",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 127
+    },
+    {
+      "ts": "2027-01-01T14:54:41",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 128
+    },
+    {
+      "ts": "2027-01-01T14:59:41",
+      "source": "auto_route_failure",
+      "task_title": "AI Primer Agent / (Active Session / No Specific Task)",
+      "llm_info": "",
+      "error": "available server task (timed out)",
+      "match_score": 1.0,
+      "match_reason": "exact_normalized_core",
+      "merged_from_issue_id": 129
+    }
+  ]
+}
