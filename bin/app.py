@@ -481,6 +481,11 @@ class DevSysAdminHubApp(tk.Tk):
         self._disabled_target_slots: set[int] = set()
         self._console_hidden_llm_slots: set[int] = set()
         self._console_show_transcript: bool = False
+        self._restoring_session_prefs: bool = False
+        self._verified_plan_hashes: dict[str, str] = {}
+        self._current_plan_hash: str = ""
+        self._pending_verify_scope_key: str = ""
+        self._pending_verify_plan_hash: str = ""
         self._latest_update_info: dict | None = None
         self._app_update_checking: bool = False
         self._app_update_job: str | None = None
@@ -529,10 +534,14 @@ class DevSysAdminHubApp(tk.Tk):
                     except Exception:
                         pass
                 self._on_topic_change(reset_dir=False)
+        # Restore persisted Cline session user settings (selected LLM, active Task, Right Pane, Plan/Act, collapsed panel, verified plan hashes)
+        if not start_hidden:
+            self.restore_cline_session_prefs(restore_layout=True)
         # Single consolidated Active Workspace build + Cline panel mount BEFORE first paint (zero startup flicker)
         self._building_ui = False
         self._refresh_context_strip()
         self._sync_console_view_mode(launch_cline=False)
+        self._sync_verify_plan_btn()
         self.bind("<FocusIn>", lambda _e: self._sync_cline_session(auto=True))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_queue_job = self.after(100, self._poll_queue)
@@ -577,7 +586,13 @@ class DevSysAdminHubApp(tk.Tk):
             self.web_var.set(bool(web_on))
         except Exception:
             self.web_var.set(True)
-        self._set_cline_mode("Plan", send_key=False, data_dir=data_dir)
+        want_mode = "Plan"
+        if data_dir is None:
+            saved_prefs = self._load_cline_session_prefs_dict()
+            sm = str(saved_prefs.get("cline_mode") or "").strip()
+            if sm in ("Plan", "Act"):
+                want_mode = sm
+        self._set_cline_mode(want_mode, send_key=False, data_dir=data_dir)
 
     def _post_startup_hydrate(self) -> None:
         """Deferred post-render hydration: enforce startup defaults, start LocalLLM & Auto-Router, and launch Embedded Cline."""
@@ -1139,6 +1154,10 @@ class DevSysAdminHubApp(tk.Tk):
                     self.chat_ui_panel.destroy()
                 except Exception:
                     pass
+            try:
+                self.save_cline_session_prefs()
+            except Exception:
+                pass
             try:
                 self._snapshot_active_task_cline_session()
             except Exception:
@@ -2499,6 +2518,7 @@ class DevSysAdminHubApp(tk.Tk):
     def _toggle_show_thinking(self) -> None:
         show = bool(self.show_thinking_var.get())
         bk.set_show_thinking_enabled(show, db_path=self._db_path)
+        self.save_cline_session_prefs()
         msg = (
             "Show Thinking: ON — Cline will display detailed model thinking blocks."
             if show else
@@ -2524,6 +2544,182 @@ class DevSysAdminHubApp(tk.Tk):
                 self.cline_mode_act_lbl.configure(fg=want_a[0], font=("Segoe UI", 9, want_a[1]))
         self._sync_verify_plan_btn()
 
+    _SESSION_PREFS_KV_KEY: str = "cline_session_ui_state"
+
+    def _load_cline_session_prefs_dict(self, *, db_path: Path | None = None) -> dict[str, Any]:
+        """Read persisted Cline session UI preferences from SQLite settings."""
+        eff_db = db_path if db_path is not None else self._db_path
+        try:
+            raw = bk.get_app_kv(self._SESSION_PREFS_KV_KEY, "", db_path=eff_db)
+            if raw:
+                doc = json.loads(raw)
+                if isinstance(doc, dict):
+                    return doc
+        except Exception:
+            pass
+        return {}
+
+    def save_cline_session_prefs(self, *, db_path: Path | None = None) -> dict[str, Any]:
+        """Persist all user settings relevant to the active Cline session across application restarts."""
+        if getattr(self, "_building_ui", False) or getattr(self, "_restoring_session_prefs", False):
+            return {}
+        eff_db = db_path if db_path is not None else self._db_path
+        prev = self._load_cline_session_prefs_dict(db_path=eff_db)
+        by_proj = dict(prev.get("active_task_by_project") or {}) if isinstance(prev.get("active_task_by_project"), dict) else {}
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        pkey = self._norm_path(pdir)
+        act_t = getattr(self, "_active_task_record", None)
+        if pkey:
+            if isinstance(act_t, dict) and (act_t.get("id") is not None or act_t.get("task_dir") or act_t.get("title")):
+                by_proj[pkey] = {
+                    "id": act_t.get("id"),
+                    "task_dir": str(act_t.get("task_dir") or "").strip(),
+                    "title": str(act_t.get("title") or "").strip(),
+                    "item_type": str(act_t.get("item_type") or "Task").strip(),
+                }
+            else:
+                by_proj.pop(pkey, None)
+        v_hashes = dict(prev.get("verified_plan_hashes") or {}) if isinstance(prev.get("verified_plan_hashes"), dict) else {}
+        v_hashes.update(getattr(self, "_verified_plan_hashes", {}) or {})
+        if len(v_hashes) > 40:
+            v_hashes = dict(list(v_hashes.items())[-40:])
+        manual_slots = [
+            int(s)
+            for s, v in sorted((getattr(self, "_llm_sel_vars", None) or {}).items())
+            if bool(v.get())
+        ]
+        state: dict[str, Any] = {
+            "llm_auto": bool(self._llm_auto_var.get()) if hasattr(self, "_llm_auto_var") else True,
+            "llm_selected_slots": manual_slots,
+            "active_task_by_project": by_proj,
+            "cline_mode": (
+                "Act" if (hasattr(self, "mode_var") and self.mode_var.get().strip().lower() == "act") else "Plan"
+            ),
+            "web_search": bool(self.web_var.get()) if hasattr(self, "web_var") else True,
+            "show_thinking": bool(self.show_thinking_var.get()) if hasattr(self, "show_thinking_var") else True,
+            "right_pane_layout": str(getattr(self, "_console_split_mode", "cline_only") or "cline_only"),
+            "right_pane_mode": (
+                self.split_ws_mode_var.get().strip() if hasattr(self, "split_ws_mode_var") else "Cline Only"
+            ),
+            "top_panel_collapsed": bool(getattr(self, "_top_panels_hidden", False)),
+            "verified_plan_hashes": v_hashes,
+        }
+        with contextlib.suppress(Exception):
+            bk.set_app_kv(self._SESSION_PREFS_KV_KEY, json.dumps(state, ensure_ascii=False), db_path=eff_db)
+        return state
+
+    def _match_project_task_ref(self, t_ref: dict[str, Any]) -> dict[str, Any] | None:
+        """Resolve a saved {id, task_dir, title} reference against the active project's visible tasks."""
+        ref_id = t_ref.get("id")
+        ref_dir = str(t_ref.get("task_dir") or "").strip().lower().rstrip("\\/")
+        ref_title = str(t_ref.get("title") or "").strip().lower()
+        tasks = self._list_active_project_tasks(include_closed=True)
+        for t in tasks:
+            if ref_id is not None and t.get("id") is not None and int(t["id"]) == int(ref_id):
+                return t
+            tdir = str(t.get("task_dir") or "").strip().lower().rstrip("\\/")
+            if ref_dir and tdir and tdir == ref_dir:
+                return t
+            if (not ref_dir) and ref_title and str(t.get("title") or "").strip().lower() == ref_title:
+                return t
+        return None
+
+    def restore_cline_session_prefs(
+        self, *, db_path: Path | None = None, restore_layout: bool = True, data_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Restore persisted user settings relevant to the active Cline session (LLM, Task, Right Pane, Mode, Verified Plans)."""
+        saved = self._load_cline_session_prefs_dict(db_path=db_path)
+        if not saved:
+            return {}
+        self._restoring_session_prefs = True
+        try:
+            v_hashes = saved.get("verified_plan_hashes")
+            if isinstance(v_hashes, dict):
+                self._verified_plan_hashes = {str(k): str(v) for k, v in v_hashes.items() if k and v}
+
+            if "llm_auto" in saved and hasattr(self, "_llm_auto_var"):
+                want_auto = bool(saved.get("llm_auto", True))
+                valid_nums = {int(s["slot"]) for s in (self._llm_slots or []) if s.get("slot") is not None}
+                saved_slots = [
+                    int(x) for x in (saved.get("llm_selected_slots") or [])
+                    if isinstance(x, (int, str)) and str(x).isdigit() and int(x) in valid_nums
+                ]
+                if (not want_auto) and saved_slots:
+                    self._llm_auto_var.set(False)
+                    for k, v in self._llm_sel_vars.items():
+                        v.set(int(k) in saved_slots)
+                    if len(saved_slots) == 1:
+                        self._llm_in_use_slot = int(saved_slots[0])
+                else:
+                    self._llm_auto_var.set(True)
+                    for v in self._llm_sel_vars.values():
+                        v.set(False)
+                self._update_llm_choice_caption()
+                self._refresh_llm_dropdown()
+
+            by_proj = saved.get("active_task_by_project")
+            pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+            pkey = self._norm_path(pdir)
+            if isinstance(by_proj, dict) and pkey and isinstance(by_proj.get(pkey), dict):
+                matched = self._match_project_task_ref(by_proj[pkey])
+                if matched is not None:
+                    self._active_task_record = dict(matched)
+                    tdir = str(matched.get("task_dir") or "").strip()
+                    title = str(matched.get("title") or "").strip()
+                    if hasattr(self, "console_task_var"):
+                        self.console_task_var.set(title)
+                    if tdir:
+                        loaded = bk.load_task_cline_session(tdir, target_cwd=pdir, data_dir=data_dir)
+                        sid = str(loaded.get("session_id") or matched.get("cline_session_id") or "").strip()
+                        if sid:
+                            self._conv_id = sid
+                            self._active_task_record["cline_session_id"] = sid
+                            mp_path = ""
+                            if data_dir is not None:
+                                for cand in (
+                                    data_dir / "sessions" / sid / f"{sid}.messages.json",
+                                    data_dir / "sessions" / sid / f"{sid}.json",
+                                ):
+                                    if cand.is_file():
+                                        mp_path = str(cand)
+                                        break
+                            if not mp_path or not Path(mp_path).is_file():
+                                sess = bk.get_cline_session(session_id=sid, cwd=pdir)
+                                mp_path = str((sess or {}).get("messages_path") or "")
+                                if sess:
+                                    self._synced_stamp = f"{sid}|{sess.get('updated_at', '')}"
+                            if mp_path and Path(mp_path).is_file():
+                                turns = bk.read_session_turns(mp_path)
+                                if turns:
+                                    self._chat_turns = list(turns)
+
+            sm = str(saved.get("cline_mode") or "").strip()
+            if sm in ("Plan", "Act") and data_dir is None:
+                self._set_cline_mode(sm, send_key=False, data_dir=data_dir)
+            if "show_thinking" in saved and hasattr(self, "show_thinking_var"):
+                self.show_thinking_var.set(bool(saved.get("show_thinking", True)))
+
+            if restore_layout:
+                rp_mode = str(saved.get("right_pane_mode") or "Cline Only").strip()
+                rp_layout = str(saved.get("right_pane_layout") or "cline_only").strip()
+                avail = self._get_available_right_pane_modes()
+                if rp_layout in ("split", "workspace_only") and rp_mode in avail and rp_mode != "Cline Only":
+                    self.split_ws_mode_var.set(rp_mode)
+                    self.set_console_split_mode(rp_layout, launch_workspace=(not self._start_hidden))
+                else:
+                    self.split_ws_mode_var.set("Cline Only")
+                    if getattr(self, "_console_split_mode", "cline_only") != "cline_only":
+                        self.set_console_split_mode("cline_only", launch_workspace=False)
+                want_col = bool(saved.get("top_panel_collapsed", False))
+                if want_col != bool(getattr(self, "_top_panels_hidden", False)):
+                    self._toggle_console_top_panels()
+
+            self._refresh_current_plan_state()
+            self._sync_verify_plan_btn()
+        finally:
+            self._restoring_session_prefs = False
+        return saved
+
     def _find_plan_verification_slot(self) -> dict | None:
         """Return best available online Cloud LLM slot, or largest online LAN LLM slot if no Cloud model is available."""
         return pllm.select_plan_verification_slot(list(self._llm_slots or []), self._llm_slot_health_mode)
@@ -2532,8 +2728,34 @@ class DevSysAdminHubApp(tk.Tk):
         """Compatibility wrapper returning the selected plan verification slot."""
         return self._find_plan_verification_slot()
 
+    def _plan_verify_scope_key(self) -> str:
+        """Stable key identifying the current Cline session/task scope for tracking verified plan fingerprints."""
+        sid = str(getattr(self, "_conv_id", "") or "").strip()
+        if sid:
+            return f"sess:{sid}"
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        act_t = getattr(self, "_active_task_record", None) or {}
+        tdir = str(act_t.get("task_dir") or "").strip()
+        return f"proj:{self._norm_path(pdir)}|task:{self._norm_path(tdir)}"
+
+    def _refresh_current_plan_state(self, turns: list[tuple[str, str]] | None = None) -> str:
+        """Compute and cache the fingerprint of the current session's latest Plan outline ('' if none)."""
+        eff_turns = list(turns) if turns is not None else list(getattr(self, "_chat_turns", None) or [])
+        _req, plan_txt = pllm.extract_latest_plan_outline(eff_turns)
+        fp = pllm.compute_plan_fingerprint(plan_txt)
+        self._current_plan_hash = fp
+        return fp
+
+    def _has_unverified_plan_changes(self) -> bool:
+        """Return True strictly when the active session has a substantive plan outline not yet verified."""
+        fp = self._refresh_current_plan_state()
+        if not fp:
+            return False
+        verified_fp = str((getattr(self, "_verified_plan_hashes", None) or {}).get(self._plan_verify_scope_key()) or "")
+        return fp != verified_fp
+
     def _sync_verify_plan_btn(self) -> None:
-        """Show 'Verify Plan (LLM *)' for best online Cloud (or largest online LAN) slot; disable if unavailable or not in Plan mode."""
+        """Enable 'Verify Plan (LLM *)' ONLY in Plan mode when an online Cloud/LAN model exists AND there are unverified plan changes."""
         btn = getattr(self, "verify_plan_cloud_btn", None)
         if btn is None:
             return
@@ -2543,24 +2765,28 @@ class DevSysAdminHubApp(tk.Tk):
             is_plan = (self.mode_var.get().strip().lower() == "plan") if hasattr(self, "mode_var") else True
             target_s = self._find_plan_verification_slot()
             busy = bool(getattr(self, "_verify_plan_busy", False))
+            has_unverified = self._has_unverified_plan_changes()
             cap = f"Verify Plan (LLM {int(target_s['slot'])})" if target_s is not None else "Verify Plan"
             if busy:
                 btn.configure(state="disabled", text="Verifying...", bg=BTN_DIS_BG, fg=BTN_DIS_FG, relief="flat", cursor="arrow")
                 self._hover_tips[btn] = "Waiting for plan verification..."
-            elif is_plan and target_s is not None:
+            elif is_plan and target_s is not None and has_unverified:
                 t_tier = str(target_s.get("tier") or "Cloud").strip()
                 t_mdl = str(target_s.get("model") or "").strip()
                 btn.configure(state="normal", text=cap, bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, relief="raised", cursor="hand2")
                 self._hover_tips[btn] = (
                     f"Ask LLM {target_s['slot']} ({t_tier}: {t_mdl}) to critically verify "
-                    "the latest Plan-mode outline (secret-redacted, low-token) before approving Act mode."
+                    "the latest unverified Plan-mode outline (secret-redacted, low-token) before approving Act mode."
                 )
             else:
-                reason_tip = (
-                    f"Switch to Plan mode to verify a proposed outline with LLM {target_s['slot']} before actioning."
-                    if (not is_plan and target_s is not None) else
-                    "Enable an online Cloud LLM or LAN-hosted LLM to verify plans."
-                )
+                if target_s is None:
+                    reason_tip = "Enable an online Cloud LLM or LAN-hosted LLM to verify plans."
+                elif not is_plan:
+                    reason_tip = f"Switch to Plan mode to verify a proposed outline with LLM {target_s['slot']} before actioning."
+                elif not self._current_plan_hash:
+                    reason_tip = "No plan outline yet — ask Cline to propose a plan in Plan mode before verifying."
+                else:
+                    reason_tip = "Current plan has already been verified — update the plan in Plan mode to verify new changes."
                 btn.configure(state="disabled", text=cap, bg=BTN_DIS_BG, fg=BTN_DIS_FG, relief="flat", cursor="arrow")
                 self._hover_tips[btn] = reason_tip
         except tk.TclError:
@@ -2586,10 +2812,18 @@ class DevSysAdminHubApp(tk.Tk):
         if not turns:
             turns = list(self._chat_turns or [])
         user_req, plan_txt = pllm.extract_latest_plan_outline(turns)
-        if not plan_txt:
+        plan_fp = pllm.compute_plan_fingerprint(plan_txt)
+        if not plan_txt or not plan_fp:
             self.activity_var.set("No plan/outline found in the active session yet — ask Cline to propose a plan first.")
             return False
+        scope_key = self._plan_verify_scope_key()
+        if plan_fp == str((getattr(self, "_verified_plan_hashes", None) or {}).get(scope_key) or ""):
+            self._sync_verify_plan_btn()
+            self.activity_var.set("Current plan has already been verified — update the plan before verifying again.")
+            return False
         self._verify_plan_busy = True
+        self._pending_verify_scope_key = scope_key
+        self._pending_verify_plan_hash = plan_fp
         self._sync_verify_plan_btn()
         t_tier = str(target_s.get("tier") or "Cloud").strip()
         self.activity_var.set(f"Verifying plan with LLM {target_s['slot']} ({t_tier}: {target_s.get('model', '')})...")
@@ -2602,19 +2836,27 @@ class DevSysAdminHubApp(tk.Tk):
                 slot_snap, user_req, plan_txt,
                 project_name=pname, project_type=ptype, vault_path=self._vault_path,
             )
+            res["scope_key"] = scope_key
+            res.setdefault("plan_hash", plan_fp)
             self._q.put(("cloud_plan_review", res))
 
         threading.Thread(target=_worker, daemon=True, name="plan-verify").start()
         return True
 
     def _show_cloud_plan_review_card(self, res: dict) -> None:
-        """Render the second-opinion plan critique inline inside the Console."""
+        """Render the second-opinion plan critique inline inside the Console and mark the plan hash verified on success."""
         self._verify_plan_busy = False
-        self._sync_verify_plan_btn()
         if not isinstance(res, dict) or not res.get("ok"):
+            self._sync_verify_plan_btn()
             err = str((res or {}).get("error") or "Plan verification failed.")
             self.activity_var.set(f"Plan Verify: {err[:120]}")
             return
+        v_hash = str(res.get("plan_hash") or getattr(self, "_pending_verify_plan_hash", "") or self._current_plan_hash).strip()
+        v_scope = str(res.get("scope_key") or getattr(self, "_pending_verify_scope_key", "") or self._plan_verify_scope_key()).strip()
+        if v_hash and v_scope:
+            self._verified_plan_hashes[v_scope] = v_hash
+            self.save_cline_session_prefs()
+        self._sync_verify_plan_btn()
         verdict = str(res.get("verdict") or "REVISE").upper()
         critique = str(res.get("critique") or "").strip()
         snum = int(res.get("cloud_slot") or 0)
@@ -2705,6 +2947,8 @@ class DevSysAdminHubApp(tk.Tk):
         finally:
             self._syncing_cline_mode = False
         bk.set_cline_mode(norm, db_path=self._db_path, data_dir=data_dir)
+        if data_dir is None:
+            self.save_cline_session_prefs()
         _, new_mt = bk.read_cline_global_mode(data_dir=data_dir)
         self._cline_mode_file_mtime = max(float(getattr(self, "_cline_mode_file_mtime", 0.0)), new_mt)
         sent = False
@@ -3843,6 +4087,7 @@ class DevSysAdminHubApp(tk.Tk):
                 pass
         self._refresh_split_bar_state()
         self._sync_split_overlays()
+        self.save_cline_session_prefs()
         return m
 
     def _pro_fetch_models_adapter(self, provider: str, base_url: str, api_key: str = "", *, timeout: float = 4.0) -> tuple[bool, list[str], str]:
@@ -4742,6 +4987,7 @@ class DevSysAdminHubApp(tk.Tk):
             self.toggle_panels_btn.configure(text="\u25b2")
             self._hover_tips[self.toggle_panels_btn] = "Collapse the Active Workspace panel."
             self._autosize_ctx_box()
+        self.save_cline_session_prefs()
         self.after_idle(self._sync_split_overlays)
 
     def _activity_sash_indices(self) -> tuple[int, int] | None:
@@ -5503,6 +5749,7 @@ class DevSysAdminHubApp(tk.Tk):
             self.mark_task_dirty()
         if not self._start_hidden:
             self._sync_embedded_cline_llm(restart_if_running=True)
+        self.save_cline_session_prefs()
         self._refresh_context_strip()
 
 
@@ -6899,6 +7146,9 @@ class DevSysAdminHubApp(tk.Tk):
         self._synced_stamp = ""
         self._native_opened = False
         self._chat_turns.clear()
+        self._current_plan_hash = ""
+        self._sync_verify_plan_btn()
+        self.save_cline_session_prefs()
         if pdir and (Path(pdir) / bk.PROJECT_MD_NAME).is_file():
             try:
                 self._sync_active_project_md(cline_session_id="")
@@ -8594,6 +8844,9 @@ class DevSysAdminHubApp(tk.Tk):
                 self.cline_embed._cwd = pdir or str(IDE_ROOT)
 
         self._ctx_structure_sig = None
+        self._refresh_current_plan_state()
+        self._sync_verify_plan_btn()
+        self.save_cline_session_prefs()
         self._refresh_context_strip()
         msg = (
             f"Resumed Task '{title}' with saved Cline session {sid} ({loaded.get('message_count', 0)} msg(s))."
@@ -8957,6 +9210,7 @@ class DevSysAdminHubApp(tk.Tk):
                 bk.set_app_kv("web_search_user_pref", "1" if state else "0", db_path=self._db_path)
             except Exception:
                 pass
+            self.save_cline_session_prefs()
         self.activity_var.set(f"Web Search MCPs {'ENABLED' if state else 'DISABLED'} (syncing Cline & LLM indicators...)")
         # Reload running embedded Cline so MCP toolset immediately reflects Web Search ON/OFF
         if (
@@ -9000,7 +9254,8 @@ class DevSysAdminHubApp(tk.Tk):
                 self.activity_var.set("No shared Cline session found yet for this folder.")
             return
         stamp = f"{sess['session_id']}|{sess['updated_at']}"
-        if auto and (not self._conv_id and not self._native_opened):
+        embed_running = bool(getattr(self, "cline_embed", None) is not None and self.cline_embed.is_running)
+        if auto and (not self._conv_id and not self._native_opened and not embed_running):
             return
         if stamp == self._synced_stamp and auto:
             return
@@ -9011,6 +9266,8 @@ class DevSysAdminHubApp(tk.Tk):
         self._synced_stamp = stamp
         changed = list(turns) != self._chat_turns
         self._chat_turns = list(turns)
+        self._refresh_current_plan_state(self._chat_turns)
+        self._sync_verify_plan_btn()
         self.chat_out.configure(state="normal")
         self.chat_out.delete("1.0", "end")
         for role, text in turns:

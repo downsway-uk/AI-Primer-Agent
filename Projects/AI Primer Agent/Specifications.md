@@ -816,9 +816,12 @@ C:\Development\AI\AI Agents\AI Primer Agent\
 - **Inline Editable `Task / Issue` in Cline UI `Right Pane` (`bin\cline.py`, `bin\app.py`):**
   - Adds `EmbeddedTaskPane` (`bin\cline.py`) mounted in `console_split` when **`"Task / Issue"`** is selected in the Cline UI **`Right Pane:`** dropdown or when clicking the active `Task:` label (`split_task_lbl`) on `split_ctrl_bar`.
   - Supports viewing/switching active project Tasks & Issues (preserving per-Task Cline session resume via `activate_task_in_cline()`), inline editing of `Item Type`, `Priority`, `Status`, `Title`, `Details / Description`, and `How to Check / Test`, direct **`Save`** (persisting to SQLite `hub.db` + `<task_dir>\task.json` / `task.md`), 1-click **`Mark Closed` / `Reopen`**, **`Folder`**, and **`Explorer`** jump.
-- **Uniform `Verify Plan (LLM *)` Button with Cloud-First / Largest-LAN Fallback (`bin\llm.py`, `bin\app.py`):**
+- **Uniform `Verify Plan (LLM *)` Button with Cloud-First / Largest-LAN Fallback & Unverified Plan-Change Gating (`bin\llm.py`, `bin\app.py`):**
   - Selects the best online Cloud model (`score_cloud_model_quality()`) first; if none is available, falls back to the largest online LAN-hosted model (`estimate_model_param_billions()` + quantization/context tiebreakers via `select_plan_verification_slot()`), and disables the button (`Verify Plan`) if neither a Cloud nor a LAN model is online (never falling back to Localhost).
+  - Enables the button **only** when the active session has a substantive Plan outline whose SHA-256 fingerprint (`compute_plan_fingerprint()`) differs from the last verified plan hash for that session (`_has_unverified_plan_changes()`); automatically disables once verified and re-enables whenever Cline produces an updated/changed plan.
   - Updates the caption dynamically to **`Verify Plan (LLM *)`** naming the exact target slot and sizes the button via `_make_uniform_console_btn()` so it matches the exact width & height (`_console_btn_size`) of `New Project`, `Open Project`, `Project Explorer`, and `New Task`.
+- **Full Cline Session User Settings Persistence Across Restarts (`bin\app.py`):**
+  - Persists all user settings relevant to the active Cline session in SQLite `settings` (`cline_session_ui_state` via `save_cline_session_prefs()` / `restore_cline_session_prefs()`): selected LLM (`Auto Select` vs pinned `LLM *`), active Task/Issue per project (re-hydrating its per-Task Cline session), `Plan`/`Act` mode, `Web Search`, `Show Thinking`, Right Pane mode & layout (`cline_only`/`split`/`workspace_only`), Active Project panel collapsed state, and verified plan fingerprints (`verified_plan_hashes`).
 
 ---
 

@@ -11256,12 +11256,25 @@ def read_session_turns(messages_path: str) -> list[tuple[str, str]]:
     except Exception:
         return []
     turns: list[tuple[str, str]] = []
-    for msg in doc.get("messages") or []:
+    raw_msgs = doc if isinstance(doc, list) else (doc.get("messages") if isinstance(doc, dict) else [])
+    for msg in raw_msgs or []:
+        if not isinstance(msg, dict):
+            continue
         role = msg.get("role")
         if role not in ("user", "assistant"):
             continue
         parts: list[str] = []
-        for blk in msg.get("content") or []:
+        raw_content = msg.get("content")
+        if isinstance(raw_content, str):
+            txt = raw_content
+            if role == "user":
+                txt = re.sub(r"<mode_notice>.*?</mode_notice>", "", txt, flags=re.S)
+                txt = re.sub(r"</?user_input[^>]*>", "", txt)
+            txt = txt.strip()
+            if txt:
+                parts.append(txt)
+            raw_content = []
+        for blk in raw_content or []:
             if isinstance(blk, dict) and blk.get("type") == "text":
                 txt = str(blk.get("text") or "")
                 if role == "user":

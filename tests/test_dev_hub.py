@@ -1986,7 +1986,12 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert int(app._verify_plan_wrap.cget("width")) == int(app._new_project_wrap.cget("width"))
             assert int(app._verify_plan_wrap.cget("height")) == int(app._new_project_wrap.cget("height"))
             orig_vp_slots = list(app._llm_slots)
+            orig_vp_turns = list(app._chat_turns)
+            orig_vp_hashes = dict(app._verified_plan_hashes)
+            orig_vp_cid = app._conv_id
             try:
+                app._conv_id = "sess_verify_plan_test"
+                app._verified_plan_hashes.clear()
                 app._llm_slots = [
                     {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:11438/v1", "model": "Qwen4-35B-A3B", "enabled": 1},
                     {"slot": 2, "name": "LAN Small", "tier": "LAN", "provider": "openai", "base_url": "http://192.168.0.16:11434/v1", "model": "qwen3-14b:q4_K_M", "enabled": 1},
@@ -1994,9 +1999,31 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
                 ]
                 app._llm_slot_states = {1: ("green", "Ready"), 2: ("green", "Ready"), 3: ("green", "Ready")}
                 app.mode_var.set("Plan")
+                # 1) No plan outline yet -> MUST stay disabled even when online Cloud LLM is ready
+                app._chat_turns = []
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled", "Verify Plan must stay disabled when no plan exists yet"
+                assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan (LLM 3)", app.verify_plan_cloud_btn.cget("text")
+                # 2) Unverified plan outline appears -> enables with best Cloud LLM caption
+                plan_v1 = "Plan Step 1: Inspect database schema.\nPlan Step 2: Add migration script and unit tests."
+                app._chat_turns = [("user", "Design safe DB migration"), ("assistant", plan_v1)]
                 app._sync_verify_plan_btn()
                 assert str(app.verify_plan_cloud_btn.cget("state")) == "normal"
                 assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan (LLM 3)", app.verify_plan_cloud_btn.cget("text")
+                # 3) Once verified, button disables until plan changes
+                app._show_cloud_plan_review_card({
+                    "ok": True, "verdict": "APPROVE", "critique": "Looks solid.",
+                    "cloud_slot": 3, "cloud_model": "gemini-4-neon",
+                    "scope_key": app._plan_verify_scope_key(),
+                    "plan_hash": pllm.compute_plan_fingerprint(plan_v1),
+                    "elapsed_ms": 250,
+                })
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled", "Verify Plan must disable once current plan is verified"
+                # 4) Updating/changing the plan outline re-enables the button
+                plan_v2 = plan_v1 + "\nPlan Step 3: Add rollback script and smoke check."
+                app._chat_turns.append(("assistant", plan_v2))
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "normal", "Verify Plan must re-enable when plan changes"
                 # In Act mode, disabled while keeping the resolved LLM caption
                 app.mode_var.set("Act")
                 app._sync_verify_plan_btn()
@@ -2038,6 +2065,10 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
                 assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan", app.verify_plan_cloud_btn.cget("text")
             finally:
                 app._llm_slots = orig_vp_slots
+                app._chat_turns = orig_vp_turns
+                app._verified_plan_hashes = orig_vp_hashes
+                app._conv_id = orig_vp_cid
+                app._sync_verify_plan_btn()
             # Zero-restart live hot-switch: switching LLMs while Auto-Router is active MUST NOT restart Embedded Cline
             restarts: list[bool] = []
             orig_sh, orig_rtr_f, orig_ce_start = app._start_hidden, app._cline_started_with_router, app.cline_embed.start
@@ -2537,6 +2568,53 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             db_t_after = next((t for t in app._list_active_project_tasks(include_closed=True) if t.get("title") == "TaskAlpha"), None)
             assert db_t_after is not None and db_t_after.get("priority") == "High" and db_t_after.get("status") == "In Progress", db_t_after
             assert app.task_pane.toggle_closed() is True and app.task_pane.status_var.get() == "Closed"
+
+            # Verify full Cline session user settings persist & restore across application restarts
+            orig_pref_kv = bk.get_app_kv(app._SESSION_PREFS_KV_KEY, "", db_path=app._db_path)
+            orig_mode_p = app.mode_var.get()
+            orig_think_p = bool(app.show_thinking_var.get())
+            try:
+                app.set_selected_llm_slots([2])
+                app._open_task_in_right_pane()
+                if not app._top_panels_hidden:
+                    app._toggle_console_top_panels()
+                app._set_cline_mode("Act", send_key=False)
+                app.show_thinking_var.set(False)
+                app._verified_plan_hashes["sess_persist_chk"] = "deadbeef1234567890abcdef"
+                saved_snap = app.save_cline_session_prefs()
+                assert saved_snap.get("llm_auto") is False and saved_snap.get("llm_selected_slots") == [2], saved_snap
+                assert saved_snap.get("cline_mode") == "Act" and saved_snap.get("show_thinking") is False, saved_snap
+                assert saved_snap.get("right_pane_layout") == "split" and saved_snap.get("right_pane_mode") == "Task / Issue", saved_snap
+                assert saved_snap.get("top_panel_collapsed") is True, saved_snap
+                assert app._norm_path(str(pydir)) in (saved_snap.get("active_task_by_project") or {}), saved_snap
+
+                # Simulate fresh startup state reset
+                app.set_selected_llm_slots(None)
+                app._active_task_record = None
+                app.set_console_split_mode("cline_only", launch_workspace=False)
+                if app._top_panels_hidden:
+                    app._toggle_console_top_panels()
+                app._set_cline_mode("Plan", send_key=False)
+                app.show_thinking_var.set(True)
+                app._verified_plan_hashes.clear()
+                # Restore the exact snapshot written by save_cline_session_prefs() before the simulated reset
+                bk.set_app_kv(app._SESSION_PREFS_KV_KEY, json.dumps(saved_snap), db_path=app._db_path)
+                app.restore_cline_session_prefs(restore_layout=True, data_dir=fake_cd)
+                assert app._llm_auto_var.get() is False and app.get_selected_llm_slots() == [2], (app._llm_auto_var.get(), app.get_selected_llm_slots())
+                assert app._active_task_record is not None and app._active_task_record.get("title") == "TaskAlpha", app._active_task_record
+                assert app._console_split_mode == "split" and app.split_ws_mode_var.get() == "Task / Issue"
+                assert app._top_panels_hidden is True
+                assert app.show_thinking_var.get() is False
+                assert app._verified_plan_hashes.get("sess_persist_chk") == "deadbeef1234567890abcdef"
+            finally:
+                if app._top_panels_hidden:
+                    app._toggle_console_top_panels()
+                app.set_console_split_mode("cline_only", launch_workspace=False)
+                app.set_selected_llm_slots(None)
+                app._set_cline_mode(orig_mode_p, send_key=False)
+                app.show_thinking_var.set(orig_think_p)
+                bk.set_app_kv(app._SESSION_PREFS_KV_KEY, orig_pref_kv, db_path=app._db_path)
+
             app.set_console_split_mode("cline_only", launch_workspace=False)
             app._active_task_record = None
 

@@ -8309,6 +8309,14 @@ def stop_auto_router() -> None:
             _ACTIVE_ROUTER = None
 
 
+def compute_plan_fingerprint(plan_outline: str) -> str:
+    """Return a deterministic 24-char SHA-256 fingerprint for a substantive plan outline, or '' if empty/trivial."""
+    norm = " ".join(str(plan_outline or "").split())
+    if len(norm) < 40:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
 def extract_latest_plan_outline(
     turns: list[tuple[str, str]],
     *,
@@ -8552,5 +8560,6 @@ def verify_plan_with_cloud_slot(
         "cloud_slot": snum,
         "cloud_name": sname,
         "cloud_model": smodel,
+        "plan_hash": compute_plan_fingerprint(plan_outline),
         "elapsed_ms": int((meta or {}).get("duration_ms") or 0),
     }
