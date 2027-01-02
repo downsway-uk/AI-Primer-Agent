@@ -8365,6 +8365,127 @@ def build_cloud_plan_verification_prompt(
     return sys_p, usr_p
 
 
+_MOE_SIZE_RE = re.compile(r"\b(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[bB]\b")
+_PARAM_SIZE_RE = re.compile(r"(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*[bB]\b")
+_QUANT_BITS_RE = re.compile(r"\b(?:(bf16|fp16|f16)|q(\d+))\b", re.IGNORECASE)
+_VER_NUM_RE = re.compile(r"(?:^|[-_\s/])v?(\d+(?:\.\d+)?)(?=$|[-_\s/:])")
+_CLOUD_HOST_HINTS = (
+    "api.openai.com", "generativelanguage.googleapis.com", "api.anthropic.com",
+    "api.deepseek.com", "api.mistral.ai", "api.groq.com", "openrouter.ai", "api.x.ai",
+)
+
+
+def _is_cloud_verification_slot(slot: dict[str, Any]) -> bool:
+    tier = str(slot.get("tier") or "").strip().lower()
+    prov = str(slot.get("provider") or "").strip().lower()
+    url = str(slot.get("base_url") or "").strip().lower()
+    return (
+        tier == "cloud"
+        or prov in ("gemini", "anthropic", "xai")
+        or any(h in url for h in _CLOUD_HOST_HINTS)
+    )
+
+
+def _is_lan_verification_slot(slot: dict[str, Any]) -> bool:
+    if _is_cloud_verification_slot(slot):
+        return False
+    tier = str(slot.get("tier") or "").strip().lower()
+    if tier == "lan":
+        return True
+    if tier == "local":
+        return False
+    url = str(slot.get("base_url") or "").strip().lower()
+    if not url:
+        return False
+    return not any(h in url for h in ("127.0.0.1", "localhost", "[::1]"))
+
+
+def estimate_model_param_billions(model_text: str) -> float:
+    """Estimate total model parameter count in billions (e.g. '8x22b' -> 176.0, '35B-A3B' -> 35.0, '70b' -> 70.0)."""
+    txt = str(model_text or "").strip()
+    if not txt:
+        return 0.0
+    best = 0.0
+    for m in _MOE_SIZE_RE.finditer(txt):
+        best = max(best, float(m.group(1)) * float(m.group(2)))
+    for m in _PARAM_SIZE_RE.finditer(txt):
+        start = m.start()
+        if start > 0 and txt[start - 1].lower() == "a":
+            continue
+        best = max(best, float(m.group(1)))
+    return best
+
+
+def _quant_bits_score(model_text: str) -> int:
+    m = _QUANT_BITS_RE.search(str(model_text or ""))
+    if not m:
+        return 0
+    if m.group(1):
+        return 16
+    try:
+        return int(m.group(2))
+    except (TypeError, ValueError):
+        return 0
+
+
+def score_cloud_model_quality(slot: dict[str, Any]) -> tuple[int, float, int, int]:
+    """Rank Cloud models (higher tuple wins): capability tier, model version, context window, lower slot tiebreak."""
+    mdl = str(slot.get("model") or "").strip().lower()
+    light_tokens = ("flash", "haiku", "mini", "lite", "nano", "small", "instant", "fast")
+    flagship_tokens = ("opus", "ultra", "o3", "o1", "gpt-5", "pro", "reasoning", "r1", "4.5", "gemini-4")
+    strong_tokens = ("sonnet", "gpt-4o", "gpt-4", "gemini-3", "gemini-2.5", "claude-4", "claude-3.5", "deepseek-v3", "deepseek-chat", "large", "grok-4", "grok-3")
+    if any(t in mdl for t in light_tokens) and not any(t in mdl for t in ("pro", "opus", "ultra")):
+        tier_rank = 2
+    elif any(t in mdl for t in flagship_tokens):
+        tier_rank = 5
+    elif any(t in mdl for t in strong_tokens):
+        tier_rank = 4
+    elif mdl:
+        tier_rank = 3
+    else:
+        tier_rank = 1
+    ver = 0.0
+    for vm in _VER_NUM_RE.finditer(mdl):
+        try:
+            v = float(vm.group(1))
+            if v < 100.0:
+                ver = max(ver, v)
+        except ValueError:
+            pass
+    ctx = int(slot.get("context_window") or 0)
+    snum = int(slot.get("slot") or 99)
+    return (tier_rank, ver, ctx, -snum)
+
+
+def select_plan_verification_slot(
+    slots: list[dict[str, Any]],
+    health_mode_fn: Callable[[int], str],
+) -> dict[str, Any] | None:
+    """Select the best online Cloud model; if none available, fall back to the largest online LAN-hosted model."""
+    online: list[dict[str, Any]] = []
+    for s in (slots or []):
+        snum = int(s.get("slot") or 0)
+        if snum <= 0 or not s.get("enabled", 1) or not str(s.get("model") or "").strip():
+            continue
+        if health_mode_fn(snum) == "online":
+            online.append(s)
+    cloud_cands = [s for s in online if _is_cloud_verification_slot(s)]
+    if cloud_cands:
+        return max(cloud_cands, key=score_cloud_model_quality)
+    lan_cands = [s for s in online if _is_lan_verification_slot(s)]
+    if lan_cands:
+        return max(
+            lan_cands,
+            key=lambda s: (
+                estimate_model_param_billions(f"{s.get('model', '')} {s.get('name', '')}"),
+                _quant_bits_score(str(s.get("model") or "")),
+                int(s.get("context_window") or 0),
+                -int(s.get("slot") or 99),
+            ),
+        )
+    return None
+
+
 def verify_plan_with_cloud_slot(
     cloud_slot: dict[str, Any],
     user_request: str,
@@ -8377,18 +8498,20 @@ def verify_plan_with_cloud_slot(
     timeout: float = 90.0,
     chat_fn: Callable[..., tuple[bool, str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Run a secret-guarded, low-token Cloud LLM verification of a Local LLM's Plan-mode outline."""
+    """Run a secret-guarded, low-token Cloud or LAN LLM verification of a Local LLM's Plan-mode outline."""
     if not isinstance(cloud_slot, dict) or not (cloud_slot.get("model") or "").strip():
-        return {"ok": False, "error": "No configured Cloud LLM slot is available."}
+        return {"ok": False, "error": "No configured Cloud or LAN LLM slot is available."}
     if not (plan_outline or "").strip():
         return {"ok": False, "error": "No Local LLM plan or outline was found in the active session yet."}
-    sens_lvl, sens_why = detect_payload_sensitivity(user_request or "", plan_outline or "", "")
-    if sens_lvl == "strict":
-        return {
-            "ok": False,
-            "blocked_sensitive": True,
-            "error": f"Blocked sending plan to Cloud: {sens_why or 'sensitive data detected'}. Remove secrets before verifying with Cloud.",
-        }
+    is_cloud = _is_cloud_verification_slot(cloud_slot)
+    if is_cloud:
+        sens_lvl, sens_why = detect_payload_sensitivity(user_request or "", plan_outline or "", "")
+        if sens_lvl == "strict":
+            return {
+                "ok": False,
+                "blocked_sensitive": True,
+                "error": f"Blocked sending plan to Cloud: {sens_why or 'sensitive data detected'}. Remove secrets before verifying with Cloud.",
+            }
     safe_user = bk.vault.redact_secrets(user_request or "")
     safe_plan = bk.vault.redact_secrets(plan_outline or "")
     sys_p, usr_p = build_cloud_plan_verification_prompt(

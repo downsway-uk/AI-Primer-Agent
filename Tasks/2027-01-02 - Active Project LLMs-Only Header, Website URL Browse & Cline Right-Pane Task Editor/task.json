@@ -1,0 +1,10 @@
+{
+  "title": "Active Project LLMs-Only Header, Website URL Browse & Cline Right-Pane Task Editor",
+  "item_type": "Enhancement Request",
+  "priority": "Medium",
+  "status": "Completed",
+  "description": "Withdraw Active Project LLMs/Tasks toggle so panel lists LLMs only; move Browse button inline next to Project Folder before '|' splitter; show website URL + Browse button right of Hostname (IP) for website projects; add inline editable Task / Issue form in Cline UI Right Pane.",
+  "comments": "Verified with ruff (0 issues on touched code), mypy (0 issues), pytest (31/31 passed), and test_dev_hub.py --offline-only (15/15 passed, 0 failed).",
+  "spec": "SPEC-69",
+  "date": "2027-01-02"
+}

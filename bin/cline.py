@@ -7,6 +7,7 @@ from __future__ import annotations
 # Interactive Debug Tools MCP Setup (absorbed from hub_debug_tools.py)
 # ===========================================================================
 
+import contextlib
 import http.server
 import json
 import re
@@ -4427,6 +4428,400 @@ class EmbeddedFolderPane(ttk.Frame):
             if self._on_status:
                 self._on_status(f"Failed to open {p.name}: {ex}")
             return False
+
+
+class EmbeddedTaskPane(ttk.Frame):
+    """Inline editable Task / Issue viewer & editor for the Cline UI Right Pane."""
+
+    ITEM_TYPES: tuple[str, ...] = ("Task", "Issue", "Error Report", "Enhancement Request")
+    PRIORITIES: tuple[str, ...] = ("High", "Medium", "Low")
+    STATUSES: tuple[str, ...] = ("Open", "Scheduled", "In Progress", "Failed", "Completed", "Closed")
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        *,
+        on_select_task: Callable[[dict[str, Any]], None] | None = None,
+        on_save_task: Callable[[dict[str, Any]], tuple[bool, str, dict[str, Any] | None]] | None = None,
+        on_refresh: Callable[[], None] | None = None,
+        on_open_explorer: Callable[[dict[str, Any] | None], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        hover_binder: Callable[[tk.Widget, str], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_select_task = on_select_task
+        self._on_save_task = on_save_task
+        self._on_refresh = on_refresh
+        self._on_open_explorer = on_open_explorer
+        self._on_status = on_status
+        self._tasks: list[dict[str, Any]] = []
+        self._choice_map: dict[str, dict[str, Any]] = {}
+        self._current_task: dict[str, Any] | None = None
+        self._loading = False
+        self._dirty = False
+
+        self.sel_var = tk.StringVar(value="(No Task / Issue selected)")
+        self.item_type_var = tk.StringVar(value="Task")
+        self.priority_var = tk.StringVar(value="Medium")
+        self.status_var = tk.StringVar(value="Open")
+        self.title_var = tk.StringVar(value="")
+        self.meta_var = tk.StringVar(value="Select a Task or Issue above, or click 'New Task' in the toolbar.")
+        self.badge_var = tk.StringVar(value="No Task / Issue selected")
+
+        self._build_header(hover_binder)
+        self._build_body(hover_binder)
+        self._set_form_enabled(False)
+
+    def _build_header(self, hover_binder: Callable[[tk.Widget, str], None] | None) -> None:
+        hdr = tk.Frame(self, bg="#f3f4f6", bd=1, relief="groove")
+        hdr.pack(fill="x")
+        tk.Label(
+            hdr, text="Task / Issue:", bg="#f3f4f6", fg="#111827",
+            font=("Segoe UI", 8, "bold"), padx=6, pady=2,
+        ).pack(side="left")
+        for attr, txt, cmd, tip in (
+            ("open_explorer_btn", "Explorer", self._open_in_explorer, "Open this Task / Issue in Project Explorer."),
+            ("open_folder_btn", "Folder", self.open_task_folder, "Open this Task / Issue folder in File Explorer."),
+            ("refresh_btn", "\u21bb", self._trigger_refresh, "Reload Tasks / Issues from the active Project."),
+        ):
+            btn = tk.Button(
+                hdr, text=txt, command=cmd, font=("Segoe UI", 8, "bold"),
+                relief="raised", bd=1, cursor="hand2", bg="#e5e7eb", fg="#111827", padx=6, pady=0,
+            )
+            btn.pack(side="right", padx=(2, 3), pady=1)
+            setattr(self, attr, btn)
+            if hover_binder:
+                hover_binder(btn, tip)
+
+        self.task_select_cb = ttk.Combobox(
+            hdr, textvariable=self.sel_var, state="readonly", font=("Segoe UI", 8), width=28,
+        )
+        self.task_select_cb.pack(side="left", fill="x", expand=True, padx=(2, 4), pady=2)
+        self.task_select_cb.bind("<<ComboboxSelected>>", self._on_selector_changed)
+        if hover_binder:
+            hover_binder(self.task_select_cb, "Switch or view any Task / Issue in the active Project.")
+
+    def _build_body(self, hover_binder: Callable[[tk.Widget, str], None] | None) -> None:
+        body = ttk.Frame(self, padding=(8, 6, 8, 6))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(4, weight=2)
+        body.rowconfigure(6, weight=1)
+
+        meta_row = ttk.Frame(body)
+        meta_row.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        for ci in (1, 3, 5):
+            meta_row.columnconfigure(ci, weight=1)
+        ttk.Label(meta_row, text="Type:", font=("Segoe UI", 8, "bold")).grid(row=0, column=0, sticky="w")
+        self.item_type_cb = ttk.Combobox(
+            meta_row, textvariable=self.item_type_var, values=self.ITEM_TYPES, state="readonly", width=15, font=("Segoe UI", 8),
+        )
+        self.item_type_cb.grid(row=0, column=1, sticky="ew", padx=(4, 8))
+        ttk.Label(meta_row, text="Priority:", font=("Segoe UI", 8, "bold")).grid(row=0, column=2, sticky="w")
+        self.priority_cb = ttk.Combobox(
+            meta_row, textvariable=self.priority_var, values=self.PRIORITIES, state="readonly", width=9, font=("Segoe UI", 8),
+        )
+        self.priority_cb.grid(row=0, column=3, sticky="ew", padx=(4, 8))
+        ttk.Label(meta_row, text="Status:", font=("Segoe UI", 8, "bold")).grid(row=0, column=4, sticky="w")
+        self.status_cb = ttk.Combobox(
+            meta_row, textvariable=self.status_var, values=self.STATUSES, state="readonly", width=11, font=("Segoe UI", 8),
+        )
+        self.status_cb.grid(row=0, column=5, sticky="ew", padx=(4, 0))
+        for cb in (self.item_type_cb, self.priority_cb, self.status_cb):
+            cb.bind("<<ComboboxSelected>>", lambda _e: self._mark_dirty())
+
+        ttk.Label(body, text="Title:", font=("Segoe UI", 8, "bold")).grid(row=1, column=0, sticky="w", pady=(2, 4))
+        self.title_ent = ttk.Entry(body, textvariable=self.title_var, font=("Segoe UI", 9, "bold"))
+        self.title_ent.grid(row=1, column=1, sticky="ew", padx=(6, 0), pady=(2, 4))
+        self.title_ent.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+
+        self.meta_lbl = tk.Label(
+            body, textvariable=self.meta_var, bg="#f9fafb", fg="#4b5563",
+            font=("Segoe UI", 8), anchor="w", justify="left", padx=4, pady=2,
+        )
+        self.meta_lbl.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+
+        ttk.Label(body, text="Details / Description:", font=("Segoe UI", 8, "bold")).grid(row=3, column=0, columnspan=2, sticky="w")
+        desc_wrap = ttk.Frame(body)
+        desc_wrap.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(2, 6))
+        desc_wrap.columnconfigure(0, weight=1)
+        desc_wrap.rowconfigure(0, weight=1)
+        self.desc_txt = tk.Text(
+            desc_wrap, height=6, wrap="word", font=("Segoe UI", 9),
+            bg="#ffffff", fg="#111827", bd=1, relief="sunken", padx=5, pady=4,
+        )
+        desc_sb = ttk.Scrollbar(desc_wrap, orient="vertical", command=self.desc_txt.yview)
+        self.desc_txt.configure(yscrollcommand=desc_sb.set)
+        self.desc_txt.grid(row=0, column=0, sticky="nsew")
+        desc_sb.grid(row=0, column=1, sticky="ns")
+        self.desc_txt.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+
+        ttk.Label(body, text="How to Check / Test:", font=("Segoe UI", 8, "bold")).grid(row=5, column=0, columnspan=2, sticky="w")
+        chk_wrap = ttk.Frame(body)
+        chk_wrap.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(2, 6))
+        chk_wrap.columnconfigure(0, weight=1)
+        chk_wrap.rowconfigure(0, weight=1)
+        self.check_txt = tk.Text(
+            chk_wrap, height=3, wrap="word", font=("Segoe UI", 9),
+            bg="#ffffff", fg="#111827", bd=1, relief="sunken", padx=5, pady=4,
+        )
+        chk_sb = ttk.Scrollbar(chk_wrap, orient="vertical", command=self.check_txt.yview)
+        self.check_txt.configure(yscrollcommand=chk_sb.set)
+        self.check_txt.grid(row=0, column=0, sticky="nsew")
+        chk_sb.grid(row=0, column=1, sticky="ns")
+        self.check_txt.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+
+        foot = tk.Frame(self, bg="#f3f4f6", bd=1, relief="groove", padx=6, pady=4)
+        foot.pack(fill="x", side="bottom")
+        self.badge_lbl = tk.Label(
+            foot, textvariable=self.badge_var, bg="#f3f4f6", fg="#475569",
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        )
+        self.badge_lbl.pack(side="left", fill="x", expand=True)
+        self.save_btn = tk.Button(
+            foot, text="Save", command=self.save_current, font=("Segoe UI", 8, "bold"),
+            relief="raised", bd=1, cursor="hand2", bg="#1d4ed8", fg="#ffffff",
+            activebackground="#1e40af", activeforeground="#ffffff", padx=12, pady=1,
+        )
+        self.save_btn.pack(side="right", padx=(4, 0))
+        self.toggle_close_btn = tk.Button(
+            foot, text="Mark Closed", command=self.toggle_closed, font=("Segoe UI", 8, "bold"),
+            relief="raised", bd=1, cursor="hand2", bg="#e5e7eb", fg="#111827", padx=8, pady=1,
+        )
+        self.toggle_close_btn.pack(side="right", padx=(4, 0))
+        if hover_binder:
+            hover_binder(self.save_btn, "Save edits to the database and task.json / task.md.")
+            hover_binder(self.toggle_close_btn, "Toggle this Task / Issue between Open and Closed.")
+
+    @staticmethod
+    def _choice_label(rec: dict[str, Any]) -> str:
+        itype = str(rec.get("item_type") or "Task").strip() or "Task"
+        title = str(rec.get("title") or "Untitled").strip()
+        st = str(rec.get("status") or "Open").strip() or "Open"
+        return f"[{itype}] {title} ({st})"
+
+    @staticmethod
+    def _read_disk_task_meta(task_dir: str) -> dict[str, Any]:
+        if not task_dir:
+            return {}
+        tj = Path(task_dir) / "task.json"
+        if not tj.is_file():
+            return {}
+        try:
+            data = json.loads(tj.read_text(encoding="utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _set_form_enabled(self, enabled: bool) -> None:
+        cb_state = "readonly" if enabled else "disabled"
+        ent_state = "normal" if enabled else "disabled"
+        for cb in (self.item_type_cb, self.priority_cb, self.status_cb):
+            with contextlib.suppress(tk.TclError):
+                cb.configure(state=cb_state)
+        for w in (self.title_ent, self.desc_txt, self.check_txt, self.save_btn, self.toggle_close_btn, self.open_folder_btn):
+            with contextlib.suppress(tk.TclError):
+                w.configure(state=ent_state)
+
+    def _sync_close_btn_label(self) -> None:
+        is_closed = self.status_var.get().strip() in ("Closed", "Completed")
+        with contextlib.suppress(tk.TclError):
+            self.toggle_close_btn.configure(text=("Reopen" if is_closed else "Mark Closed"))
+
+    def _mark_dirty(self) -> None:
+        if self._loading or self._current_task is None:
+            return
+        self._dirty = True
+        self._sync_close_btn_label()
+        self.badge_var.set("Unsaved changes")
+        with contextlib.suppress(tk.TclError):
+            self.badge_lbl.configure(fg="#b45309")
+
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def load_tasks(self, tasks: list[dict[str, Any]], active_task: dict[str, Any] | None = None) -> None:
+        """Populate the Task/Issue selector and display active_task for inline editing."""
+        self._tasks = [dict(t) for t in tasks]
+        self._choice_map.clear()
+        choices: list[str] = []
+        active_key = ""
+        act_id = active_task.get("id") if isinstance(active_task, dict) else None
+        act_dir = str((active_task or {}).get("task_dir") or "").strip().lower()
+        act_title = str((active_task or {}).get("title") or "").strip().lower()
+        resolved_active: dict[str, Any] | None = None
+
+        for idx, rec in enumerate(self._tasks):
+            lbl = self._choice_label(rec)
+            if lbl in self._choice_map:
+                lbl = f"{lbl} #{idx + 1}"
+            self._choice_map[lbl] = rec
+            choices.append(lbl)
+            r_id = rec.get("id")
+            r_dir = str(rec.get("task_dir") or "").strip().lower()
+            r_title = str(rec.get("title") or "").strip().lower()
+            if active_task is not None and (
+                (act_id is not None and r_id is not None and int(act_id) == int(r_id))
+                or (act_dir and r_dir and act_dir == r_dir)
+                or (not act_dir and act_title and r_title == act_title)
+            ):
+                active_key = lbl
+                resolved_active = rec
+
+        if active_task is not None and resolved_active is None:
+            lbl = self._choice_label(active_task)
+            self._choice_map[lbl] = dict(active_task)
+            choices.insert(0, lbl)
+            active_key = lbl
+            resolved_active = dict(active_task)
+
+        self._loading = True
+        try:
+            self.task_select_cb.configure(values=tuple(choices))
+            if resolved_active is not None:
+                self.sel_var.set(active_key)
+                self._populate_form(resolved_active)
+            else:
+                self.sel_var.set("(No Task / Issue selected)" if choices else "(No Tasks / Issues in project)")
+                self._populate_form(None)
+        finally:
+            self._loading = False
+
+    def _populate_form(self, rec: dict[str, Any] | None) -> None:
+        self._current_task = dict(rec) if rec is not None else None
+        self._dirty = False
+        if rec is None:
+            self._set_form_enabled(True)
+            self.item_type_var.set("Task")
+            self.priority_var.set("Medium")
+            self.status_var.set("Open")
+            self.title_var.set("")
+            self.meta_var.set("No active Task / Issue. Select one from the dropdown above or click 'New Task'.")
+            self.desc_txt.delete("1.0", "end")
+            self.check_txt.delete("1.0", "end")
+            self._set_form_enabled(False)
+            self.badge_var.set("General Session (no Task / Issue)")
+            self.badge_lbl.configure(fg="#475569")
+            return
+
+        tdir = str(rec.get("task_dir") or "").strip()
+        disk = self._read_disk_task_meta(tdir)
+        itype = str(rec.get("item_type") or disk.get("item_type") or "Task").strip()
+        prio = str(rec.get("priority") or disk.get("priority") or "Medium").strip()
+        st = str(rec.get("status") or disk.get("status") or "Open").strip()
+        if st == "Blocked":
+            st = "Failed"
+        elif st == "Not Started":
+            st = "Open"
+        title = str(rec.get("title") or (Path(tdir).name if tdir else "Untitled")).strip()
+        desc = str(rec.get("description") or disk.get("description") or "").strip()
+        chk = str(rec.get("comments") or disk.get("check_test") or disk.get("comments") or "").strip()
+
+        self._set_form_enabled(True)
+        self.item_type_var.set(itype if itype in self.ITEM_TYPES else "Task")
+        self.priority_var.set(prio if prio in self.PRIORITIES else "Medium")
+        self.status_var.set(st if st in self.STATUSES else "Open")
+        self.title_var.set(title)
+        self.desc_txt.delete("1.0", "end")
+        if desc:
+            self.desc_txt.insert("1.0", desc)
+        self.check_txt.delete("1.0", "end")
+        if chk:
+            self.check_txt.insert("1.0", chk)
+
+        meta_parts: list[str] = []
+        created_s = _hp.format_ts(rec.get("created_at"), short=True) if hasattr(_hp, "format_ts") else ""
+        closed_s = _hp.format_ts(rec.get("closed_at"), short=True) if hasattr(_hp, "format_ts") else ""
+        if created_s:
+            meta_parts.append(f"Created: {created_s}")
+        if closed_s:
+            meta_parts.append(f"Closed: {closed_s}")
+        if tdir:
+            meta_parts.append(f"Folder: {tdir}")
+        self.meta_var.set("  |  ".join(meta_parts) if meta_parts else "Active Task / Issue")
+        self._sync_close_btn_label()
+        self.badge_var.set("Saved")
+        self.badge_lbl.configure(fg="#1e7a46")
+        if not tdir or not Path(tdir).is_dir():
+            self.open_folder_btn.configure(state="disabled")
+
+    def get_form_payload(self) -> dict[str, Any]:
+        base = dict(self._current_task or {})
+        base.update({
+            "title": self.title_var.get().strip(),
+            "item_type": self.item_type_var.get().strip() or "Task",
+            "priority": self.priority_var.get().strip() or "Medium",
+            "status": self.status_var.get().strip() or "Open",
+            "description": self.desc_txt.get("1.0", "end").strip(),
+            "comments": self.check_txt.get("1.0", "end").strip(),
+        })
+        return base
+
+    def save_current(self) -> bool:
+        if self._current_task is None or self._on_save_task is None:
+            return False
+        payload = self.get_form_payload()
+        if not payload["title"]:
+            self.badge_var.set("Title is required")
+            self.badge_lbl.configure(fg="#b91c1c")
+            return False
+        ok, msg, saved = self._on_save_task(payload)
+        if not ok:
+            self.badge_var.set(msg or "Save failed")
+            self.badge_lbl.configure(fg="#b91c1c")
+            return False
+        if isinstance(saved, dict):
+            self._current_task = dict(saved)
+        self._dirty = False
+        self._sync_close_btn_label()
+        self.badge_var.set("Saved")
+        self.badge_lbl.configure(fg="#1e7a46")
+        if self._on_status and msg:
+            self._on_status(msg)
+        return True
+
+    def toggle_closed(self) -> bool:
+        if self._current_task is None:
+            return False
+        is_closed = self.status_var.get().strip() in ("Closed", "Completed")
+        self.status_var.set("Open" if is_closed else "Closed")
+        self._sync_close_btn_label()
+        return self.save_current()
+
+    def open_task_folder(self) -> bool:
+        tdir = str((self._current_task or {}).get("task_dir") or "").strip()
+        p = Path(tdir) if tdir else Path()
+        if not tdir or not p.is_dir():
+            return False
+        try:
+            if IS_WINDOWS:
+                os.startfile(str(p))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(p)])
+            else:
+                subprocess.Popen(["xdg-open", str(p)])
+            return True
+        except Exception:
+            return False
+
+    def _on_selector_changed(self, _evt: Any = None) -> None:
+        if self._loading:
+            return
+        rec = self._choice_map.get(self.sel_var.get())
+        if rec is None:
+            return
+        if self._on_select_task is not None:
+            self._on_select_task(dict(rec))
+        else:
+            self._populate_form(rec)
+
+    def _trigger_refresh(self) -> None:
+        if self._on_refresh is not None:
+            self._on_refresh()
+
+    def _open_in_explorer(self) -> None:
+        if self._on_open_explorer is not None:
+            self._on_open_explorer(dict(self._current_task) if self._current_task else None)
 
 from workspace import (  # noqa: E402, F401
     AI_GENERATE_OPTION,

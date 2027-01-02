@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import ctypes
 import json
 import os
@@ -21,6 +22,7 @@ import urllib.parse
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, scrolledtext, simpledialog, ttk
+from typing import Any
 
 if sys.platform == "win32":
     try:
@@ -1437,7 +1439,7 @@ class DevSysAdminHubApp(tk.Tk):
 
         if not hasattr(self, "_inline_btn_font"):
             self._inline_btn_font = tkfont.Font(root=self, family="Segoe UI", size=8, weight="bold")
-        _row_caps = ("New Project", "Open Project", "Open in Cline", "Project Explorer", "New Task")
+        _row_caps = ("New Project", "Open Project", "Open in Cline", "Project Explorer", "New Task", "Verify Plan (LLM 3)")
         _uni_w = max(self._px(110), max(self._inline_btn_font.measure(c) for c in _row_caps) + self._px(18))
         _uni_h = max(self._px(28), self._inline_btn_font.metrics("linespace") + self._px(10))
         self._console_btn_size = (_uni_w, _uni_h)
@@ -1556,16 +1558,14 @@ class DevSysAdminHubApp(tk.Tk):
         self.cline_mode_act_lbl.pack(side="left")
         self.cline_mode_plan_lbl.bind("<Button-1>", lambda _e: self._set_cline_mode("Plan", send_key=True))
         self.cline_mode_act_lbl.bind("<Button-1>", lambda _e: self._set_cline_mode("Act", send_key=True))
-        self.verify_plan_cloud_btn = tk.Button(
-            left_ctrl, text="Verify Plan (Cloud)", command=self._verify_plan_with_cloud,
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, padx=8, pady=0,
+        self._verify_plan_wrap, self.verify_plan_cloud_btn = _make_uniform_console_btn(
+            left_ctrl,
+            "Verify Plan",
+            self._verify_plan_with_cloud,
+            "Send the latest Plan-mode outline to the best available Cloud LLM (or largest available LAN LLM) for verification before approving Act mode.",
+            state="disabled",
         )
-        self.verify_plan_cloud_btn.pack(side="left", padx=(10, 0))
-        self._bind_hover(
-            self.verify_plan_cloud_btn,
-            "Send the Local LLM's latest Plan-mode outline (secret-redacted, low-token) to your online Cloud LLM for a second opinion before approving Act mode.",
-        )
+        self._verify_plan_wrap.pack(side="left", anchor="center", padx=(10, 0))
         self.mode_var.trace_add("write", lambda *_a: self._on_mode_var_changed())
         self._sync_cline_mode_labels()
         self._sync_verify_plan_btn()
@@ -1630,7 +1630,7 @@ class DevSysAdminHubApp(tk.Tk):
         self.console_top_panel = ttk.Frame(tab)
         self.wp_bar = ttk.Frame(self.console_top_panel)
 
-        # Pane 0: Full-width collapsible Active Project header (full project details + LLMs/Tasks toggle)
+        # Pane 0: Full-width collapsible Active Project header (full project details; LLMs-only list below)
         self.ctx_box = ttk.Frame(self.console_paned, relief="groove", borderwidth=1)
         ctx_box = self.ctx_box
         ctx_hdr_bar = tk.Frame(ctx_box, bg=UI_HDR_BG, bd=1, relief="groove")
@@ -1649,10 +1649,9 @@ class DevSysAdminHubApp(tk.Tk):
         # Pack right-side header controls BEFORE expanding project details so buttons never clip
         ctx_hdr_r = tk.Frame(ctx_hdr_bar, bg=UI_HDR_BG)
         ctx_hdr_r.pack(side="right", padx=6, pady=1)
-        self._ctx_list_mode: str = "llms"
-        self._ctx_show_closed_tasks_var = tk.BooleanVar(value=False)
         self._active_task_record: dict | None = None
         self._active_task_started_at: str = ""
+        self._active_project_website_url: str = ""
         self.ctx_more_lbl = tk.Label(
             ctx_hdr_r, text="", bg=UI_HDR_BG, fg="#000000", font=("Segoe UI", 8, "bold"),
             padx=4, pady=1, anchor="e",
@@ -1661,56 +1660,63 @@ class DevSysAdminHubApp(tk.Tk):
         self.ctx_more_lbl.pack(side="left", padx=(0, 4))
         self.ctx_more_lbl.bind("<Button-1>", self._on_ctx_more_click)
         self._bind_hover(self.ctx_more_lbl, "More items are hidden below — scroll or click to view.")
-        self._ctx_show_closed_chk = tk.Checkbutton(
-            ctx_hdr_r, text="Show Closed", variable=self._ctx_show_closed_tasks_var,
-            command=self._refresh_context_strip,
-            bg=UI_HDR_BG, fg="#000000", activebackground=UI_HDR_BG, selectcolor="#ffffff",
-            font=("Segoe UI", 8), cursor="hand2", padx=4, pady=0,
-        )
-        self._bind_hover(self._ctx_show_closed_chk, "Include Closed / Completed tasks in the Tasks list.")
-        self._add_llm_btn = tk.Button(
-            ctx_hdr_r, text="+ Add LLM", command=self._add_console_llm_slot,
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000",
-            padx=8, pady=0,
-        )
-        self._add_llm_btn.pack(side="left", padx=(0, 6))
-        self._bind_hover(self._add_llm_btn, "Add a new LLM Server / Model (maximum 3 listed at one time).")
-        self._ctx_mode_llms_btn = tk.Button(
-            ctx_hdr_r, text="LLMs", command=lambda: self.set_context_list_mode("llms"),
-            font=("Segoe UI", 8, "bold"), relief="sunken", bd=1, cursor="hand2",
-            bg="#262626", fg="#ffffff", activebackground="#333333", activeforeground="#ffffff",
-            padx=8, pady=0,
-        )
-        self._ctx_mode_llms_btn.pack(side="left", padx=(0, 2))
-        self._bind_hover(self._ctx_mode_llms_btn, "Show configured LLM Servers & Models in this panel.")
-        self._ctx_mode_tasks_btn = tk.Button(
-            ctx_hdr_r, text="Tasks", command=lambda: self.set_context_list_mode("tasks"),
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000",
-            padx=8, pady=0,
-        )
-        self._ctx_mode_tasks_btn.pack(side="left", padx=(0, 6))
-        self._bind_hover(self._ctx_mode_tasks_btn, "Show active Project Tasks to load or resume each Task's own Cline session history.")
-        self._project_browse_btn = tk.Button(
-            ctx_hdr_r, text="Browse", command=self._browse_project_folder,
-            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
-            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000",
-            padx=8, pady=0,
-        )
-        self._project_browse_btn.pack(side="left")
-        self._bind_hover(self._project_browse_btn, "Browse or change the active Project root folder.")
-        self.ctx_ws_info_var = tk.StringVar(value="|  (No Project)  |  localhost (127.0.0.1)")
-        self.ctx_ws_info_lbl = tk.Label(
-            ctx_hdr_bar, textvariable=self.ctx_ws_info_var, bg=UI_HDR_BG, fg="#1f2937",
+
+        # Inline Active Project details bar: <Name> [<Type>] | <Folder> [Browse] | <Hostname (IP)> [| <URL> [Browse]] [| Task: ...]
+        self.ctx_info_bar = tk.Frame(ctx_hdr_bar, bg=UI_HDR_BG)
+        self.ctx_info_bar.pack(side="left", fill="x", expand=True)
+        self.ctx_proj_info_var = tk.StringVar(value="|  (No Project)")
+        self.ctx_proj_info_lbl = tk.Label(
+            self.ctx_info_bar, textvariable=self.ctx_proj_info_var, bg=UI_HDR_BG, fg="#1f2937",
             font=("Segoe UI", 9), anchor="w", padx=4, pady=2,
         )
-        self.ctx_ws_info_lbl.pack(side="left", fill="x", expand=True)
+        self.ctx_proj_info_lbl.pack(side="left")
+        self._project_browse_btn = tk.Button(
+            self.ctx_info_bar, text="Browse", command=self._browse_project_folder,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e6e6e6", fg="#000000", activebackground="#d6d6d6", activeforeground="#000000",
+            padx=6, pady=0,
+        )
+        self._project_browse_btn.pack(side="left", padx=(2, 4), pady=1)
+        self._bind_hover(self._project_browse_btn, "Browse or change the active Project root folder.")
+        self.ctx_host_info_var = tk.StringVar(value="|  localhost (127.0.0.1)")
+        self.ctx_host_info_lbl = tk.Label(
+            self.ctx_info_bar, textvariable=self.ctx_host_info_var, bg=UI_HDR_BG, fg="#1f2937",
+            font=("Segoe UI", 9), anchor="w", padx=2, pady=2,
+        )
+        self.ctx_host_info_lbl.pack(side="left")
+        self.ctx_url_sep_lbl = tk.Label(
+            self.ctx_info_bar, text="|", bg=UI_HDR_BG, fg="#1f2937",
+            font=("Segoe UI", 9), anchor="w", padx=4, pady=2,
+        )
+        self.ctx_url_var = tk.StringVar(value="")
+        self.ctx_url_lbl = tk.Label(
+            self.ctx_info_bar, textvariable=self.ctx_url_var, bg=UI_HDR_BG, fg="#1d4ed8",
+            font=("Segoe UI", 9, "underline"), anchor="w", padx=2, pady=2, cursor="hand2",
+        )
+        self.ctx_url_lbl.bind("<Button-1>", lambda _e: self._browse_project_website_url())
+        self._project_url_browse_btn = tk.Button(
+            self.ctx_info_bar, text="Browse", command=self._browse_project_website_url,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg="#e8f0fe", fg="#1d4ed8", activebackground="#dbeafe", activeforeground="#1e40af",
+            padx=6, pady=0,
+        )
+        self._bind_hover(self._project_url_browse_btn, "Open the active website URL in your default web browser.")
+        self.ctx_task_info_var = tk.StringVar(value="")
+        self.ctx_task_info_lbl = tk.Label(
+            self.ctx_info_bar, textvariable=self.ctx_task_info_var, bg=UI_HDR_BG, fg="#0c2d57",
+            font=("Segoe UI", 9, "bold"), anchor="w", padx=2, pady=2,
+        )
+        self.ctx_ws_info_var = tk.StringVar(value="|  (No Project)  |  localhost (127.0.0.1)")
+        self.ctx_ws_info_lbl = self.ctx_proj_info_lbl
         # Kept as internal StringVar for diagnostics/logging only (LLM list is rendered in the pane below, NOT duplicated in the header)
         self.ctx_active_llm_var = tk.StringVar(value="")
         self._bind_hover(
-            self.ctx_ws_info_lbl,
-            "Full Active Project details: Name, Project Type, Root Folder, active URL or Service:Port, and Active Task.",
+            self.ctx_proj_info_lbl,
+            "Active Project Name, Project Type, and Root Folder.",
+        )
+        self._bind_hover(
+            self.ctx_host_info_lbl,
+            "Active Workspace Hostname (IP) and running Services.",
         )
         self.led_chk_btn = None
         self._bind_hover(self.ctx_hdr, "Active Workspace status (Green=Ready | Amber=Warning | Red=Offline).")
@@ -1751,7 +1757,7 @@ class DevSysAdminHubApp(tk.Tk):
                 self._update_ctx_more_indicator(),
             ),
         )
-        # Compact bottom-right up/down collapse icon button inside Active Workspace (Item #2)
+        # Compact bottom-right '+ Add LLM' + up/down collapse icon button inside Active Workspace
         self.ctx_foot_bar = tk.Frame(ctx_body, bg=UI_BG)
         self.ctx_foot_bar.pack(fill="x", pady=(2, 0))
         self.toggle_panels_btn = tk.Button(
@@ -1762,6 +1768,14 @@ class DevSysAdminHubApp(tk.Tk):
         )
         self.toggle_panels_btn.pack(side="right")
         self._bind_hover(self.toggle_panels_btn, "Collapse the Active Workspace panel.")
+        self._add_llm_btn = tk.Button(
+            self.ctx_foot_bar, text="+ Add LLM", command=self._add_console_llm_slot,
+            font=("Segoe UI", 8, "bold"), relief="raised", bd=1, cursor="hand2",
+            bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, activeforeground=BTN_EN_FG,
+            padx=8, pady=0,
+        )
+        self._add_llm_btn.pack(side="right", padx=(0, 6))
+        self._bind_hover(self._add_llm_btn, "Add a new LLM Server / Model (maximum 3 listed at one time).")
 
         self._ctx_restore_btn = tk.Button(
             ctx_hdr_r, text="\u25bc", command=self._toggle_console_top_panels,
@@ -1790,10 +1804,11 @@ class DevSysAdminHubApp(tk.Tk):
         self.split_task_var = tk.StringVar(value="Task: (General Session)")
         self.split_task_lbl = tk.Label(
             self.split_ctrl_bar, textvariable=self.split_task_var, bg=UI_HDR_BG, fg="#475569",
-            font=("Segoe UI", 9, "bold"), anchor="w",
+            font=("Segoe UI", 9, "bold"), anchor="w", cursor="hand2",
         )
         self.split_task_lbl.pack(side="left", padx=(2, 10), pady=1)
-        self._bind_hover(self.split_task_lbl, "Active Task bound to the current Cline session (select a Task in Project Explorer or Active Project -> Tasks).")
+        self.split_task_lbl.bind("<Button-1>", lambda _e: self._open_task_in_right_pane())
+        self._bind_hover(self.split_task_lbl, "Active Task / Issue bound to the current Cline session — click to display/edit in the Right Pane.")
 
         # Right-side unified layout & right-pane controls (zero overlapping left/right arrows)
         self.split_close_btn = tk.Button(
@@ -1818,11 +1833,11 @@ class DevSysAdminHubApp(tk.Tk):
         self.split_ws_mode_cb = ttk.Combobox(
             self.split_ctrl_bar, textvariable=self.split_ws_mode_var, state="readonly", width=22,
             font=("Segoe UI", 9),
-            values=("Cline Only", "Project Folder", "PowerShell"),
+            values=("Cline Only", "Task / Issue", "Project Folder", "PowerShell"),
         )
         self.split_ws_mode_cb.pack(side="right", padx=(4, 4), pady=1)
         self.split_ws_mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_workspace_mode_changed())
-        self._bind_hover(self.split_ws_mode_cb, "Choose 'Cline Only' or select a Project/Workspace-appropriate Right Pane (Folder, CLI, or Open Interpreter).")
+        self._bind_hover(self.split_ws_mode_cb, "Choose 'Cline Only' or select a Right Pane view (Current Task / Issue, Folder, CLI, or Open Interpreter).")
         self.split_pane_lbl = tk.Label(
             self.split_ctrl_bar, text="Right Pane:", bg=UI_HDR_BG, fg="#1f2937",
             font=("Segoe UI", 9, "bold"), anchor="e",
@@ -1865,6 +1880,15 @@ class DevSysAdminHubApp(tk.Tk):
         )
         self.folder_pane = ecl.EmbeddedFolderPane(
             self.console_split,
+            on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
+            hover_binder=self._bind_hover,
+        )
+        self.task_pane = ecl.EmbeddedTaskPane(
+            self.console_split,
+            on_select_task=self._on_right_pane_select_task,
+            on_save_task=self._on_right_pane_save_task,
+            on_refresh=self._sync_task_pane_target,
+            on_open_explorer=self._open_task_in_project_explorer,
             on_status=lambda m: self.activity_var.set(m) if hasattr(self, "activity_var") else None,
             hover_binder=self._bind_hover,
         )
@@ -2009,14 +2033,14 @@ class DevSysAdminHubApp(tk.Tk):
             pass
 
     def _autosize_ctx_box(self, max_items: int = 8) -> int:
-        """Automatically size Active Project list panel height to match the number of displayed rows (1..3 LLMs or Tasks)."""
+        """Automatically size Active Project list panel height to match the number of displayed LLM rows (1..3)."""
         if not hasattr(self, "ctx_box") or not hasattr(self, "ctx_list_frame"):
             return 0
         self.ctx_list_frame.update_idletasks()
         hdr_w = getattr(self, "ctx_hdr_bar", self.ctx_hdr)
         hdr_w.update_idletasks()
         rows = self.ctx_list_frame.winfo_children()
-        eff_max = self.MAX_LISTED_LLMS if getattr(self, "_ctx_list_mode", "llms") == "llms" else max(1, int(max_items))
+        eff_max = self.MAX_LISTED_LLMS
         vis_n = min(len(rows), max(1, eff_max))
         if rows:
             row_h_sum = sum(max(r.winfo_reqheight(), self._px(24)) + 2 for r in rows[:vis_n])
@@ -2500,17 +2524,16 @@ class DevSysAdminHubApp(tk.Tk):
                 self.cline_mode_act_lbl.configure(fg=want_a[0], font=("Segoe UI", 9, want_a[1]))
         self._sync_verify_plan_btn()
 
+    def _find_plan_verification_slot(self) -> dict | None:
+        """Return best available online Cloud LLM slot, or largest online LAN LLM slot if no Cloud model is available."""
+        return pllm.select_plan_verification_slot(list(self._llm_slots or []), self._llm_slot_health_mode)
+
     def _find_online_cloud_slot(self) -> dict | None:
-        """Return the first enabled + online Cloud LLM slot (if any)."""
-        for s in sorted((self._llm_slots or []), key=lambda x: int(x.get("slot", 99))):
-            snum = int(s.get("slot") or 0)
-            is_cloud = (str(s.get("tier") or "") == "Cloud") or (str(s.get("provider") or "").strip().lower() == "gemini")
-            if is_cloud and s.get("enabled", 1) and (s.get("model") or "").strip() and self._llm_slot_health_mode(snum) == "online":
-                return s
-        return None
+        """Compatibility wrapper returning the selected plan verification slot."""
+        return self._find_plan_verification_slot()
 
     def _sync_verify_plan_btn(self) -> None:
-        """Enable 'Verify Plan (Cloud)' only in Plan mode when an online Cloud LLM is available."""
+        """Show 'Verify Plan (LLM *)' for best online Cloud (or largest online LAN) slot; disable if unavailable or not in Plan mode."""
         btn = getattr(self, "verify_plan_cloud_btn", None)
         if btn is None:
             return
@@ -2518,35 +2541,38 @@ class DevSysAdminHubApp(tk.Tk):
             if not btn.winfo_exists():
                 return
             is_plan = (self.mode_var.get().strip().lower() == "plan") if hasattr(self, "mode_var") else True
-            cloud_s = self._find_online_cloud_slot()
+            target_s = self._find_plan_verification_slot()
             busy = bool(getattr(self, "_verify_plan_busy", False))
+            cap = f"Verify Plan (LLM {int(target_s['slot'])})" if target_s is not None else "Verify Plan"
             if busy:
                 btn.configure(state="disabled", text="Verifying...", bg=BTN_DIS_BG, fg=BTN_DIS_FG, relief="flat", cursor="arrow")
-                self._hover_tips[btn] = "Waiting for Cloud LLM plan verification..."
-            elif is_plan and cloud_s is not None:
-                btn.configure(state="normal", text="Verify Plan (Cloud)", bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, relief="raised", cursor="hand2")
+                self._hover_tips[btn] = "Waiting for plan verification..."
+            elif is_plan and target_s is not None:
+                t_tier = str(target_s.get("tier") or "Cloud").strip()
+                t_mdl = str(target_s.get("model") or "").strip()
+                btn.configure(state="normal", text=cap, bg=BTN_EN_BG, fg=BTN_EN_FG, activebackground=BTN_EN_ACT, relief="raised", cursor="hand2")
                 self._hover_tips[btn] = (
-                    f"Ask Cloud LLM {cloud_s['slot']} ({cloud_s.get('model', '')}) to critically verify "
-                    "the Local LLM's latest Plan-mode outline (secret-redacted, low-token) before approving Act mode."
+                    f"Ask LLM {target_s['slot']} ({t_tier}: {t_mdl}) to critically verify "
+                    "the latest Plan-mode outline (secret-redacted, low-token) before approving Act mode."
                 )
             else:
                 reason_tip = (
-                    "Switch to Plan mode to verify a proposed outline with Cloud before actioning."
-                    if not is_plan else
-                    "Enable an online Cloud LLM (e.g. LLM 3 Gemini) to verify Local LLM plans."
+                    f"Switch to Plan mode to verify a proposed outline with LLM {target_s['slot']} before actioning."
+                    if (not is_plan and target_s is not None) else
+                    "Enable an online Cloud LLM or LAN-hosted LLM to verify plans."
                 )
-                btn.configure(state="disabled", text="Verify Plan (Cloud)", bg=BTN_DIS_BG, fg=BTN_DIS_FG, relief="flat", cursor="arrow")
+                btn.configure(state="disabled", text=cap, bg=BTN_DIS_BG, fg=BTN_DIS_FG, relief="flat", cursor="arrow")
                 self._hover_tips[btn] = reason_tip
         except tk.TclError:
             pass
 
     def _verify_plan_with_cloud(self) -> bool:
-        """Extract the Local LLM's latest Plan-mode outline and send a low-token verification request to Cloud LLM."""
+        """Extract the latest Plan-mode outline and send a low-token verification request to the best Cloud (or largest LAN) LLM."""
         if getattr(self, "_verify_plan_busy", False):
             return False
-        cloud_s = self._find_online_cloud_slot()
-        if cloud_s is None:
-            self.activity_var.set("No online Cloud LLM available — enable LLM 3 (Cloud) to verify plans.")
+        target_s = self._find_plan_verification_slot()
+        if target_s is None:
+            self.activity_var.set("No online Cloud or LAN LLM available — enable a Cloud or LAN LLM to verify plans.")
             return False
         wdir = (self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else "") or str(IDE_ROOT)
         turns: list[tuple[str, str]] = []
@@ -2559,40 +2585,43 @@ class DevSysAdminHubApp(tk.Tk):
             turns = []
         if not turns:
             turns = list(self._chat_turns or [])
-        user_req, plan_txt = bk.har.extract_latest_plan_outline(turns)
+        user_req, plan_txt = pllm.extract_latest_plan_outline(turns)
         if not plan_txt:
-            self.activity_var.set("No Local LLM plan/outline found in the active session yet — ask Cline to propose a plan first.")
+            self.activity_var.set("No plan/outline found in the active session yet — ask Cline to propose a plan first.")
             return False
         self._verify_plan_busy = True
         self._sync_verify_plan_btn()
-        self.activity_var.set(f"Verifying plan with Cloud LLM {cloud_s['slot']} ({cloud_s.get('model', '')})...")
+        t_tier = str(target_s.get("tier") or "Cloud").strip()
+        self.activity_var.set(f"Verifying plan with LLM {target_s['slot']} ({t_tier}: {target_s.get('model', '')})...")
         pname = getattr(self, "_project_name", "") or Path(wdir).name
         ptype = self.platform_var.get().strip() if hasattr(self, "platform_var") else ""
-        slot_snap = dict(cloud_s)
+        slot_snap = dict(target_s)
 
         def _worker() -> None:
-            res = bk.har.verify_plan_with_cloud_slot(
+            res = pllm.verify_plan_with_cloud_slot(
                 slot_snap, user_req, plan_txt,
                 project_name=pname, project_type=ptype, vault_path=self._vault_path,
             )
             self._q.put(("cloud_plan_review", res))
 
-        threading.Thread(target=_worker, daemon=True, name="cloud-plan-verify").start()
+        threading.Thread(target=_worker, daemon=True, name="plan-verify").start()
         return True
 
     def _show_cloud_plan_review_card(self, res: dict) -> None:
-        """Render the Cloud LLM's second-opinion plan critique inline inside the Console."""
+        """Render the second-opinion plan critique inline inside the Console."""
         self._verify_plan_busy = False
         self._sync_verify_plan_btn()
         if not isinstance(res, dict) or not res.get("ok"):
-            err = str((res or {}).get("error") or "Cloud plan verification failed.")
-            self.activity_var.set(f"Cloud Plan Verify: {err[:120]}")
+            err = str((res or {}).get("error") or "Plan verification failed.")
+            self.activity_var.set(f"Plan Verify: {err[:120]}")
             return
         verdict = str(res.get("verdict") or "REVISE").upper()
         critique = str(res.get("critique") or "").strip()
-        mdl = str(res.get("cloud_model") or "Cloud LLM")
+        snum = int(res.get("cloud_slot") or 0)
+        mdl = str(res.get("cloud_model") or "LLM")
         el_s = float(res.get("elapsed_ms") or 0) / 1000.0
-        self.activity_var.set(f"Cloud Plan Review complete ({verdict}, {mdl}, {el_s:.1f}s).")
+        lbl_src = f"LLM {snum}: {mdl}" if snum else mdl
+        self.activity_var.set(f"Plan Review complete ({verdict}, {lbl_src}, {el_s:.1f}s).")
         if self._start_hidden:
             return
         panel = tk.Frame(self._console_inline_host, bg=UI_BG, bd=1, relief="groove")
@@ -2600,7 +2629,7 @@ class DevSysAdminHubApp(tk.Tk):
         hdr.pack(fill="x")
         v_col = "#1e7a46" if verdict == "APPROVE" else ("#b91c1c" if verdict == "BLOCK" else "#b45309")
         tk.Label(
-            hdr, text=f"Cloud Plan Verification ({mdl}) — Verdict: {verdict}",
+            hdr, text=f"Plan Verification ({lbl_src}) — Verdict: {verdict}",
             bg=UI_HDR_BG, fg=v_col, font=("Segoe UI", 10, "bold"), anchor="w", padx=10, pady=4,
         ).pack(side="left", fill="x", expand=True)
         txt = tk.Text(panel, wrap="word", font=("Segoe UI", 9), bg="#ffffff", fg="#111827", padx=10, pady=8, relief="flat")
@@ -2718,7 +2747,10 @@ class DevSysAdminHubApp(tk.Tk):
     def _resolve_scoped_workspace_info(self) -> dict:
         """Resolve active Workspace + project-scoped services/URL cleanly (shared by header & capture summary)."""
         ptype = (self.platform_var.get().strip() if hasattr(self, "platform_var") else "") or "IT Services"
-        is_web_proj = ptype in ("WordPress & Websites", "PHP")
+        ptype_low = ptype.lower()
+        is_web_proj = ptype in ("WordPress & Websites", "PHP") or any(
+            k in ptype_low for k in ("website", "wordpress", "web app")
+        )
         ws: dict | None = None
         child_svcs: list[dict] = []
         pid = None
@@ -2820,25 +2852,59 @@ class DevSysAdminHubApp(tk.Tk):
         name = (sc.get("name") or f"LLM {slot_num}").strip()
         return f"LLM {slot_num}: {name} ({mdl})"
 
-    def _format_active_project_header_info(self) -> str:
-        """Format full Active Project caption: <Name> [<Type>] | <Root Folder> | <URL or Service:Port> [| Task: <Title>]."""
+    def _format_active_project_header_parts(self) -> dict[str, str]:
+        """Return structured Active Project header segments so Browse buttons sit inline next to Folder & Website URL."""
         pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
         pname = (getattr(self, "_project_name", "") or (Path(pdir).name if pdir else "") or "(No Project Selected)").strip()
         info = self._resolve_scoped_workspace_info()
-        parts = [f"{pname} [{info['ptype']}]"]
+        proj_seg = f"|  {pname} [{info['ptype']}]"
         if pdir:
-            parts.append(pdir if Path(pdir).is_dir() else f"{pdir} (Not Found)")
-        if info["is_web_proj"] and info["url"]:
-            parts.append(info["url"])
-        elif info["services"]:
-            parts.append(", ".join(info["services"][:3]))
-        elif info["ws"] and info["host_label"]:
-            parts.append(info["host_label"])
+            pdir_disp = pdir if Path(pdir).is_dir() else f"{pdir} (Not Found)"
+            proj_seg += f"  |  {pdir_disp}"
+
+        host_lbl = str(info.get("host_label") or "localhost (127.0.0.1)").strip()
+        svcs = list(info.get("services") or [])
+        url_val = str(info.get("url") or "").strip() if info.get("is_web_proj") else ""
+
+        host_parts: list[str] = [host_lbl] if host_lbl else []
+        if svcs and not url_val:
+            host_parts.append(", ".join(svcs[:3]))
+        host_seg = f"|  {'  |  '.join(host_parts)}" if host_parts else ""
+        url_seg = f"|  {url_val}" if url_val else ""
+
         act_t = getattr(self, "_active_task_record", None) or {}
         act_title = str(act_t.get("title") or "").strip()
-        if act_title:
-            parts.append(f"Task: {act_title}")
-        return "  |  ".join(parts)
+        task_seg = f"|  Task: {act_title}" if act_title else ""
+
+        full_parts = [p for p in (proj_seg, host_seg, url_seg, task_seg) if p]
+        return {
+            "proj_seg": proj_seg,
+            "host_seg": host_seg,
+            "url_val": url_val,
+            "url_seg": url_seg,
+            "task_seg": task_seg,
+            "full_text": "  ".join(full_parts),
+        }
+
+    def _format_active_project_header_info(self) -> str:
+        """Format full Active Project caption: <Name> [<Type>] | <Root Folder> | <Hostname (IP)> [| <URL or Services>] [| Task: <Title>]."""
+        full = self._format_active_project_header_parts()["full_text"]
+        return full[3:] if full.startswith("|  ") else full
+
+    def _browse_project_website_url(self) -> bool:
+        """Open the active website Project's URL in the system default web browser."""
+        url = str(getattr(self, "_active_project_website_url", "") or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            return False
+        try:
+            webbrowser.open(url)
+            if hasattr(self, "activity_var"):
+                self.activity_var.set(f"Opened website {url} in default browser.")
+            return True
+        except Exception as ex:
+            if hasattr(self, "activity_var"):
+                self.activity_var.set(f"Could not open website {url}: {ex}")
+            return False
 
     def _format_project_root_row(self) -> tuple[str, str, str]:
         """Return (led_color, row_text, tooltip) for the reinstated Project title & root folder row above the LLMs."""
@@ -2860,11 +2926,52 @@ class DevSysAdminHubApp(tk.Tk):
         )
 
     def _refresh_ctx_header_summary(self) -> None:
-        """Keep Active Project header updated in-place (Project Name [Type] + URL or Service:Port; LLMs shown below)."""
-        if hasattr(self, "ctx_ws_info_var"):
-            hdr_txt = f"|  {self._format_active_project_header_info()}"
-            if self.ctx_ws_info_var.get() != hdr_txt:
-                self.ctx_ws_info_var.set(hdr_txt)
+        """Keep Active Project inline header segments updated in-place with zero flicker."""
+        parts = self._format_active_project_header_parts()
+        if hasattr(self, "ctx_proj_info_var") and self.ctx_proj_info_var.get() != parts["proj_seg"]:
+            self.ctx_proj_info_var.set(parts["proj_seg"])
+        if hasattr(self, "ctx_host_info_var") and self.ctx_host_info_var.get() != parts["host_seg"]:
+            self.ctx_host_info_var.set(parts["host_seg"])
+        self._active_project_website_url = parts["url_val"]
+        if hasattr(self, "ctx_url_var") and self.ctx_url_var.get() != parts["url_val"]:
+            self.ctx_url_var.set(parts["url_val"])
+        if hasattr(self, "ctx_task_info_var") and self.ctx_task_info_var.get() != parts["task_seg"]:
+            self.ctx_task_info_var.set(parts["task_seg"])
+        try:
+            has_url = bool(parts["url_val"])
+            url_sep = getattr(self, "ctx_url_sep_lbl", None)
+            url_lbl = getattr(self, "ctx_url_lbl", None)
+            url_btn = getattr(self, "_project_url_browse_btn", None)
+            task_lbl = getattr(self, "ctx_task_info_lbl", None)
+            if url_sep is not None and url_sep.winfo_exists():
+                if has_url and not url_sep.winfo_manager():
+                    url_sep.pack(side="left", after=self.ctx_host_info_lbl)
+                elif (not has_url) and url_sep.winfo_manager():
+                    url_sep.pack_forget()
+            if url_lbl is not None and url_lbl.winfo_exists():
+                if has_url and not url_lbl.winfo_manager():
+                    url_lbl.pack(side="left", after=(url_sep if url_sep is not None else self.ctx_host_info_lbl))
+                elif (not has_url) and url_lbl.winfo_manager():
+                    url_lbl.pack_forget()
+                if has_url:
+                    self._bind_hover(url_lbl, f"Click to open {parts['url_val']} in your default web browser.")
+            if url_btn is not None and url_btn.winfo_exists():
+                if has_url and not url_btn.winfo_manager():
+                    url_btn.pack(side="left", padx=(2, 4), pady=1, after=url_lbl)
+                elif (not has_url) and url_btn.winfo_manager():
+                    url_btn.pack_forget()
+                if has_url:
+                    self._bind_hover(url_btn, f"Open {parts['url_val']} in your default web browser.")
+            if task_lbl is not None and task_lbl.winfo_exists():
+                has_task = bool(parts["task_seg"])
+                if has_task and not task_lbl.winfo_manager():
+                    task_lbl.pack(side="left")
+                elif (not has_task) and task_lbl.winfo_manager():
+                    task_lbl.pack_forget()
+        except tk.TclError:
+            pass
+        if hasattr(self, "ctx_ws_info_var") and self.ctx_ws_info_var.get() != parts["full_text"]:
+            self.ctx_ws_info_var.set(parts["full_text"])
         if hasattr(self, "ctx_active_llm_var"):
             llm_s = self._format_active_llm_summary()
             if self.ctx_active_llm_var.get() != llm_s:
@@ -3354,7 +3461,7 @@ class DevSysAdminHubApp(tk.Tk):
 
     def _get_available_right_pane_modes(self) -> list[str]:
         """Build strictly Project-Type-, Workspace-, and installed-tooling-aware Right Pane options."""
-        modes: list[str] = ["Cline Only"]
+        modes: list[str] = ["Cline Only", "Task / Issue"]
         info = self._resolve_scoped_workspace_info()
         ws = info.get("ws") or {}
         host = str(ws.get("host") or "127.0.0.1").strip()
@@ -3393,6 +3500,121 @@ class DevSysAdminHubApp(tk.Tk):
 
     def _is_folder_right_pane_mode(self, mode: str) -> bool:
         return mode in ("Project Folder", "Task Folder")
+
+    def _is_task_right_pane_mode(self, mode: str) -> bool:
+        return mode == "Task / Issue"
+
+    def _sync_task_pane_target(self) -> bool:
+        if not hasattr(self, "task_pane"):
+            return False
+        tasks = self._list_active_project_tasks(include_closed=True)
+        act_t = getattr(self, "_active_task_record", None)
+        self.task_pane.load_tasks(tasks, active_task=(act_t if isinstance(act_t, dict) else None))
+        return True
+
+    def _open_task_in_right_pane(self) -> str:
+        """Display the current Task / Issue inline editor in the Cline UI Right Pane."""
+        if hasattr(self, "split_ws_mode_var"):
+            self.split_ws_mode_var.set("Task / Issue")
+        cur_layout = getattr(self, "_console_split_mode", "cline_only")
+        target = "workspace_only" if cur_layout == "workspace_only" else "split"
+        return self.set_console_split_mode(target, launch_workspace=False)
+
+    def _on_right_pane_select_task(self, task_rec: dict) -> None:
+        """Activate a Task / Issue selected inside the Right Pane dropdown and load its Cline session."""
+        self.activate_task_in_cline(task_rec, confirm_if_busy=True)
+        self._sync_task_pane_target()
+
+    def _on_right_pane_save_task(self, payload: dict) -> tuple[bool, str, dict | None]:
+        """Persist inline edits made in the Right Pane Task / Issue form to SQLite and disk."""
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            return False, "Title is required.", None
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else str(IDE_ROOT)
+        ptype = self.platform_var.get().strip() if hasattr(self, "platform_var") else "IT Services"
+        tdir_s = str(payload.get("task_dir") or "").strip()
+        tdir = Path(tdir_s) if tdir_s else (Path(pdir) / "Tasks" / re.sub(r'[<>:"/\\|?*]+', "_", title)[:80])
+        tdir.mkdir(parents=True, exist_ok=True)
+        item_type = str(payload.get("item_type") or "Task").strip() or "Task"
+        priority = str(payload.get("priority") or "Medium").strip() or "Medium"
+        status = str(payload.get("status") or "Open").strip() or "Open"
+        desc = str(payload.get("description") or "").strip()
+        comments = str(payload.get("comments") or "").strip()
+
+        disk_json = tdir / "task.json"
+        brief: dict[str, Any] = {}
+        if disk_json.is_file():
+            try:
+                loaded = json.loads(disk_json.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, dict):
+                    brief = loaded
+            except Exception:
+                brief = {}
+        brief.update({
+            "title": title, "item_type": item_type, "priority": priority,
+            "status": status, "description": desc, "comments": comments, "check_test": comments,
+        })
+        with contextlib.suppress(OSError):
+            disk_json.write_text(json.dumps(brief, indent=2, ensure_ascii=False), encoding="utf-8")
+        task_md = tdir / "task.md"
+        if not task_md.is_file():
+            md_lines = [f"# {item_type}: {title}", f"- **Status:** {status}", f"- **Priority:** {priority}"]
+            if desc:
+                md_lines.extend(["", "## Details / Description", desc])
+            if comments:
+                md_lines.extend(["", "## How to Check / Test", comments])
+            with contextlib.suppress(OSError):
+                task_md.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+        saved_rec = bk.upsert_task_db(
+            pdir, str(tdir), title, ptype,
+            description=desc, status=status, comments=comments,
+            parent_task_id=payload.get("parent_task_id"),
+            item_type=item_type, priority=priority,
+            schedule_type=str(payload.get("schedule_type") or "one_off"),
+            schedule_cadence=str(payload.get("schedule_cadence") or ""),
+            schedule_time=str(payload.get("schedule_time") or ""),
+            app_area=str(payload.get("app_area") or ""),
+            ui_element=str(payload.get("ui_element") or ""),
+            db_path=self._db_path,
+        )
+        merged = dict(payload)
+        if isinstance(saved_rec, dict):
+            merged.update(saved_rec)
+        merged["task_dir"] = str(tdir)
+        self._active_task_record = dict(merged)
+        if hasattr(self, "console_task_var"):
+            self.console_task_var.set(title)
+        self._refresh_ctx_header_summary()
+        self._sync_task_pane_target()
+        return True, f"Saved {item_type} '{title}'.", merged
+
+    def _open_task_in_project_explorer(self, task_rec: dict | None = None) -> None:
+        """Open Project Explorer and select the specified (or active) Task / Issue node."""
+        form = self.show_console_setup_form()
+        rec = task_rec or getattr(self, "_active_task_record", None) or {}
+        if not isinstance(rec, dict) or not rec:
+            return
+        tid = rec.get("id")
+        tdir = str(rec.get("task_dir") or "").strip().lower()
+        title = str(rec.get("title") or "").strip().lower()
+        target_iid = ""
+        for iid, meta in (getattr(form, "_node_meta", None) or {}).items():
+            if meta.get("kind") != "task":
+                continue
+            m_uid = str(meta.get("task_uid") or "")
+            if tid is not None and m_uid == f"dbtask_{tid}":
+                target_iid = iid
+                break
+            m_rec = next((t for t in getattr(form, "_tasks", []) if t.get("uid") == m_uid), None)
+            if m_rec is not None:
+                if tdir and str(m_rec.get("task_dir") or "").strip().lower() == tdir:
+                    target_iid = iid
+                    break
+                if title and str(m_rec.get("title") or "").strip().lower() == title:
+                    target_iid = iid
+        if target_iid:
+            form.select_node(target_iid)
 
     def _sync_folder_pane_target(self, mode: str) -> bool:
         if not hasattr(self, "folder_pane"):
@@ -3506,11 +3728,11 @@ class DevSysAdminHubApp(tk.Tk):
                 short_t = (t_title[:46] + "\u2026") if len(t_title) > 47 else t_title
                 t_disp = f"Task: {short_t}" + (f" [{t_type}]" if t_type and t_type.lower() != "task" else "")
                 t_fg = "#0c2d57"
-                t_tip = f"Active Task: {t_title}" + (f" ({t_type})" if t_type else "")
+                t_tip = f"Active {t_type or 'Task'}: {t_title} — click to display/edit in the Right Pane."
             else:
                 t_disp = "Task: (General Session)"
                 t_fg = "#475569"
-                t_tip = "No specific Task selected (general Cline session). Pick a Task in Active Project -> Tasks or Project Explorer."
+                t_tip = "No specific Task / Issue selected (general Cline session). Click to pick or edit one in the Right Pane."
             if self.split_task_var.get() != t_disp:
                 self.split_task_var.set(t_disp)
             if hasattr(self, "split_task_lbl") and self.split_task_lbl.winfo_exists():
@@ -3539,6 +3761,9 @@ class DevSysAdminHubApp(tk.Tk):
                 return
         elif self._is_folder_right_pane_mode(cur_sel):
             self._sync_folder_pane_target(cur_sel)
+        elif self._is_task_right_pane_mode(cur_sel):
+            if hasattr(self, "task_pane") and not self.task_pane.is_dirty():
+                self._sync_task_pane_target()
 
         is_rdp_ok = (not bk.hrem.is_localhost(host)) and ("network" not in os_t.lower())
         try:
@@ -3593,7 +3818,10 @@ class DevSysAdminHubApp(tk.Tk):
         if m in ("cline_only", "split"):
             self.console_split.add(self.cline_embed, minsize=0, stretch="always")
         if m in ("split", "workspace_only"):
-            if self._is_folder_right_pane_mode(cur_sel):
+            if self._is_task_right_pane_mode(cur_sel):
+                self._sync_task_pane_target()
+                self.console_split.add(self.task_pane, minsize=0, stretch="always")
+            elif self._is_folder_right_pane_mode(cur_sel):
                 self._sync_folder_pane_target(cur_sel)
                 self.console_split.add(self.folder_pane, minsize=0, stretch="always")
             else:
@@ -5297,19 +5525,15 @@ class DevSysAdminHubApp(tk.Tk):
         return None
 
     def _sync_add_llm_button(self) -> None:
-        """Show/enable '+ Add LLM' in LLMs mode when fewer than 3 LLMs are listed; disable at 3; hide in Tasks mode."""
+        """Enable '+ Add LLM' when fewer than 3 LLMs are listed and disable at the maximum of 3."""
         btn = getattr(self, "_add_llm_btn", None)
         if btn is None:
             return
         try:
             if not btn.winfo_exists():
                 return
-            if getattr(self, "_ctx_list_mode", "llms") != "llms":
-                if btn.winfo_manager():
-                    btn.pack_forget()
-                return
             if not btn.winfo_manager():
-                btn.pack(side="left", padx=(0, 6), before=self._ctx_mode_llms_btn)
+                btn.pack(side="right", padx=(0, 6))
             can_add = self._next_available_llm_slot() is not None
             if can_add:
                 btn.configure(
@@ -8203,37 +8427,6 @@ class DevSysAdminHubApp(tk.Tk):
             self.activity_var.set(f"Chat UI connected to LLM {snum} ({mdl}).")
         return True
 
-    def set_context_list_mode(self, mode: str) -> None:
-        """Toggle Active Project list pane between 'llms' (LLM Servers/Models) and 'tasks' (Project Tasks)."""
-        m = "tasks" if str(mode or "").strip().lower() == "tasks" else "llms"
-        self._ctx_list_mode = m
-        try:
-            if hasattr(self, "_ctx_mode_llms_btn") and self._ctx_mode_llms_btn.winfo_exists():
-                is_l = (m == "llms")
-                self._ctx_mode_llms_btn.configure(
-                    bg=("#262626" if is_l else "#e6e6e6"),
-                    fg=("#ffffff" if is_l else "#000000"),
-                    relief=("sunken" if is_l else "raised"),
-                )
-            if hasattr(self, "_ctx_mode_tasks_btn") and self._ctx_mode_tasks_btn.winfo_exists():
-                is_t = (m == "tasks")
-                self._ctx_mode_tasks_btn.configure(
-                    bg=("#262626" if is_t else "#e6e6e6"),
-                    fg=("#ffffff" if is_t else "#000000"),
-                    relief=("sunken" if is_t else "raised"),
-                )
-            if hasattr(self, "_ctx_show_closed_chk") and self._ctx_show_closed_chk.winfo_exists():
-                if m == "tasks":
-                    if not self._ctx_show_closed_chk.winfo_manager():
-                        self._ctx_show_closed_chk.pack(side="left", padx=(0, 6), before=self._ctx_mode_llms_btn)
-                elif self._ctx_show_closed_chk.winfo_manager():
-                    self._ctx_show_closed_chk.pack_forget()
-        except tk.TclError:
-            pass
-        self._sync_add_llm_button()
-        self._ctx_structure_sig = None
-        self._refresh_context_strip()
-
     def _list_active_project_tasks(self, *, include_closed: bool = False) -> list[dict]:
         """Return active Project's visible tasks from SQLite, excluding Hidden/soft-deleted tasks & their subtasks."""
         pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
@@ -8412,95 +8605,6 @@ class DevSysAdminHubApp(tk.Tk):
             self.help_var.set(msg)
         return {"ok": True, "task_dir": tdir, "title": title, "session_id": sid, "loaded": loaded}
 
-    def _render_context_tasks_strip(self, p_col: str) -> None:
-        """Render the active Project's Tasks list inside ctx_list_frame (with optional Closed tasks)."""
-        show_closed = bool(self._ctx_show_closed_tasks_var.get()) if hasattr(self, "_ctx_show_closed_tasks_var") else False
-        tasks = self._list_active_project_tasks(include_closed=show_closed)
-        act_dir = str((getattr(self, "_active_task_record", None) or {}).get("task_dir") or "").strip().lower()
-        t_entries: list[tuple[dict, dict]] = [
-            (t, bk.get_task_cline_session_info(str(t.get("task_dir") or ""))) for t in tasks
-        ]
-        sig = (
-            "tasks", show_closed, act_dir,
-            tuple(
-                (int(t.get("id") or 0), str(t.get("title") or ""), str(t.get("status") or ""),
-                 str(t.get("item_type") or ""), str(si.get("session_id") or ""), int(si.get("message_count") or 0))
-                for t, si in t_entries
-            ),
-        )
-        self._led_states["local"] = p_col
-        if sig == self._ctx_structure_sig and self._led_rows:
-            self._refresh_ctx_header_summary()
-            self._update_send_state(set_activity=False)
-            return
-        self._ctx_structure_sig = sig
-        self._ctx_row_rebuilds = getattr(self, "_ctx_row_rebuilds", 0) + 1
-        for old_w in self._folder_row_widgets + self._ctx_hover_widgets:
-            self._hover_tips.pop(old_w, None)
-        self._folder_row_widgets.clear()
-        self._ctx_hover_widgets.clear()
-        self._task_buttons.clear()
-        self._llm_in_use_badges.clear()
-        self._console_llm_toggle_btns.clear()
-        for w in self.ctx_list_frame.winfo_children():
-            w.destroy()
-        self._led_rows.clear()
-        self._led_states.clear()
-        self._led_states["local"] = p_col
-        self._console_task_load_btns: dict[str, tk.Button] = {}
-        if not t_entries:
-            empty_msg = (
-                "No tasks recorded for this project yet — click 'New Task' or add one in Project Explorer."
-                if show_closed
-                else "No open tasks for this project — click 'New Task' or tick 'Show Closed'."
-            )
-            self._add_led_row("tasks_empty", "gray", empty_msg, tip=empty_msg)
-        else:
-            for t, si in t_entries:
-                tid = str(t.get("id") or t.get("task_dir") or t.get("title"))
-                tdir_s = str(t.get("task_dir") or "").strip()
-                is_active = bool(act_dir) and tdir_s.lower() == act_dir
-                st = str(t.get("status") or "Open").strip()
-                if st == "Blocked":
-                    st = "Failed"
-                itype = str(t.get("item_type") or "Task").strip()
-                stype = str(t.get("schedule_type") or "one_off").strip().lower()
-                scad = str(t.get("schedule_cadence") or "").strip()
-                title = str(t.get("title") or Path(tdir_s).name or "Task").strip()
-                dot_col = (
-                    "blue" if st in ("Closed", "Completed")
-                    else ("red" if st == "Failed" else ("green" if (is_active or st in ("In Progress", "Scheduled")) else "amber"))
-                )
-                has_sess = bool(si.get("has_session") or str(t.get("cline_session_id") or "").strip())
-                sess_txt = (
-                    f"Session: {si['message_count']} msg(s)"
-                    if (has_sess and int(si.get("message_count") or 0) > 0)
-                    else ("Saved Session" if has_sess else "New Session")
-                )
-                act_mark = "  <== Active Task" if is_active else ""
-                sched_badge = f"Scheduled · {scad or 'Recurring'}" if stype == "scheduled" else itype
-                row_txt = f"[{sched_badge}] {title}  |  {st}  |  {sess_txt}{act_mark}"
-                tip_txt = f"{itype}: {title} ({st}) — {sess_txt}. Folder: {tdir_s}"
-                btn_cap = "Active" if is_active else ("Resume" if has_sess else "Load")
-                btns = self._add_led_row(
-                    f"task_{tid}", dot_col, row_txt,
-                    actions=[(btn_cap, lambda rec=dict(t): self.activate_task_in_cline(rec), f"{btn_cap} '{title}' and its own Cline session in Console.")],
-                    tip=tip_txt,
-                )
-                if btns:
-                    self._console_task_load_btns[tid] = btns[0]
-                    if is_active:
-                        btns[0].configure(state="disabled", bg="#f4f4f4", fg="#888888", relief="flat", cursor="arrow")
-                if f"task_{tid}" in self._led_rows:
-                    self._style_llm_row_label(self._led_rows[f"task_{tid}"][2], is_active)
-        self._console_target_btns: dict[int, tuple[tk.Button, ...]] = {}
-        self._sync_add_llm_button()
-        self._refresh_ctx_header_summary()
-        self._update_send_state(set_activity=False)
-        self._sync_console_toolbar_visibility()
-        self._autosize_ctx_box(max_items=8)
-        self.after_idle(self._update_ctx_more_indicator)
-
     def _update_context_strip_in_place(self, listed_llms: list[dict]) -> None:
         """Update Active LLM rows & full Active Project header summary in place with zero widget destruction (zero flicker)."""
         p_col, _p_txt, _p_tip = self._format_project_root_row()
@@ -8537,9 +8641,6 @@ class DevSysAdminHubApp(tk.Tk):
             return
         self._sync_active_skills_and_targets(sync_workspace=False)
         p_col, _p_txt, _p_tip = self._format_project_root_row()
-        if getattr(self, "_ctx_list_mode", "llms") == "tasks":
-            self._render_context_tasks_strip(p_col)
-            return
         listed_llms = self._get_listed_llm_slots()
         show_llm_remove = len(listed_llms) > 1
         sig = ("llms", tuple(int(s["slot"]) for s in listed_llms), show_llm_remove)

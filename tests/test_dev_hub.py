@@ -1981,18 +1981,63 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert "[Offline]" in app.llm_choice_var.get(), app.llm_choice_var.get()
             app.set_selected_llm_slots(None)
             assert app._llm_auto_var.get() is True and app.llm_choice_var.get() == "Auto Select"
-            # Verify Plan (Cloud) button enables ONLY in Plan mode when Cloud slot is online
-            app._llm_slot_states[3] = ("green", "Ready")
-            app.mode_var.set("Plan")
-            app._sync_verify_plan_btn()
-            assert str(app.verify_plan_cloud_btn.cget("state")) == "normal"
-            app.mode_var.set("Act")
-            app._sync_verify_plan_btn()
-            assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled"
-            app.mode_var.set("Plan")
-            app._llm_slot_states[3] = ("red", "Offline")
-            app._sync_verify_plan_btn()
-            assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled"
+            # Verify Plan (LLM *) button: exact same uniform size as New Project/Open Project, picks best online Cloud first,
+            # falls back to largest online LAN model, and disables cleanly when neither Cloud nor LAN is available (or in Act mode)
+            assert int(app._verify_plan_wrap.cget("width")) == int(app._new_project_wrap.cget("width"))
+            assert int(app._verify_plan_wrap.cget("height")) == int(app._new_project_wrap.cget("height"))
+            orig_vp_slots = list(app._llm_slots)
+            try:
+                app._llm_slots = [
+                    {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:11438/v1", "model": "Qwen4-35B-A3B", "enabled": 1},
+                    {"slot": 2, "name": "LAN Small", "tier": "LAN", "provider": "openai", "base_url": "http://192.168.0.16:11434/v1", "model": "qwen3-14b:q4_K_M", "enabled": 1},
+                    {"slot": 3, "name": "Cloud Gemini", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-4-neon", "enabled": 1},
+                ]
+                app._llm_slot_states = {1: ("green", "Ready"), 2: ("green", "Ready"), 3: ("green", "Ready")}
+                app.mode_var.set("Plan")
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "normal"
+                assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan (LLM 3)", app.verify_plan_cloud_btn.cget("text")
+                # In Act mode, disabled while keeping the resolved LLM caption
+                app.mode_var.set("Act")
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled"
+                # When Cloud is offline, falls back to largest online LAN model
+                app.mode_var.set("Plan")
+                app._llm_slot_states[3] = ("red", "Offline")
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "normal"
+                assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan (LLM 2)", app.verify_plan_cloud_btn.cget("text")
+                # With two online LAN models (14B vs 70B), picks the largest LAN model (70B)
+                app._llm_slots = [
+                    {"slot": 1, "name": "LAN 14B", "tier": "LAN", "provider": "openai", "base_url": "http://192.168.0.15:11434/v1", "model": "qwen3-14b:q8_0", "enabled": 1},
+                    {"slot": 2, "name": "LAN 70B", "tier": "LAN", "provider": "openai", "base_url": "http://192.168.0.16:11434/v1", "model": "llama3.3-70b:q4_K_M", "enabled": 1},
+                    {"slot": 3, "name": "Cloud", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-2.5-flash", "enabled": 1},
+                ]
+                app._llm_slot_states = {1: ("green", "Ready"), 2: ("green", "Ready"), 3: ("red", "Offline")}
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "normal"
+                assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan (LLM 2)", app.verify_plan_cloud_btn.cget("text")
+                # With two online Cloud models (flash vs pro), picks the best Cloud model (pro)
+                app._llm_slots = [
+                    {"slot": 1, "name": "Cloud Flash", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-2.5-flash", "enabled": 1},
+                    {"slot": 2, "name": "Cloud Pro", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-2.5-pro", "enabled": 1},
+                ]
+                app._llm_slot_states = {1: ("green", "Ready"), 2: ("green", "Ready")}
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "normal"
+                assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan (LLM 2)", app.verify_plan_cloud_btn.cget("text")
+                # When ONLY Local LLM is online (no Cloud, no LAN), button MUST disable cleanly
+                app._llm_slots = [
+                    {"slot": 1, "name": "LocalLLM", "tier": "Local", "provider": "openai", "base_url": "http://127.0.0.1:11438/v1", "model": "Qwen4-35B-A3B", "enabled": 1},
+                    {"slot": 2, "name": "LAN", "tier": "LAN", "provider": "openai", "base_url": "http://192.168.0.16:11434/v1", "model": "qwen3-32b", "enabled": 1},
+                    {"slot": 3, "name": "Cloud", "tier": "Cloud", "provider": "gemini", "base_url": "", "model": "gemini-4-neon", "enabled": 1},
+                ]
+                app._llm_slot_states = {1: ("green", "Ready"), 2: ("red", "Offline"), 3: ("red", "Offline")}
+                app._sync_verify_plan_btn()
+                assert str(app.verify_plan_cloud_btn.cget("state")) == "disabled"
+                assert str(app.verify_plan_cloud_btn.cget("text")) == "Verify Plan", app.verify_plan_cloud_btn.cget("text")
+            finally:
+                app._llm_slots = orig_vp_slots
             # Zero-restart live hot-switch: switching LLMs while Auto-Router is active MUST NOT restart Embedded Cline
             restarts: list[bool] = []
             orig_sh, orig_rtr_f, orig_ce_start = app._start_hidden, app._cline_started_with_router, app.cline_embed.start
@@ -2243,11 +2288,22 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         app._refresh_context_strip()
     led_keys = list(app._led_rows.keys())
     assert "local" not in led_keys, f"'Project:' item must NOT be listed in ctx_list_frame: {led_keys}"
+    # LLMs/Tasks toggle withdrawn: panel lists LLMs only; LLMs, Tasks, Show Closed & right-side Browse removed
+    assert not hasattr(app, "_ctx_mode_llms_btn"), "LLMs toggle button must be removed"
+    assert not hasattr(app, "_ctx_mode_tasks_btn"), "Tasks toggle button must be removed"
+    assert not hasattr(app, "_ctx_show_closed_chk"), "Show Closed checkbox must be removed"
+    assert not hasattr(app, "set_context_list_mode"), "set_context_list_mode must be withdrawn"
+    # Browse button moved inline next to Project Folder text and BEFORE the '|' Hostname splitter
     assert getattr(app, "_project_browse_btn", None) is not None and str(app._project_browse_btn.cget("text")) == "Browse"
-    assert app._project_browse_btn.master == app.ctx_hdr_r, "Browse button must live in the Active Project header bar"
-    assert hasattr(app, "_ctx_mode_llms_btn") and hasattr(app, "_ctx_mode_tasks_btn") and hasattr(app, "_ctx_show_closed_chk")
-    assert hasattr(app, "_add_llm_btn") and app._add_llm_btn.master == app.ctx_hdr_r and str(app._add_llm_btn.cget("text")) == "+ Add LLM"
-    assert not app._ctx_show_closed_chk.winfo_manager(), "Show Closed checkbox must stay hidden in LLMs mode"
+    assert app._project_browse_btn.master == app.ctx_info_bar, "Browse button must live inline in ctx_info_bar (not ctx_hdr_r)"
+    info_pack = list(app.ctx_info_bar.pack_slaves())
+    assert info_pack.index(app.ctx_proj_info_lbl) + 1 == info_pack.index(app._project_browse_btn)
+    assert info_pack.index(app._project_browse_btn) + 1 == info_pack.index(app.ctx_host_info_lbl)
+    assert app.ctx_host_info_var.get().lstrip().startswith("|"), app.ctx_host_info_var.get()
+    assert hasattr(app, "_add_llm_btn") and app._add_llm_btn.master == app.ctx_foot_bar and str(app._add_llm_btn.cget("text")) == "+ Add LLM"
+    foot_pack = list(app.ctx_foot_bar.pack_slaves())
+    assert foot_pack.index(app.toggle_panels_btn) == 0 and foot_pack.index(app._add_llm_btn) == 1, foot_pack
+    assert str(app.toggle_panels_btn.pack_info().get("side")) == "right" and str(app._add_llm_btn.pack_info().get("side")) == "right"
     assert hasattr(app, "ctx_ws_info_var") and "Active LLM" not in app.ctx_ws_info_var.get()
 
     # Verify '+ Add LLM' button, strict max-3 limit, and automatic vertical height sizing for 1, 2, and 3 displayed LLMs
@@ -2311,12 +2367,7 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         h_2b = int(app._saved_top_heights[1])
         c_2b = int(app.ctx_canvas.cget("height"))
         assert h_2b == h_2 and c_2b == c_2 and h_2b < h_3, (h_2b, h_2, h_3, c_2b, c_2)
-
-        # Switching to Tasks mode hides '+ Add LLM'; switching back to LLMs mode restores it
-        app.set_context_list_mode("tasks")
-        assert not app._add_llm_btn.winfo_manager(), "+ Add LLM must hide in Tasks mode"
-        app.set_context_list_mode("llms")
-        assert bool(app._add_llm_btn.winfo_manager()), "+ Add LLM must reappear in LLMs mode"
+        assert bool(app._add_llm_btn.winfo_manager()), "+ Add LLM must stay visible in LLMs-only Active Project panel"
 
         # Verify GitHub auto-update UI badge, notification banner, Skip persistence & Update Dialog
         import workspace as _hupd_ui
@@ -2388,7 +2439,7 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         orig_rlp = app.cline_embed._root_logs_dir_provider
         app.cline_embed._root_logs_dir_provider = lambda: root_logs_tmp
         try:
-            # Non-WordPress Python project: full Project details in Active Project header (Name [Type] | Folder | Service:Port; NO WordPress/LLM!)
+            # Non-WordPress Python project: full Project details in Active Project header (Name [Type] | Folder [Browse] | Hostname (IP) | Service:Port; NO WordPress/URL/LLM!)
             app._active_task_record = None
             app._project_name = "PyProj"
             app.platform_var.set("Python")
@@ -2397,14 +2448,15 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             py_hdr = app.ctx_ws_info_var.get()
             assert "PyProj [Python]" in py_hdr and str(pydir) in py_hdr and "FastAPI:8000" in py_hdr, py_hdr
             assert "WordPress" not in py_hdr and "http://localhost/" not in py_hdr and "LLM" not in py_hdr, py_hdr
+            assert not app.ctx_url_lbl.winfo_manager() and not app._project_url_browse_btn.winfo_manager(), "Website URL & Browse button must stay hidden on non-website projects"
 
-            # Verify LLMs <-> Tasks toggle, optional Show Closed filter & per-Task Cline Session save/hydrate/resume!
+            # Verify hidden-task exclusion in _list_active_project_tasks & per-Task Cline Session save/hydrate/resume + Right Pane Task/Issue inline editor!
             t_a_dir, t_b_dir, t_c_dir = pydir / "Tasks" / "TaskAlpha", pydir / "Tasks" / "TaskBeta", pydir / "Tasks" / "TaskClosed"
             t_h1_dir, t_h2_dir, t_hsub_dir = pydir / "Tasks" / "TaskHiddenDB", pydir / "Tasks" / "TaskHiddenKV", pydir / "Tasks" / "TaskHiddenChild"
             for td_i in (t_a_dir, t_b_dir, t_c_dir, t_h1_dir, t_h2_dir, t_hsub_dir):
                 td_i.mkdir(parents=True, exist_ok=True)
-            t_alpha = bk.upsert_task_db(str(pydir), str(t_a_dir), "TaskAlpha", "Python", status="Open", db_path=app._db_path)
-            t_beta = bk.upsert_task_db(str(pydir), str(t_b_dir), "TaskBeta", "Python", status="In Progress", db_path=app._db_path)
+            t_alpha = bk.upsert_task_db(str(pydir), str(t_a_dir), "TaskAlpha", "Python", status="Open", description="Initial alpha details", db_path=app._db_path)
+            t_beta = bk.upsert_task_db(str(pydir), str(t_b_dir), "TaskBeta", "Python", item_type="Issue", status="In Progress", description="Beta issue details", db_path=app._db_path)
             bk.upsert_task_db(str(pydir), str(t_c_dir), "TaskClosed", "Python", status="Closed", db_path=app._db_path)
             t_hid_db = bk.upsert_task_db(str(pydir), str(t_h1_dir), "TaskHiddenDB", "Python", status="Open", db_path=app._db_path)
             bk.soft_delete_entity("task", int(t_hid_db["id"]), db_path=app._db_path)
@@ -2413,21 +2465,14 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             orig_hid_kv = bk.get_app_kv("project_setup_hidden_items", "[]", db_path=app._db_path)
             bk.set_app_kv("project_setup_hidden_items", json.dumps([{"kind": "task", "db_id": int(t_hid_kv["id"]), "label": "TaskHiddenKV"}]), db_path=app._db_path)
             try:
-                app.set_context_list_mode("tasks")
-                assert app._ctx_show_closed_chk.winfo_manager(), "Show Closed checkbox must appear in Tasks mode"
-                open_txts = [lbl.cget("text") for _cv, _ov, lbl in app._led_rows.values()]
-                assert any("TaskAlpha" in x for x in open_txts) and any("TaskBeta" in x for x in open_txts), open_txts
-                assert not any("TaskClosed" in x for x in open_txts), open_txts
+                open_titles = [str(t.get("title") or "") for t in app._list_active_project_tasks(include_closed=False)]
+                assert "TaskAlpha" in open_titles and "TaskBeta" in open_titles and "TaskClosed" not in open_titles, open_titles
+                all_titles = [str(t.get("title") or "") for t in app._list_active_project_tasks(include_closed=True)]
+                assert "TaskClosed" in all_titles, all_titles
                 for h_nm in ("TaskHiddenDB", "TaskHiddenKV", "TaskHiddenChild"):
-                    assert not any(h_nm in x for x in open_txts), f"Hidden task {h_nm} leaked into Active Project: {open_txts}"
-                app._ctx_show_closed_tasks_var.set(True)
-                app._refresh_context_strip()
-                all_txts = [lbl.cget("text") for _cv, _ov, lbl in app._led_rows.values()]
-                assert any("TaskClosed" in x for x in all_txts)
-                for h_nm in ("TaskHiddenDB", "TaskHiddenKV", "TaskHiddenChild"):
-                    assert not any(h_nm in x for x in all_txts), f"Hidden task {h_nm} leaked even with Show Closed: {all_txts}"
-                app._ctx_show_closed_tasks_var.set(False)
-                app._refresh_context_strip()
+                    assert h_nm not in all_titles, f"Hidden task {h_nm} leaked into active project tasks: {all_titles}"
+                # Active Project panel must remain strictly LLMs-only (never rendering task rows)
+                assert all(not k.startswith("task_") for k in app._led_rows.keys()), list(app._led_rows.keys())
             finally:
                 bk.set_app_kv("project_setup_hidden_items", orig_hid_kv, db_path=app._db_path)
 
@@ -2476,17 +2521,43 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             gh_chk = Path(wtd) / "gh_sess_chk"
             sync_s = bk.sync_workspace_to_github_folder(pydir, gh_chk, app_root=IDE_ROOT)
             assert sync_s["ok"] and not (gh_chk / "Tasks" / "TaskAlpha" / "cline_session").exists()
+            # Verify Cline UI Right Pane 'Task / Issue' inline editor loads active Task/Issue, edits & persists cleanly
+            assert app._open_task_in_right_pane() == "split"
+            assert app.split_ws_mode_var.get() == "Task / Issue" and str(app.task_pane) in [str(p) for p in app.console_split.panes()]
+            assert app.task_pane.title_var.get() == "TaskAlpha"
+            app.task_pane.priority_var.set("High")
+            app.task_pane.status_var.set("In Progress")
+            app.task_pane.desc_txt.delete("1.0", "end")
+            app.task_pane.desc_txt.insert("1.0", "Updated inline from Right Pane")
+            app.task_pane.check_txt.delete("1.0", "end")
+            app.task_pane.check_txt.insert("1.0", "Run pytest to verify")
+            assert app.task_pane.save_current() is True
+            saved_tj = json.loads((t_a_dir / "task.json").read_text(encoding="utf-8"))
+            assert saved_tj["priority"] == "High" and saved_tj["status"] == "In Progress" and "Updated inline" in saved_tj["description"], saved_tj
+            db_t_after = next((t for t in app._list_active_project_tasks(include_closed=True) if t.get("title") == "TaskAlpha"), None)
+            assert db_t_after is not None and db_t_after.get("priority") == "High" and db_t_after.get("status") == "In Progress", db_t_after
+            assert app.task_pane.toggle_closed() is True and app.task_pane.status_var.get() == "Closed"
+            app.set_console_split_mode("cline_only", launch_workspace=False)
             app._active_task_record = None
-            app.set_context_list_mode("llms")
-            assert not app._ctx_show_closed_chk.winfo_manager()
 
-            # WordPress & Websites project: shows Project Name [WordPress & Websites] | Folder | URL (NO LLM!)
+            # WordPress & Websites project: shows Project Name [WordPress & Websites] | Folder [Browse] | Hostname (IP) | URL [Browse] (NO LLM!)
             app._project_name = "WebProj"
             app.platform_var.set("WordPress & Websites")
             app.topic_dir_var.set(str(wpdir))
             app._refresh_ctx_header_summary()
             wp_hdr = app.ctx_ws_info_var.get()
-            assert "WebProj [WordPress & Websites]" in wp_hdr and str(wpdir) in wp_hdr and "https://site.local" in wp_hdr and "LLM" not in wp_hdr, wp_hdr
+            assert "WebProj [WordPress & Websites]" in wp_hdr and str(wpdir) in wp_hdr and "192.168.0.50:443" in wp_hdr and "https://site.local" in wp_hdr and "LLM" not in wp_hdr, wp_hdr
+            assert "192.168.0.50:443" in app.ctx_host_info_var.get() and app.ctx_url_var.get() == "https://site.local"
+            assert bool(app.ctx_url_lbl.winfo_manager()) and bool(app._project_url_browse_btn.winfo_manager())
+            wp_slaves = list(app.ctx_info_bar.pack_slaves())
+            assert wp_slaves.index(app.ctx_host_info_lbl) < wp_slaves.index(app.ctx_url_lbl) < wp_slaves.index(app._project_url_browse_btn)
+            opened_urls: list[str] = []
+            orig_wb_open = hub.webbrowser.open
+            hub.webbrowser.open = lambda u, *_a, **_kw: (opened_urls.append(str(u)), True)[1]
+            try:
+                assert app._browse_project_website_url() is True and opened_urls == ["https://site.local"], opened_urls
+            finally:
+                hub.webbrowser.open = orig_wb_open
             ws_sum = app._format_active_workspace_summary()
             assert "192.168.0.50:443" in ws_sum and "WordPress" in ws_sum and "https://site.local" in ws_sum, ws_sum
             fake_sk = "sk-live-" + "secret9999999999999"
@@ -2513,7 +2584,6 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert "REQUEST PAYLOAD DIAGNOSTIC" in ltxt and fake_gem not in ltxt
         finally:
             app._active_task_record = None
-            app.set_context_list_mode("llms")
             app.cline_embed._root_logs_dir_provider = orig_rlp
             app._project_name = orig_pn_t11
             app.platform_var.set(orig_pf_t11)
@@ -2570,7 +2640,7 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
         app._refresh_split_bar_state()
     assert app.cline_embed._min_autoscale_width >= 420 and app.workspace_embed._min_autoscale_width >= 380
     avail_py = app._get_available_right_pane_modes()
-    assert avail_py[0] == "Cline Only" and "Project Folder" in avail_py and "PowerShell" in avail_py, avail_py
+    assert avail_py[0] == "Cline Only" and "Task / Issue" in avail_py and "Project Folder" in avail_py and "PowerShell" in avail_py, avail_py
     assert "XAMPP Shell" not in avail_py, f"XAMPP Shell must not appear on non-WordPress project: {avail_py}"
     app.split_ws_mode_var.set("Project Folder")
     app._on_workspace_mode_changed()
