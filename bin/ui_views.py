@@ -7,6 +7,7 @@ from __future__ import annotations
 # Chat UI Helpers (absorbed from hub_chat_ui.py)
 # ===========================================================================
 
+import contextlib
 import queue
 import re
 import threading
@@ -5809,6 +5810,7 @@ class SharedConsoleSetupForm(tk.Frame):
         on_add_subproject: Callable[[], None] | None = None,
         on_open_subproject: Callable[[str], None] | None = None,
         on_build_standalone_exe: Callable[[dict[str, Any]], None] | None = None,
+        on_persist_connection: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> None:
         super().__init__(parent, bg=UI_BG, bd=1, relief="groove")
         self._app = app
@@ -5836,6 +5838,7 @@ class SharedConsoleSetupForm(tk.Frame):
         self._on_add_subproject = on_add_subproject
         self._on_open_subproject = on_open_subproject
         self._on_build_standalone_exe = on_build_standalone_exe
+        self._on_persist_connection = on_persist_connection
         self._last_sent_export: dict[str, Any] | None = None
         self.enhancements_panel = None
 
@@ -5870,7 +5873,7 @@ class SharedConsoleSetupForm(tk.Frame):
         ws_init = dict(st.get("workspace") or {})
         self._services: list[dict[str, Any]] = hpb.normalize_service_entries(ws_init.get("services") or [])
         raw_conns = ws_init.get("connections")
-        if raw_conns is not None and len(raw_conns) > 0:
+        if raw_conns is not None:
             self._connections: list[dict[str, Any]] = hpb.normalize_connection_entries(raw_conns)
         else:
             self._connections = hpb.default_connections_for_workspace(
@@ -7038,6 +7041,21 @@ class SharedConsoleSetupForm(tk.Frame):
         except tk.TclError:
             pass
 
+    def _can_remove_selected_node(self) -> bool:
+        """Allow UI 'Remove' strictly for Closed or Completed Tasks/Issues — never Workspaces, Connections, Services, Folders, Projects, or active Tasks."""
+        meta = self._node_meta.get(self._selected_node_id) or {}
+        if not meta or meta.get("hidden"):
+            return False
+        if str(meta.get("kind") or "") != "task":
+            return False
+        task_uid = str(meta.get("task_uid") or "").strip()
+        if not task_uid:
+            return False
+        t_rec = next((t for t in self._tasks if str(t.get("uid") or "") == task_uid), None)
+        if not isinstance(t_rec, dict):
+            return False
+        return str(t_rec.get("status") or "").strip().lower() in ("closed", "completed")
+
     def _sync_tree_toolbar(self) -> None:
         meta = self._node_meta.get(self._selected_node_id) or {}
         is_hidden = bool(meta.get("hidden"))
@@ -7060,7 +7078,7 @@ class SharedConsoleSetupForm(tk.Frame):
         if is_hidden and has_sel:
             self._set_tree_btn(self.tree_remove_btn, text="Restore", state="normal")
             self._set_tree_btn(self.tree_perm_del_btn, text="Delete Forever", state="normal")
-        elif has_sel and kind in ("project", "workspace", "task", "service", "folder"):
+        elif has_sel and self._can_remove_selected_node():
             self._set_tree_btn(self.tree_remove_btn, text="Remove", state="normal")
             self._set_tree_btn(self.tree_perm_del_btn, text="Delete Forever", state="disabled")
         else:
@@ -7087,22 +7105,21 @@ class SharedConsoleSetupForm(tk.Frame):
         self.refresh_hierarchy_tree(select_id=self._selected_node_id)
 
     def _remove_selected_child(self, *, confirm: bool = True) -> bool:
-        """Soft-delete (hide) ANY selected branch or leaf with a confirmation warning, or restore a selected hidden item."""
+        """Soft-delete (hide) a selected Closed/Completed Task or Issue with confirmation, or restore a selected hidden item."""
         meta = self._node_meta.get(self._selected_node_id) or {}
         if not meta:
             return False
         if meta.get("hidden"):
             return self._restore_selected_hidden()
-        kind = str(meta.get("kind") or "")
-        if kind not in ("project", "workspace", "task", "service", "folder"):
+        if not self._can_remove_selected_node():
             return False
-        label = str(meta.get("label") or kind)
-        is_branch = kind in ("project", "workspace", "task")
+        task_uid = str(meta.get("task_uid") or "")
+        item_type = str(meta.get("item_type") or "Task")
+        label = str(meta.get("label") or item_type)
         if confirm and not getattr(self._app, "_start_hidden", False):
-            branch_note = "\nAll child items under this branch will also be hidden." if is_branch else ""
             ans = messagebox.askyesno(
                 "Confirm Remove",
-                f"Do you really want to remove {kind.title()} '{label}'?{branch_note}\n\n"
+                f"Do you really want to remove {item_type} '{label}'?\n\n"
                 "Removed items are hidden (not permanently deleted) and can be recovered later via 'Show Removed'.",
                 parent=self._app,
             )
@@ -7111,88 +7128,25 @@ class SharedConsoleSetupForm(tk.Frame):
 
         now_iso = _dt.datetime.now().isoformat(timespec="seconds")
         parent = str(meta.get("parent") or "project")
-        if kind in ("project", "workspace", "task"):
-            task_uid = str(meta.get("task_uid") or "")
-            if kind == "task" and task_uid:
-                for t_item in self._tasks:
-                    if t_item.get("uid") == task_uid:
-                        t_item["hidden"] = True
-                        break
-                rec = {
-                    "kind": "task", "parent": parent, "task_uid": task_uid,
-                    "db_id": meta.get("db_id"), "enh_id": meta.get("enh_id"),
-                    "item_type": meta.get("item_type", "Task"),
-                    "label": label, "card": "task",
-                    "hidden_at": now_iso, "title": label,
-                }
-                self._hidden_items = [x for x in self._hidden_items if x.get("task_uid") != task_uid]
-                self._hidden_items.append(rec)
-            else:
-                self._hidden_branches.add(kind)
-                rec = {
-                    "kind": kind, "parent": ("" if kind == "project" else "project"),
-                    "label": label, "card": kind, "hidden_at": now_iso,
-                    "folder": self.pd_v.get().strip() if kind == "project" else "",
-                    "host": self.wh_v.get().strip() if kind == "workspace" else "",
-                    "title": self.tt_v.get().strip() if kind == "task" else "",
-                }
-                self._hidden_items = [x for x in self._hidden_items if not (x.get("kind") == kind and not x.get("task_uid"))]
-                self._hidden_items.append(rec)
-            if callable(self._on_soft_delete):
-                try:
-                    self._on_soft_delete(kind, rec)
-                except Exception:
-                    pass
-            next_sel = "project" if kind != "project" and "project" not in self._hidden_branches else "llm"
-            self.refresh_hierarchy_tree(select_id=next_sel)
-            return True
-
-        idx = int(meta.get("index", -1))
-        if kind == "connection" and 0 <= idx < len(self._connections):
-            conn_copy = dict(self._connections[idx])
-            self._remove_connection(idx)
-            rec = {"kind": "connection", "parent": "workspace", "label": label, "connection": conn_copy, "card": "workspace", "hidden_at": now_iso}
-            self._hidden_items.append(rec)
-            if callable(self._on_soft_delete):
-                try:
-                    self._on_soft_delete("connection", rec)
-                except Exception:
-                    pass
-            self.refresh_hierarchy_tree(select_id="workspace")
-            return True
-
-        if kind == "service" and 0 <= idx < len(self._services):
-            svc_copy = dict(self._services[idx])
-            self._remove_service(idx)
-            rec = {"kind": "service", "parent": "workspace", "label": label, "service": svc_copy, "card": "workspace", "hidden_at": now_iso}
-            self._hidden_items.append(rec)
-            if callable(self._on_soft_delete):
-                try:
-                    self._on_soft_delete("service", rec)
-                except Exception:
-                    pass
-            self.refresh_hierarchy_tree(select_id="workspace")
-            return True
-
-        if kind == "folder":
-            var_map = {"workspace": self.wf_v, "project": self.pf_extra_v, "task": self.tf_v}
-            v = var_map.get(parent)
-            if v is not None:
-                cur = self._split_folders(v.get())
-                if 0 <= idx < len(cur):
-                    removed_path = cur.pop(idx)
-                    v.set("; ".join(cur))
-                    self._mark_dirty(parent)
-                    rec = {"kind": "folder", "parent": parent, "label": label, "path": removed_path, "card": parent, "hidden_at": now_iso}
-                    self._hidden_items.append(rec)
-                    if callable(self._on_soft_delete):
-                        try:
-                            self._on_soft_delete("folder", rec)
-                        except Exception:
-                            pass
-                    self.refresh_hierarchy_tree(select_id=parent)
-                    return True
-        return False
+        for t_item in self._tasks:
+            if t_item.get("uid") == task_uid:
+                t_item["hidden"] = True
+                break
+        rec = {
+            "kind": "task", "parent": parent, "task_uid": task_uid,
+            "db_id": meta.get("db_id"), "enh_id": meta.get("enh_id"),
+            "item_type": item_type,
+            "label": label, "card": "task",
+            "hidden_at": now_iso, "title": label,
+        }
+        self._hidden_items = [x for x in self._hidden_items if x.get("task_uid") != task_uid]
+        self._hidden_items.append(rec)
+        if callable(self._on_soft_delete):
+            with contextlib.suppress(Exception):
+                self._on_soft_delete("task", rec)
+        next_sel = "project" if "project" not in self._hidden_branches else "llm"
+        self.refresh_hierarchy_tree(select_id=next_sel)
+        return True
 
     def _restore_selected_hidden(self) -> bool:
         """Recover the currently selected hidden branch or leaf back into the Project Hierarchy tree."""
@@ -8654,10 +8608,14 @@ class SharedConsoleSetupForm(tk.Frame):
         oi_info = self.detect_workspace_open_interpreter(refresh=False)
         installed = bool(oi_info.get("installed"))
         if installed and (not self._is_remote_workspace()) and not any("open interpreter" in str(c.get("name") or "").lower() for c in self._connections):
-            self._connections.append({
+            oi_entry = {
                 "name": "Open Interpreter (Local)", "protocol": "open-interpreter", "port": 0,
                 "description": str(oi_info.get("summary") or "Already installed locally"),
-            })
+            }
+            self._connections.append(oi_entry)
+            if callable(self._on_persist_connection):
+                with contextlib.suppress(Exception):
+                    self._on_persist_connection(dict(oi_entry))
             self._sync_ws_add_btn_states()
         try:
             if installed:
@@ -8756,16 +8714,12 @@ class SharedConsoleSetupForm(tk.Frame):
         key = (entry["name"].lower(), int(entry["port"]))
         if not any((c["name"].lower(), int(c.get("port") or 0)) == key for c in self._connections):
             self._connections.append(entry)
+            if callable(self._on_persist_connection):
+                with contextlib.suppress(Exception):
+                    self._on_persist_connection(dict(entry))
         self._render_connections_list()
         self._mark_dirty("workspace")
         self.refresh_hierarchy_tree(select_id="workspace")
-
-    def _remove_connection(self, idx: int) -> None:
-        if 0 <= idx < len(self._connections):
-            self._connections.pop(idx)
-            self._render_connections_list()
-            self._mark_dirty("workspace")
-            self.refresh_hierarchy_tree(select_id="workspace")
 
     def _render_connections_list(self) -> None:
         if not hasattr(self, "_conn_list_frame") or not self._conn_list_frame.winfo_exists():
@@ -8777,13 +8731,12 @@ class SharedConsoleSetupForm(tk.Frame):
             self.refresh_deployed_capabilities("workspace")
             self._sync_ws_add_btn_states()
             return
-        for idx, conn in enumerate(self._connections):
+        for conn in self._connections:
             row = ttk.Frame(self._conn_list_frame)
             row.pack(fill="x", pady=1)
             desc = str(conn.get("description") or "").strip()
             lbl = hpb.format_connection_entry(conn) + (f" — {desc}" if desc else "")
             ttk.Label(row, text=f"• {lbl}", font=("Segoe UI", 8)).pack(side="left", fill="x", expand=True)
-            ttk.Button(row, text="Remove", command=lambda i=idx: self._remove_connection(i), width=8).pack(side="right")
         self.refresh_deployed_capabilities("workspace")
         self._sync_ws_add_btn_states()
         if not self._loading:
@@ -9148,13 +9101,6 @@ class SharedConsoleSetupForm(tk.Frame):
         self._mark_dirty("workspace")
         self.refresh_hierarchy_tree(select_id="workspace")
 
-    def _remove_service(self, idx: int) -> None:
-        if 0 <= idx < len(self._services):
-            self._services.pop(idx)
-            self._render_services_list()
-            self._mark_dirty("workspace")
-            self.refresh_hierarchy_tree(select_id="workspace")
-
     def _render_services_list(self) -> None:
         for ch in self._svc_list_frame.winfo_children():
             ch.destroy()
@@ -9163,11 +9109,10 @@ class SharedConsoleSetupForm(tk.Frame):
             self.refresh_deployed_capabilities("workspace")
             self._sync_ws_add_btn_states()
             return
-        for idx, svc in enumerate(self._services):
+        for svc in self._services:
             row = ttk.Frame(self._svc_list_frame)
             row.pack(fill="x", pady=1)
             ttk.Label(row, text=f"• {hpb.format_service_entry(svc)}", font=("Segoe UI", 8)).pack(side="left", fill="x", expand=True)
-            ttk.Button(row, text="Remove", command=lambda i=idx: self._remove_service(i), width=8).pack(side="right")
         self._sync_ws_add_btn_states()
         if not self._loading:
             self._sync_panel_locks()

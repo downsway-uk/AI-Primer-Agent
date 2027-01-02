@@ -2668,8 +2668,11 @@ class DevSysAdminHubApp(tk.Tk):
                     title = str(matched.get("title") or "").strip()
                     if hasattr(self, "console_task_var"):
                         self.console_task_var.set(title)
-                    if tdir:
-                        loaded = bk.load_task_cline_session(tdir, target_cwd=pdir, data_dir=data_dir)
+                    if tdir or matched.get("id") is not None:
+                        loaded = bk.load_task_cline_session(
+                            tdir, task_id=matched.get("id"), target_cwd=pdir, data_dir=data_dir,
+                            db_path=(db_path if db_path is not None else self._db_path),
+                        )
                         sid = str(loaded.get("session_id") or matched.get("cline_session_id") or "").strip()
                         if sid:
                             self._conv_id = sid
@@ -4104,29 +4107,66 @@ class DevSysAdminHubApp(tk.Tk):
         prov = str(s1.get("provider") or "openai")
         s_num = int(s1.get("slot") or 1)
         api_k = bk.get_llm_slot_api_key(s_num, prov, vault_path=self._vault_path, server_name=str(s1.get("name") or "")) or ""
-        comps = [t for t in bk.list_targets_db(db_path=self._db_path) if str(t.get("target_type") or "") == "computer"]
-        c0 = comps[0] if comps else {}
+        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
+        pname = Path(pdir).name if (pdir and Path(pdir).is_dir()) else ""
+        ptype = self.platform_var.get().strip() if hasattr(self, "platform_var") else "IT Services"
+        is_web_proj = ptype in ("WordPress & Websites", "PHP") or any(k in ptype.lower() for k in ("website", "wordpress", "web app"))
+        active_proj_db_id: int | None = None
+        if pdir:
+            with contextlib.suppress(Exception):
+                p_res_pre = str(Path(pdir).resolve()).lower()
+                for pr_pre in bk.query_projects_db(db_path=self._db_path):
+                    if str(Path(str(pr_pre.get("folder_path") or "")).resolve()).lower() == p_res_pre:
+                        active_proj_db_id = int(pr_pre["id"])
+                        break
+        all_targets = bk.list_targets_db(db_path=self._db_path)
+        comps = [t for t in all_targets if str(t.get("target_type") or "") == "computer"]
+        c0 = next((w for w in comps if active_proj_db_id is not None and w.get("project_id") == active_proj_db_id), None)
+        if c0 is None:
+            c0 = next((w for w in comps if w.get("is_default")), comps[0] if comps else {})
         c0_conns, c0_svcs, c0_flds = [], [], []
         if c0.get("id"):
-            try:
-                c0_meta = json.loads(str(c0.get("metadata_json") or "{}"))
-                if isinstance(c0_meta, dict) and isinstance(c0_meta.get("connections"), list):
-                    c0_conns.extend(hpb.normalize_connection_entries(c0_meta.get("connections")))
-            except Exception:
-                pass
             for ch in bk.list_targets_db(parent_target_id=int(c0["id"]), db_path=self._db_path):
                 ch_tt = str(ch.get("target_type") or "").lower()
+                ch_pid = ch.get("project_id")
+                if active_proj_db_id is not None and ch_pid is not None and int(ch_pid) != int(active_proj_db_id):
+                    continue
                 if ch_tt == "folder":
                     if ch.get("uri_or_path"):
                         c0_flds.append(str(ch["uri_or_path"]))
                 elif ch_tt == "connection":
-                    c0_conns.append({"name": str(ch.get("name") or ch.get("service_app") or ""), "protocol": str(ch.get("protocol") or "local"), "port": int(ch.get("port") or 0)})
+                    c0_conns.append({
+                        "db_id": int(ch["id"]),
+                        "name": str(ch.get("name") or ch.get("service_app") or ""),
+                        "protocol": str(ch.get("protocol") or "local"),
+                        "port": int(ch.get("port") or 0),
+                    })
                 else:
+                    if ch_pid is None and (not is_web_proj):
+                        svc_low = str(ch.get("service_app") or ch.get("name") or "").lower()
+                        if "wordpress" in svc_low or ch_tt == "url":
+                            continue
                     c0_svcs.append({"name": str(ch.get("service_app") or ch.get("name") or ""), "description": str(ch.get("name") or ""), "port": int(ch.get("port") or 0)})
             c0_conns = hpb.normalize_connection_entries(c0_conns)
-        pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
-        pname = Path(pdir).name if (pdir and Path(pdir).is_dir()) else ""
-        ptype = self.platform_var.get().strip() if hasattr(self, "platform_var") else "IT Services"
+        # Load Project-attached folders from SQLite workspaces (target_type='folder', parent_workspace_id IS NULL, project_id=active_proj_db_id)
+        db_proj_flds: list[str] = []
+        db_task_flds: dict[int, list[str]] = {}
+        for t_row in all_targets:
+            if str(t_row.get("target_type") or "").lower() != "folder" or t_row.get("parent_workspace_id") is not None:
+                continue
+            fpath_r = str(t_row.get("uri_or_path") or "").strip()
+            if not fpath_r:
+                continue
+            t_meta: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                parsed_m = json.loads(str(t_row.get("metadata_json") or "{}"))
+                if isinstance(parsed_m, dict):
+                    t_meta = parsed_m
+            if t_meta.get("task_id") is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    db_task_flds.setdefault(int(t_meta["task_id"]), []).append(fpath_r)
+            elif active_proj_db_id is not None and t_row.get("project_id") == active_proj_db_id:
+                db_proj_flds.append(fpath_r)
         ttitle = ""
         if hasattr(self, "console_task_var"):
             tv = self.console_task_var.get().strip()
@@ -4206,7 +4246,7 @@ class DevSysAdminHubApp(tk.Tk):
                                 "parent_task_id": p_tid,
                                 "workspace_id": t.get("workspace_id"),
                                 "task_dir": tdir_s,
-                                "folders": saved_folders,
+                                "folders": list(dict.fromkeys(list(db_task_flds.get(int(t["id"]), [])) + saved_folders)),
                                 "fields": saved_fields,
                                 "hidden": False,
                             })
@@ -4314,6 +4354,17 @@ class DevSysAdminHubApp(tk.Tk):
         c0_os = str(c0.get("os_type") or bk.detect_host_os_label())
         if c0_os.strip().lower() == "windows" and not hpb.is_remote_workspace_host(str(c0.get("host") or ""), str(c0.get("protocol") or "local")):
             c0_os = bk.detect_host_os_label()
+        merged_proj_flds: list[str] = []
+        seen_pf: set[str] = set()
+        for f_cand in list(db_proj_flds) + list(getattr(self, "_extra_folders", []) or []):
+            fc = str(f_cand or "").strip()
+            fk = fc.lower().rstrip("\\/")
+            if fc and fk not in seen_pf:
+                seen_pf.add(fk)
+                merged_proj_flds.append(fc)
+                if active_proj_db_id is not None and fc not in db_proj_flds:
+                    with contextlib.suppress(Exception):
+                        bk.upsert_child_folder_db(None, fc, project_id=active_proj_db_id, db_path=self._db_path)
         return {
             "llm": {"provider": prov, "base_url": str(s1.get("base_url") or "http://127.0.0.1:11438/v1"), "model": str(s1.get("model") or ""), "api_key": api_k},
             "workspace": {
@@ -4328,7 +4379,7 @@ class DevSysAdminHubApp(tk.Tk):
                 "scope_description": active_scope,
                 "is_standalone_app": active_standalone,
                 "preferred_ide": active_ide,
-                "extra_folders": list(getattr(self, "_extra_folders", []) or []),
+                "extra_folders": merged_proj_flds,
                 "github_repo_url": active_gh_url,
                 "github_local_dir": active_gh_dir,
                 "fields": {},
@@ -4354,30 +4405,70 @@ class DevSysAdminHubApp(tk.Tk):
 
     def _pro_verify_workspace_cb(self, ws_data: dict) -> tuple[bool, str]:
         norm_conns = hpb.normalize_connection_entries(ws_data.get("connections") or [])
+        norm_svcs = hpb.normalize_service_entries(ws_data.get("services") or [])
+        norm_flds = [str(f).strip() for f in (ws_data.get("folders") or []) if str(f).strip()]
         comp = bk.upsert_target_db(
             "computer", ws_data["name"], host=ws_data["host"],
             port=int(ws_data.get("port") or 0) or None, protocol=ws_data.get("protocol") or "local",
             os_type=ws_data.get("os_type") or bk.detect_host_os_label(),
             uri_or_path=ws_data.get("url") or "",
-            metadata={"connections": norm_conns},
+            metadata={},
             db_path=self._db_path,
         )
         cid = int(comp["id"])
+        active_conn_keys: set[tuple[str, int]] = set()
         for conn in norm_conns:
+            cport = int(conn.get("port") or 0)
+            active_conn_keys.add((str(conn["name"]).strip().lower(), cport))
             bk.upsert_child_service_db(
                 cid, conn["name"], target_type="connection", service_app=conn["name"],
-                port=int(conn.get("port") or 0) or None, protocol=conn.get("protocol") or "local",
+                port=(cport or None), protocol=conn.get("protocol") or "local",
                 db_path=self._db_path,
             )
-        for svc in hpb.normalize_service_entries(ws_data.get("services") or []):
+        active_svc_keys: set[tuple[str, int]] = set()
+        for svc in norm_svcs:
+            sport = int(svc.get("port") or 0)
+            active_svc_keys.add((str(svc["name"]).strip().lower(), sport))
             bk.upsert_child_service_db(
                 cid, svc.get("description") or svc["name"], service_app=svc["name"],
-                port=int(svc.get("port") or 0) or None, protocol="tcp", db_path=self._db_path,
+                port=(sport or None), protocol="tcp", db_path=self._db_path,
             )
-        for fld in (ws_data.get("folders") or []):
-            bk.upsert_child_folder_db(cid, str(fld), db_path=self._db_path)
+        active_fld_keys: set[str] = set()
+        for fld in norm_flds:
+            active_fld_keys.add(fld.lower().rstrip("\\/"))
+            bk.upsert_child_folder_db(cid, fld, db_path=self._db_path)
+        # Reconcile removed child connection/folder rows so DB stays the single source of truth
+        for ch in bk.list_targets_db(parent_target_id=cid, db_path=self._db_path):
+            ch_tt = str(ch.get("target_type") or "").lower()
+            if ch_tt == "connection":
+                ck = (str(ch.get("name") or ch.get("service_app") or "").strip().lower(), int(ch.get("port") or 0))
+                if ck not in active_conn_keys:
+                    bk.soft_delete_entity("connection", int(ch["id"]), db_path=self._db_path)
+            elif ch_tt == "folder":
+                fk = str(ch.get("uri_or_path") or "").strip().lower().rstrip("\\/")
+                if fk and fk not in active_fld_keys:
+                    bk.soft_delete_entity("folder", int(ch["id"]), db_path=self._db_path)
         self._refresh_context_strip()
         return True, f"Verified & Saved Workspace '{ws_data['name']}' to Hub DB"
+
+    def _on_setup_persist_connection(self, conn_entry: dict) -> dict | None:
+        """Immediately persist an added/auto-detected Workspace Connection into SQLite workspaces(target_type='connection')."""
+        cname = str(conn_entry.get("name") or conn_entry.get("service_app") or "").strip()
+        if not cname:
+            return None
+        pid = self._active_project_db_id()
+        comps = [t for t in bk.list_targets_db(db_path=self._db_path) if str(t.get("target_type") or "") == "computer"]
+        c0 = next((w for w in comps if pid is not None and w.get("project_id") == pid), None)
+        if c0 is None:
+            c0 = next((w for w in comps if w.get("is_default")), comps[0] if comps else None)
+        if not c0 or not c0.get("id"):
+            return None
+        cport = int(conn_entry.get("port") or 0) or None
+        proto = str(conn_entry.get("protocol") or "local").strip().lower() or "local"
+        return bk.upsert_child_service_db(
+            int(c0["id"]), cname, target_type="connection", service_app=cname,
+            port=cport, protocol=proto, db_path=self._db_path,
+        )
 
     def _pro_verify_project_cb(self, proj_data: dict) -> tuple[bool, str]:
         pdir = str(proj_data.get("folder") or "").strip()
@@ -4431,6 +4522,29 @@ class DevSysAdminHubApp(tk.Tk):
             except Exception:
                 pass
         self._extra_folders = extra_f
+        # Persist Project-attached folders directly into SQLite workspaces(target_type='folder', parent_workspace_id IS NULL)
+        proj_id_int = int(rec["id"])
+        active_pf_keys: set[str] = set()
+        for ef in extra_f:
+            active_pf_keys.add(ef.lower().rstrip("\\/"))
+            with contextlib.suppress(Exception):
+                bk.upsert_child_folder_db(None, ef, project_id=proj_id_int, db_path=self._db_path)
+        for t_row in bk.list_targets_db(db_path=self._db_path):
+            if str(t_row.get("target_type") or "").lower() != "folder" or t_row.get("parent_workspace_id") is not None:
+                continue
+            if t_row.get("project_id") != proj_id_int:
+                continue
+            t_meta_p: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                pm = json.loads(str(t_row.get("metadata_json") or "{}"))
+                if isinstance(pm, dict):
+                    t_meta_p = pm
+            if t_meta_p.get("task_id") is not None:
+                continue
+            fk = str(t_row.get("uri_or_path") or "").strip().lower().rstrip("\\/")
+            if fk and fk not in active_pf_keys:
+                with contextlib.suppress(Exception):
+                    bk.soft_delete_entity("folder", int(t_row["id"]), db_path=self._db_path)
         self.platform_var.set(ptype)
         self.topic_dir_var.set(pdir)
         self._refresh_context_strip()
@@ -4534,6 +4648,16 @@ class DevSysAdminHubApp(tk.Tk):
                 )
             except Exception:
                 pass
+        if isinstance(t_rec, dict) and t_rec.get("id") and tflds:
+            pid_for_tf = self._active_project_db_id()
+            tid_for_tf = int(t_rec["id"])
+            for tf in tflds:
+                with contextlib.suppress(Exception):
+                    bk.upsert_child_folder_db(
+                        None, tf, project_id=pid_for_tf,
+                        metadata={"task_id": tid_for_tf, "scope": "task"},
+                        db_path=self._db_path,
+                    )
         if hasattr(self, "console_task_var"):
             self.console_task_var.set(title)
         meta = dict(t_rec or {})
@@ -4675,6 +4799,19 @@ class DevSysAdminHubApp(tk.Tk):
                     if tid is not None:
                         rec["db_id"] = int(tid)
                         bk.soft_delete_entity("task", int(tid), db_path=self._db_path)
+            elif kind == "connection":
+                conn_d = rec.get("connection") if isinstance(rec.get("connection"), dict) else {}
+                cname = str(conn_d.get("name") or rec.get("label") or "").strip().lower()
+                cport = int(conn_d.get("port") or 0)
+                for w in bk.list_targets_db(db_path=self._db_path):
+                    if str(w.get("target_type") or "") != "connection":
+                        continue
+                    wn = str(w.get("service_app") or w.get("name") or w.get("title") or "").strip().lower()
+                    wp = int(w.get("port") or 0)
+                    if wn == cname and (cport == 0 or wp == cport):
+                        rec["db_id"] = int(w["id"])
+                        bk.soft_delete_entity("connection", int(w["id"]), db_path=self._db_path)
+                        break
             elif kind == "service":
                 svc_d = rec.get("service") if isinstance(rec.get("service"), dict) else {}
                 sname = str(svc_d.get("name") or rec.get("label") or "").strip().lower()
@@ -4719,7 +4856,7 @@ class DevSysAdminHubApp(tk.Tk):
                 bk.restore_deleted_entity("enhancement", int(rec["enh_id"]), db_path=self._db_path)
             else:
                 db_id = rec.get("db_id")
-                if db_id is not None and kind in ("project", "workspace", "service", "folder", "task"):
+                if db_id is not None and kind in ("project", "workspace", "connection", "service", "folder", "task"):
                     bk.restore_deleted_entity(kind, int(db_id), db_path=self._db_path)
                 if kind == "folder" and str(rec.get("parent") or "") == "project":
                     rpath = str(rec.get("path") or rec.get("label") or "").strip()
@@ -4761,6 +4898,13 @@ class DevSysAdminHubApp(tk.Tk):
                         if str(w.get("target_type") or "") == "folder" and str(w.get("uri_or_path") or "").strip().lower().rstrip("\\/") == fnorm:
                             db_id = int(w["id"])
                             break
+                elif db_id is None and kind == "connection":
+                    conn_d = rec.get("connection") if isinstance(rec.get("connection"), dict) else {}
+                    cname = str(conn_d.get("name") or rec.get("label") or "").strip().lower()
+                    for w in bk.list_targets_db(include_deleted=True, db_path=self._db_path):
+                        if str(w.get("target_type") or "") == "connection" and str(w.get("service_app") or w.get("title") or w.get("name") or "").strip().lower() == cname:
+                            db_id = int(w["id"])
+                            break
                 elif db_id is None and kind == "service":
                     svc_d = rec.get("service") if isinstance(rec.get("service"), dict) else {}
                     sname = str(svc_d.get("name") or rec.get("label") or "").strip().lower()
@@ -4768,7 +4912,7 @@ class DevSysAdminHubApp(tk.Tk):
                         if str(w.get("target_type") or "") in ("service", "url") and str(w.get("service_app") or w.get("title") or w.get("name") or "").strip().lower() == sname:
                             db_id = int(w["id"])
                             break
-                if db_id is not None and kind in ("project", "workspace", "service", "folder", "task"):
+                if db_id is not None and kind in ("project", "workspace", "connection", "service", "folder", "task"):
                     bk.hard_delete_entity(kind, int(db_id), db_path=self._db_path)
         except Exception:
             pass
@@ -4826,6 +4970,7 @@ class DevSysAdminHubApp(tk.Tk):
             on_add_subproject=lambda: self._new_project_dialog(initial_parent_id=getattr(self, "_active_project_id", None)),
             on_open_subproject=lambda d: (self.open_project_dir(d, prompt_init=False), self.show_console_setup_form()),
             on_build_standalone_exe=self._build_standalone_exe_for_project,
+            on_persist_connection=self._on_setup_persist_connection,
             hidden_items_init=self._load_setup_hidden_items(),
         )
         form.pack(fill="both", expand=True)
@@ -4877,6 +5022,25 @@ class DevSysAdminHubApp(tk.Tk):
             else:
                 if wrap.winfo_manager():
                     wrap.pack_forget()
+
+        vp_wrap = getattr(self, "_verify_plan_wrap", None)
+        if vp_wrap is not None:
+            cline_ui_vis = (
+                (not setup_vis)
+                and (not bool(getattr(self, "_simple_chat_active", False)))
+                and self.agent_var.get() == "Cline"
+                and (not self._console_show_transcript)
+            )
+            with contextlib.suppress(tk.TclError):
+                if cline_ui_vis:
+                    if not vp_wrap.winfo_manager():
+                        after_w = getattr(self, "cline_mode_act_lbl", None)
+                        if after_w is not None and after_w.winfo_manager():
+                            vp_wrap.pack(side="left", anchor="center", padx=(10, 0), after=after_w)
+                        else:
+                            vp_wrap.pack(side="left", anchor="center", padx=(10, 0))
+                elif vp_wrap.winfo_manager():
+                    vp_wrap.pack_forget()
 
     def _sync_console_view_mode(self, launch_cline: bool = True) -> None:
         """Always display Embedded Cline panel by default (Project Setup is strictly on-demand via button)."""
@@ -7131,15 +7295,17 @@ class DevSysAdminHubApp(tk.Tk):
         )
         # If a Task is active, snapshot & archive its current per-Task session so the fresh Cline session starts clean
         act_t = getattr(self, "_active_task_record", None)
-        if act_t and str(act_t.get("task_dir") or "").strip():
+        if act_t and (str(act_t.get("task_dir") or "").strip() or act_t.get("id") is not None):
             try:
                 self._snapshot_active_task_cline_session()
-                bk.archive_task_cline_session(str(act_t["task_dir"]))
-                bk.set_task_cline_session_id_db(
-                    task_id=act_t.get("id"), task_dir=str(act_t["task_dir"]), session_id="", db_path=self._db_path,
+                if str(act_t.get("task_dir") or "").strip():
+                    bk.archive_task_cline_session(str(act_t["task_dir"]))
+                bk.clear_task_cline_session_blob_db(
+                    task_id=act_t.get("id"), task_dir=str(act_t.get("task_dir") or ""), db_path=self._db_path,
                 )
                 act_t["cline_session_id"] = ""
                 self._active_task_started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+                self._last_task_session_snap_stamp = ""
             except Exception:
                 pass
         self._conv_id = None
@@ -7237,10 +7403,6 @@ class DevSysAdminHubApp(tk.Tk):
         self._refresh_console_project_task_selectors()
         self._record_dev_event("Console", "new_project_btn", "create_project", {"platform": t, "parent_project_id": parent_project_id}, {"project_name": info["name"]})
         if not self._start_hidden:
-            try:
-                bk.ensure_project_junction(info["project_dir"], info.get("name", ""))
-            except Exception:
-                pass
             bk.save_last_project(info["project_dir"])
         return info
 
@@ -7268,11 +7430,6 @@ class DevSysAdminHubApp(tk.Tk):
             self._task_dir = ""
             self._task_dirty = False
             self._extra_folders.clear()
-            if not self._start_hidden:
-                try:
-                    bk.ensure_project_junction(project_dir, self._project_name)
-                except Exception:
-                    pass
             self._reset_console_transcript(f"Opened folder: {project_dir}")
             self._on_topic_change(reset_dir=False)
             return info
@@ -7338,10 +7495,6 @@ class DevSysAdminHubApp(tk.Tk):
                 pass
         self._refresh_console_project_task_selectors()
         if not self._start_hidden:
-            try:
-                bk.ensure_project_junction(info["project_dir"], info.get("name", ""))
-            except Exception:
-                pass
             bk.save_last_project(info["project_dir"])
         return info
 
@@ -7788,13 +7941,6 @@ class DevSysAdminHubApp(tk.Tk):
                     except Exception:
                         pass
                 threading.Thread(target=_bg_install_tools, daemon=True).start()
-
-        # Portfolio projects outside Projects\ get a safe .project_link.json pointer under Projects\
-        if not is_sa and not self._start_hidden:
-            try:
-                bk.ensure_project_junction(pdir, pname)
-            except Exception:
-                pass
 
         self._sync_active_skills_and_targets(sync_workspace=True)
         prompt = bk.build_new_project_onboarding_prompt(
@@ -8768,28 +8914,27 @@ class DevSysAdminHubApp(tk.Tk):
     def _snapshot_active_task_cline_session(
         self, *, data_dir: Path | None = None, archive_existing: bool = False,
     ) -> dict | None:
-        """Persist the active Task's Cline session files & metadata into <Task Folder>\\cline_session\\."""
+        """Persist the active Task's Cline session into SQLite tasks.cline_session_blob (and mirror to <Task Folder>\\cline_session\\)."""
         act_t = getattr(self, "_active_task_record", None)
-        if not act_t or not str(act_t.get("task_dir") or "").strip():
+        if not act_t or (not str(act_t.get("task_dir") or "").strip() and act_t.get("id") is None):
             return None
-        tdir = str(act_t["task_dir"]).strip()
+        tdir = str(act_t.get("task_dir") or "").strip()
         pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else ""
         sid = str(self._conv_id or act_t.get("cline_session_id") or "").strip()
         res = bk.save_task_cline_session(
-            tdir, session_id=sid, cwd=pdir,
+            tdir, session_id=sid, task_id=act_t.get("id"), cwd=pdir,
             min_updated_at=str(getattr(self, "_active_task_started_at", "") or ""),
-            data_dir=data_dir, archive_existing=archive_existing,
+            data_dir=data_dir, db_path=self._db_path, archive_existing=archive_existing,
         )
         if res.get("ok") and res.get("session_id"):
             new_sid = str(res["session_id"])
             self._conv_id = new_sid
             act_t["cline_session_id"] = new_sid
-            try:
-                bk.set_task_cline_session_id_db(
-                    task_id=act_t.get("id"), task_dir=tdir, session_id=new_sid, db_path=self._db_path,
-                )
-            except Exception:
-                pass
+            if not res.get("saved_to_db"):
+                with contextlib.suppress(Exception):
+                    bk.set_task_cline_session_id_db(
+                        task_id=act_t.get("id"), task_dir=tdir, session_id=new_sid, db_path=self._db_path,
+                    )
         return res
 
     def activate_task_in_cline(
@@ -8800,7 +8945,7 @@ class DevSysAdminHubApp(tk.Tk):
         data_dir: Path | None = None,
         launch_cline: bool = True,
     ) -> dict:
-        """Load/resume a Task in Embedded Cline together with its own stored Cline session history."""
+        """Load/resume a Task in Embedded Cline together with its own stored Cline session from SQLite."""
         phase = str(getattr(self, "_thinking_state", {}).get("phase") or "done")
         if confirm_if_busy and phase in ("loading", "thinking", "responding") and not self._start_hidden:
             ok_sw = messagebox.askyesno(
@@ -8820,8 +8965,11 @@ class DevSysAdminHubApp(tk.Tk):
         title = str(task_rec.get("title") or (Path(tdir).name if tdir else "Task")).strip()
         pdir = self.topic_dir_var.get().strip() if hasattr(self, "topic_dir_var") else str(IDE_ROOT)
         loaded = (
-            bk.load_task_cline_session(tdir, target_cwd=pdir, data_dir=data_dir)
-            if tdir else {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+            bk.load_task_cline_session(
+                tdir, task_id=task_rec.get("id"), target_cwd=pdir, data_dir=data_dir, db_path=self._db_path,
+            )
+            if (tdir or task_rec.get("id") is not None)
+            else {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
         )
         sid = str(loaded.get("session_id") or task_rec.get("cline_session_id") or "").strip()
 
@@ -8830,6 +8978,17 @@ class DevSysAdminHubApp(tk.Tk):
         self._active_task_started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         self._conv_id = sid or None
         self._synced_stamp = ""
+        self._last_task_session_snap_stamp = ""
+        # Hydrate in-memory turns for the switched Task so Verify Plan & transcript reflect it immediately
+        restored_turns: list[tuple[str, str]] = []
+        if sid:
+            base_d = Path(data_dir) if data_dir is not None else bk.portable_cline_data_dir()
+            for cand in (base_d / "sessions" / sid / f"{sid}.messages.json", base_d / "sessions" / sid / f"{sid}.json"):
+                if cand.is_file():
+                    restored_turns = bk.read_session_turns(str(cand))
+                    if restored_turns:
+                        break
+        self._chat_turns = list(restored_turns)
         if hasattr(self, "console_task_var"):
             self.console_task_var.set(title)
 
@@ -9284,6 +9443,10 @@ class DevSysAdminHubApp(tk.Tk):
                 self._sync_active_project_md(cline_session_id=self._conv_id)
             except Exception:
                 pass
+        if getattr(self, "_active_task_record", None) and stamp != getattr(self, "_last_task_session_snap_stamp", ""):
+            self._last_task_session_snap_stamp = stamp
+            with contextlib.suppress(Exception):
+                self._snapshot_active_task_cline_session()
         self.activity_var.set(f"Synced [{sess['source']}] session {sess['session_id']} ({len(turns)} message(s)).")
 
     def _stop_chat(self) -> None:

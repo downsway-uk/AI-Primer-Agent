@@ -28,7 +28,10 @@ def test_schema_columns_unique_keys_and_localhost_seed(tmp_path: Path) -> None:
         assert "title" in ws_cols and "name" not in ws_cols and "status" in ws_cols
 
     workspaces = repo.list_workspaces()
-    assert len(workspaces) == 1 and workspaces[0].title == "localhost"
+    computers = [w for w in workspaces if w.target_type == "computer"]
+    connections = [w for w in workspaces if w.target_type == "connection"]
+    assert len(computers) == 1 and computers[0].title == "localhost"
+    assert len(connections) == 1 and connections[0].parent_workspace_id == computers[0].id
 
 
 @pytest.mark.parametrize(
@@ -189,4 +192,41 @@ def test_legacy_v4_migration_drops_is_deleted_adds_status_at_and_converts_timest
             "SELECT status, status_at, updated_at FROM projects WHERE title = 'GoneProj'"
         ).fetchone()
         assert st == "Deleted" and isinstance(st_at, float) and st_at > 0.0 and isinstance(upd_at, float)
+
+
+def test_task_cline_session_blob_roundtrip_and_clear(tmp_path: Path) -> None:
+    from storage import (
+        clear_task_cline_session_blob,
+        get_task_by_id,
+        load_task_cline_session_blob,
+        save_task_cline_session_blob,
+        upsert_project,
+        upsert_task,
+    )
+
+    dbp = tmp_path / "hub.db"
+    pdir = tmp_path / "ProjA"
+    tdir = pdir / "Tasks" / "T1"
+    upsert_project(str(pdir), "ProjA", "Python", db_path=dbp)
+    t_rec = upsert_task(str(pdir), str(tdir), "T1", "Python", db_path=dbp)
+    tid = int(t_rec["id"])
+    payload = {
+        "schema_version": 2,
+        "session_id": "sess_db_001",
+        "message_count": 2,
+        "file_contents": {
+            "sess_db_001.json": '{"session_id":"sess_db_001"}',
+            "sess_db_001.messages.json": '[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]',
+        },
+    }
+    assert save_task_cline_session_blob(task_id=tid, session_id="sess_db_001", payload=payload, db_path=dbp) is True
+    loaded = load_task_cline_session_blob(task_id=tid, db_path=dbp)
+    assert loaded is not None and loaded["session_id"] == "sess_db_001"
+    assert "sess_db_001.messages.json" in (loaded.get("file_contents") or {})
+    # Public task queries must never expose raw bytes in cline_session_blob
+    t_pub = get_task_by_id(tid, db_path=dbp)
+    assert t_pub is not None and "cline_session_blob" not in t_pub and t_pub.get("has_cline_session_blob") is True
+    assert clear_task_cline_session_blob(task_id=tid, db_path=dbp) is True
+    assert load_task_cline_session_blob(task_id=tid, db_path=dbp) is None
+
 

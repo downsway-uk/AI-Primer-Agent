@@ -1,0 +1,10 @@
+{
+  "title": "DB-First Project Hierarchy Single Source of Truth",
+  "item_type": "Enhancement Request",
+  "priority": "Medium",
+  "status": "Completed",
+  "description": "Make SQLite Data\\hub.db the single source of truth for Project Hierarchy items: seed default localhost connection row, migrate/remove duplicate metadata_json connections, support connection soft/hard-delete/restore, persist added connections and Project/Task folders directly in workspaces, and scope workspaces/services to the active project.",
+  "comments": "Verified via ruff, mypy, pytest, test_dev_hub.py --offline-only (15/15 passed), frozen AI_Primer_Agent.exe smoke tests, live Data\\hub.db check, and sync_to_github.ps1.",
+  "spec": "SPEC-70",
+  "date": "2027-01-02"
+}

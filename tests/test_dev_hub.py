@@ -159,6 +159,19 @@ def test_03_core_6_table_sqlite_schema_and_migration() -> str:
         assert proj_uniq_blocked and ws_uniq_blocked and task_uniq_blocked, (proj_uniq_blocked, ws_uniq_blocked, task_uniq_blocked)
         loc = next((t for t in bk.list_targets_db(db_path=dbp) if t.get("short_name") == "localhost"), None)
         assert loc and loc.get("os_type") and loc.get("title") == "localhost", loc
+        loc_conns = [
+            t for t in bk.list_targets_db(parent_target_id=int(loc["id"]), db_path=dbp)
+            if str(t.get("target_type") or "") == "connection"
+        ]
+        assert len(loc_conns) >= 1, f"Default localhost workspace must seed a real DB connection row: {loc_conns}"
+        # Verify connection soft-delete -> restore -> hard-delete lifecycle directly in SQLite
+        c_row = bk.upsert_child_service_db(
+            int(loc["id"]), "Open Interpreter (Local)", target_type="connection",
+            service_app="Open Interpreter (Local)", protocol="open-interpreter", db_path=dbp,
+        )
+        assert bk.soft_delete_entity("connection", int(c_row["id"]), db_path=dbp)["ok"] is True
+        assert bk.restore_deleted_entity("connection", int(c_row["id"]), db_path=dbp)["ok"] is True
+        assert bk.hard_delete_entity("connection", int(c_row["id"]), db_path=dbp)["status"] == "Deleted"
         # Verify updated_from captures host | program | module:calling_function AND Delete Forever marks status='Deleted' (never shown/restored)
         p_aud = bk.upsert_project_db(str(Path(td) / "AuditProj"), title="AuditProj", platform="Python", db_path=dbp)
         t_aud = bk.upsert_task_db(str(Path(td) / "AuditProj"), str(Path(td) / "AuditProj" / "Tasks" / "T_Aud"), title="AuditTask", db_path=dbp)
@@ -449,40 +462,23 @@ def test_06_seven_project_types_it_services_and_templates() -> str:
             rtxt = (pdir / ".clinerules").read_text(encoding="utf-8").lower()
             assert "clean, compact, and succinct" in rtxt, f"Missing coding rule in seeded {pf}/.clinerules"
             assert "docs-hub" in rtxt, f"Missing docs-hub routing guidance in seeded {pf}/.clinerules"
-        # Verify cross-OS external Project Junction / Symlink inside Projects\ + GitHub junction exclusion
+        # Verify Data\hub.db is the sole project registry (ensure_project_junction creates ZERO .project_link.json / junctions)
         fake_suite = Path(td) / "SuiteRoot"
         fake_projects = fake_suite / "Projects"
         fake_projects.mkdir(parents=True)
         ext_proj = Path(td) / "ExternalApps" / "ClientPortal"
         ext_proj.mkdir(parents=True)
         (ext_proj / "secret_marker.txt").write_text("external_only", encoding="utf-8")
-        # 1. External folder -> creates safe non-traversable .project_link.json pointer file (never an NTFS junction)
         j1 = proj.ensure_project_junction(ext_proj, "ClientPortal", projects_root=fake_projects)
-        assert j1["ok"] and j1["status"] == "created" and Path(j1["link_path"]).is_file() and not proj.is_reparse_or_symlink(j1["link_path"]), j1
-        assert json.loads(Path(j1["link_path"]).read_text(encoding="utf-8")).get("target_path") == str(ext_proj.resolve())
-        # 2. Idempotent re-open -> reuses existing link
-        j2 = proj.ensure_project_junction(ext_proj, "ClientPortal", projects_root=fake_projects)
-        assert j2["ok"] and j2["status"] == "already_linked" and Path(j2["link_path"]) == Path(j1["link_path"]), j2
-        # 3. Internal folder inside Projects\ -> skipped
-        int_proj = fake_projects / "InternalApp"
-        int_proj.mkdir()
-        j_int = proj.ensure_project_junction(int_proj, "InternalApp", projects_root=fake_projects)
-        assert j_int["ok"] and j_int["status"] == "internal", j_int
-        # 4. Ancestor of Projects\ -> skipped to prevent infinite recursion
-        j_anc = proj.ensure_project_junction(fake_suite, "SuiteRoot", projects_root=fake_projects)
-        assert j_anc["ok"] and j_anc["status"] == "ancestor_skipped", j_anc
-        # 5. Colliding name -> disambiguated without overwriting existing folder/link
-        ext_proj2 = Path(td) / "OtherOrg" / "ClientPortal"
-        ext_proj2.mkdir(parents=True)
-        j_col = proj.ensure_project_junction(ext_proj2, "ClientPortal", projects_root=fake_projects)
-        assert j_col["ok"] and j_col["status"] == "created" and Path(j_col["link_path"]) != Path(j1["link_path"]), j_col
-        # 6. GitHub sync & audit MUST skip external pointer files/junctions cleanly
+        assert j1["ok"] and j1["status"] == "db_only" and j1["link_path"] == "", j1
+        assert list(fake_projects.iterdir()) == [], f"No .project_link.json or junctions may be created: {list(fake_projects.iterdir())}"
+        # GitHub sync & audit MUST still exclude any legacy .project_link.json files cleanly
+        (fake_projects / "ClientPortal.project_link.json").write_text(json.dumps({"target_path": str(ext_proj)}), encoding="utf-8")
         import workspace as hgh
         gh_dst = Path(td) / "GitHubMirror"
         (fake_suite / "README.md").write_text("# Demo\n", encoding="utf-8")
         sync_r = hgh.sync_workspace_to_github_folder(fake_suite, gh_dst, app_root=IDE_ROOT)
         assert sync_r["ok"] and not (gh_dst / "Projects" / "ClientPortal").exists() and not (gh_dst / "Projects" / "ClientPortal.project_link.json").exists(), sync_r
-        assert j1.get("kind") == "pointer_file" and Path(j1["link_path"]).is_file(), j1
         # Verify cross-OS installers & POSIX-safe vault
         assert (IDE_ROOT / "install.ps1").is_file() and (IDE_ROOT / "install.sh").is_file() and (IDE_ROOT / "requirements.txt").is_file()
         assert "customtkinter" in (IDE_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
@@ -491,12 +487,7 @@ def test_06_seven_project_types_it_services_and_templates() -> str:
         sh_txt = (IDE_ROOT / "install.sh").read_text(encoding="utf-8")
         assert sh_txt.startswith("#!/usr/bin/env bash") and "set -euo pipefail" in sh_txt and "AI-Primer-Agent.git" in sh_txt
         assert "\r" not in sh_txt and sh_txt.count("\ncase ") == sh_txt.count("\nesac")
-        for lp in (Path(j1["link_path"]), Path(j_col["link_path"])):
-            try:
-                lp.unlink() if lp.is_file() else (lp.rmdir() if os.name == "nt" else lp.unlink())
-            except OSError:
-                pass
-    return "All 8 Project Types (incl. 'IT Services' & 'PowerShell'), 8x6 templates, docs-hub rules, safe external links & cross-OS installers verified"
+    return "All 8 Project Types (incl. 'IT Services' & 'PowerShell'), 8x6 templates, docs-hub rules, sole DB registry & cross-OS installers verified"
 
 
 def test_07_core_it_services_ssh_winrm_rdp_and_wordpress() -> str:
@@ -1981,8 +1972,13 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
             assert "[Offline]" in app.llm_choice_var.get(), app.llm_choice_var.get()
             app.set_selected_llm_slots(None)
             assert app._llm_auto_var.get() is True and app.llm_choice_var.get() == "Auto Select"
-            # Verify Plan (LLM *) button: exact same uniform size as New Project/Open Project, picks best online Cloud first,
-            # falls back to largest online LAN model, and disables cleanly when neither Cloud nor LAN is available (or in Act mode)
+            # Verify Plan (LLM *) button: visible ONLY on Cline UI form (hidden on Project Explorer), exact same uniform size as New Project/Open Project,
+            # picks best online Cloud first, falls back to largest online LAN model, and disables cleanly when neither Cloud nor LAN is available (or in Act mode)
+            assert bool(app._verify_plan_wrap.winfo_manager()), "Verify Plan must be visible on Cline UI form"
+            app.show_console_setup_form()
+            assert not bool(app._verify_plan_wrap.winfo_manager()), "Verify Plan must be hidden on Project Explorer form"
+            app._sync_console_view_mode(launch_cline=False)
+            assert bool(app._verify_plan_wrap.winfo_manager()), "Verify Plan must reappear when returning to Cline UI form"
             assert int(app._verify_plan_wrap.cget("width")) == int(app._new_project_wrap.cget("width"))
             assert int(app._verify_plan_wrap.cget("height")) == int(app._new_project_wrap.cget("height"))
             orig_vp_slots = list(app._llm_slots)
@@ -2544,10 +2540,16 @@ def test_11_core_single_window_ui_zero_flicker_and_sliders(app: hub.DevSysAdminH
                 con_s.commit()
             finally:
                 con_s.close()
+            # Also delete the disk mirror under <task_dir>\cline_session to prove restoration comes directly from SQLite tasks.cline_session_blob!
+            if (t_a_dir / "cline_session").is_dir():
+                shutil.rmtree(t_a_dir / "cline_session")
             r_a2 = app.activate_task_in_cline(t_alpha, confirm_if_busy=False, data_dir=fake_cd)
             assert r_a2["ok"] and r_a2["session_id"] == "sess_alpha_001" and r_a2["loaded"]["hydrated"] is True, r_a2
+            assert r_a2["loaded"].get("source") == "db", f"Expected DB-first session hydration, got {r_a2['loaded']}"
             assert app._conv_id == "sess_alpha_001" and app.cline_embed._conv_id == "sess_alpha_001"
+            assert any("A2" in txt for _r, txt in app._chat_turns), app._chat_turns
             assert (fake_cd / "sessions" / "sess_alpha_001" / "sess_alpha_001.messages.json").is_file()
+            assert bk.load_task_cline_session_blob_db(task_id=int(t_beta["id"]), db_path=app._db_path) is not None
             assert (t_b_dir / "cline_session" / "sess_beta_002.messages.json").is_file()
             gh_chk = Path(wtd) / "gh_sess_chk"
             sync_s = bk.sync_workspace_to_github_folder(pydir, gh_chk, app_root=IDE_ROOT)
@@ -3843,27 +3845,46 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             assert sf.tree_closed_btn.cget("text") == "Show Closed" and not sf.hierarchy_tree.exists("task_closed_demo")
             sf._tasks = [t for t in sf._tasks if t.get("uid") not in ("task_closed_demo", "task_open_demo")]
             sf.refresh_hierarchy_tree()
-            sf.select_node("wsfld_0")
-            assert sf._remove_selected_child(confirm=False) is True
-            assert not sf.hierarchy_tree.exists("wsfld_0")
-            assert not bool(sf.tree_perm_del_btn.winfo_manager()), "Delete Forever must stay hidden until Show Hidden is toggled ON"
+            # UI Remove Policy: NEVER allow removing Workspace, Connections, Services, Folders, Project, or Open Tasks via UI!
+            # 'Remove' button MUST ONLY be enabled for Closed or Completed Tasks/Issues!
+            assert not hasattr(sf, "_remove_connection") and not hasattr(sf, "_remove_service")
+            for w_frame in (sf._conn_list_frame, sf._svc_list_frame):
+                for r_w in w_frame.winfo_children():
+                    for c_w in r_w.winfo_children():
+                        assert not (isinstance(c_w, hub.ttk.Button) and str(c_w.cget("text")) == "Remove"), "Inline Workspace Remove buttons must be removed"
+            for locked_iid in ("project", "workspace", "conn_0", "wsfld_0", t_ws_uid, t_proj_uid):
+                if sf.hierarchy_tree.exists(locked_iid):
+                    sf.select_node(locked_iid)
+                    assert str(sf.tree_remove_btn.cget("state")) == "disabled", f"Remove must be disabled for {locked_iid}"
+                    assert sf._remove_selected_child(confirm=False) is False, f"Remove must refuse {locked_iid}"
+            # Mark t_ws_uid Closed and t_proj_uid Completed -> Show Closed -> Remove enables and soft-deletes cleanly!
+            for t_item in sf._tasks:
+                if t_item.get("uid") == t_ws_uid:
+                    t_item["status"] = "Closed"
+                elif t_item.get("uid") == t_proj_uid:
+                    t_item["status"] = "Completed"
+            if not sf._show_closed:
+                sf._toggle_show_closed()
             sf.select_node(t_ws_uid)
+            assert str(sf.tree_remove_btn.cget("state")) == "normal" and sf.tree_remove_btn.cget("text") == "Remove"
             assert sf._remove_selected_child(confirm=False) is True
             assert not sf.hierarchy_tree.exists(t_ws_uid)
+            assert not bool(sf.tree_perm_del_btn.winfo_manager()), "Delete Forever must stay hidden until Show Removed is toggled ON"
+            sf.select_node(t_proj_uid)
+            assert str(sf.tree_remove_btn.cget("state")) == "normal" and sf._remove_selected_child(confirm=False) is True
             sf._toggle_show_hidden()
             assert sf.tree_hidden_btn.cget("text") == "Hide Removed" and "(" not in sf.tree_hidden_btn.cget("text")
-            assert bool(sf.tree_perm_del_btn.winfo_manager()), "Delete Forever must be visible when Removed/Hidden items are displayed"
+            assert bool(sf.tree_perm_del_btn.winfo_manager()), "Delete Forever must be visible when Removed items are displayed"
             assert sf.hierarchy_tree.exists(t_ws_uid) and sf.hierarchy_tree.parent(t_ws_uid) == "workspace"
             sf.select_node(t_ws_uid)
             assert sf.tree_remove_btn.cget("text") == "Restore" and str(sf.tree_perm_del_btn.cget("state")) == "normal"
             assert sf._permanently_delete_selected_hidden(confirm=False) is True
             assert not sf.hierarchy_tree.exists(t_ws_uid)
-            rem_hid = next(k for k, v in sf._node_meta.items() if v.get("hidden"))
-            assert sf.hierarchy_tree.parent(rem_hid) == "workspace"
-            sf.select_node(rem_hid)
-            assert sf._remove_selected_child(confirm=False) is True
-            assert sf.hierarchy_tree.exists("wsfld_0") and len(sf._hidden_items) == 0
-            # Removing all remaining active tasks must automatically unlock key Project & Workspace fields; restoring re-locks!
+            # Closing/removing all remaining active tasks unlocks key Project & Workspace fields; restoring an Open task re-locks!
+            for t_item in list(sf._tasks):
+                if t_item.get("uid") != t_proj_uid and not t_item.get("hidden"):
+                    t_item["status"] = "Closed"
+            sf.refresh_hierarchy_tree()
             for rem_t in [str(t["uid"]) for t in list(sf._tasks) if not t.get("hidden")]:
                 if sf.hierarchy_tree.exists(rem_t):
                     sf.select_node(rem_t)
@@ -3874,6 +3895,10 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
                 sf._toggle_show_hidden()
             sf.select_node(t_proj_uid)
             assert sf._remove_selected_child(confirm=False) is True
+            for t_item in sf._tasks:
+                if t_item.get("uid") == t_proj_uid:
+                    t_item["status"] = "Open"
+            sf.refresh_hierarchy_tree()
             assert sf.has_active_tasks() is True and sf.is_key_fields_locked("project") is True and str(sf.proj_name_ent.cget("state")) == "disabled"
             # Verify Removed Task + Service + Folder stay hidden across disk re-sync AND fresh Project Explorer restart!
             t_rem_dir = str(pdir / "Tasks" / "PersistHiddenTask")
@@ -3883,25 +3908,21 @@ def test_12_open_project_wizard_setup_and_multi_type_task(app: hub.DevSysAdminHu
             bk.upsert_task_db(str(pdir), t_rem_dir, title="PersistHiddenTask", db_path=app._db_path)
             pr_after_sync = [p for p in bk.query_projects_db(db_path=app._db_path) if Path(p["folder_path"]).resolve() == pdir.resolve()][0]
             assert not any(int(x["id"]) == int(t_rem["id"]) for x in pr_after_sync.get("tasks") or []), "upsert_task resurrected soft-deleted task!"
-            # Persist a workspace folder & service in DB, open Project Explorer, remove both, then reload -> both MUST stay hidden!
+            # Persist a workspace folder & service in DB -> UI Remove MUST stay disabled for Workspace and all child nodes!
             ws_rows = [t for t in bk.list_targets_db(db_path=app._db_path) if t.get("target_type") == "computer"]
             assert ws_rows
             ws_id0 = int(ws_rows[0]["id"])
-            bk.upsert_child_folder_db(ws_id0, str(pdir / "PersistRemovedFld"), db_path=app._db_path)
-            bk.upsert_child_service_db(ws_id0, "PersistRemovedSvc", service_app="PersistRemovedSvc", port=9876, db_path=app._db_path)
+            bk.upsert_child_folder_db(ws_id0, str(pdir / "PersistKeptFld"), db_path=app._db_path)
+            bk.upsert_child_service_db(ws_id0, "PersistKeptSvc", service_app="PersistKeptSvc", port=9876, db_path=app._db_path)
             sf = app.show_console_setup_form()
             app.update_idletasks()
             assert sf.hierarchy_tree.exists("wsfld_0") and sf.hierarchy_tree.exists("svc_0")
             try:
-                sf.select_node("wsfld_0")
-                assert sf._remove_selected_child(confirm=False) is True
-                sf.select_node("svc_0")
-                assert sf._remove_selected_child(confirm=False) is True
-                sf_reloaded = app.show_console_setup_form()
-                app.update_idletasks()
-                assert not sf_reloaded.hierarchy_tree.exists("wsfld_0"), "Removed folder reappeared after Project Explorer restart!"
-                assert not sf_reloaded.hierarchy_tree.exists("svc_0"), "Removed service reappeared after Project Explorer restart!"
-                assert len(sf_reloaded._hidden_items) >= 2
+                for ws_child_iid in ("workspace", "conn_0", "wsfld_0", "svc_0"):
+                    if sf.hierarchy_tree.exists(ws_child_iid):
+                        sf.select_node(ws_child_iid)
+                        assert str(sf.tree_remove_btn.cget("state")) == "disabled", f"UI Remove must be disabled on {ws_child_iid}"
+                        assert sf._remove_selected_child(confirm=False) is False
             finally:
                 bk.set_app_kv("project_setup_hidden_items", "[]", db_path=app._db_path)
 

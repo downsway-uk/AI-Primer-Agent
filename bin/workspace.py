@@ -4324,17 +4324,7 @@ def ensure_project_junction(
     *,
     projects_root: Path | None = None,
 ) -> dict:
-    """Ensure an external project folder has a Directory Junction (Windows) or Symlink (macOS/Linux) inside Projects\\.
-
-    Non-destructive & idempotent:
-      - Skips projects already physically inside Projects\\ ('internal').
-      - Skips ancestors of Projects\\ (e.g. APP_ROOT or drive root) to prevent infinite directory recursion ('ancestor_skipped').
-      - Reuses any existing junction/symlink in Projects\\ already pointing to the same physical target ('already_linked').
-      - Disambiguates colliding names cleanly without overwriting existing directories or other links.
-    """
-    import subprocess
-    import sys
-
+    """No-op compatibility stub: Data\\hub.db is the sole project registry (never creates Projects\\ links or .project_link.json files)."""
     raw = str(project_dir or "").strip()
     if not raw:
         return {"ok": False, "status": "missing", "link_path": "", "target_path": ""}
@@ -4344,60 +4334,7 @@ def ensure_project_junction(
         return {"ok": False, "status": "missing", "link_path": "", "target_path": raw}
     if not target.is_dir():
         return {"ok": False, "status": "missing", "link_path": "", "target_path": str(target)}
-
-    proj_root = Path(projects_root).resolve() if projects_root is not None else PROJECTS_ROOT.resolve()
-    proj_root.mkdir(parents=True, exist_ok=True)
-
-    t_norm = os.path.normcase(str(target))
-    r_norm = os.path.normcase(str(proj_root))
-    if t_norm == r_norm or t_norm.startswith(r_norm.rstrip("\\/") + os.sep):
-        return {"ok": True, "status": "internal", "link_path": "", "target_path": str(target)}
-    if r_norm.startswith(t_norm.rstrip("\\/") + os.sep):
-        return {"ok": True, "status": "ancestor_skipped", "link_path": "", "target_path": str(target)}
-
-    # Check if any existing link pointer (.project_link.json) or legacy junction in Projects\ already points to this target
-    try:
-        for ent in proj_root.iterdir():
-            if ent.is_file() and ent.name.lower().endswith(".project_link.json"):
-                try:
-                    meta = json.loads(ent.read_text(encoding="utf-8"))
-                    tp = str(meta.get("target_path") or "").strip()
-                    if tp and os.path.normcase(str(Path(tp).resolve())) == t_norm:
-                        return {"ok": True, "status": "already_linked", "link_path": str(ent), "target_path": str(target)}
-                except Exception:
-                    continue
-            elif is_reparse_or_symlink(ent):
-                try:
-                    if os.path.normcase(str(ent.resolve())) == t_norm:
-                        return {"ok": True, "status": "already_linked", "link_path": str(ent), "target_path": str(target)}
-                except OSError:
-                    continue
-    except OSError:
-        pass
-
-    base_name = re.sub(r'[<>:"/\\|?*]+', "_", (project_name or target.name or "Project").strip()).strip(" .") or "Project"
-    # Use safe non-traversable .project_link.json pointer files instead of NTFS junctions so delete/sync tools
-    # can NEVER traverse out of Projects\ into external project folders.
-    cand = proj_root / f"{base_name}.project_link.json"
-    if cand.exists():
-        parent_tag = re.sub(r'[<>:"/\\|?*]+', "_", (target.parent.name or "").strip()).strip(" .")
-        alt_name = f"{base_name} ({parent_tag})" if parent_tag else f"{base_name}_2"
-        cand = proj_root / f"{alt_name}.project_link.json"
-        idx = 2
-        while cand.exists():
-            cand = proj_root / f"{base_name}_{idx}.project_link.json"
-            idx += 1
-
-    try:
-        payload = {
-            "name": (project_name or target.name or "Project").strip(),
-            "target_path": str(target),
-            "kind": "project_link",
-        }
-        cand.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        return {"ok": True, "status": "created", "kind": "pointer_file", "link_path": str(cand), "target_path": str(target)}
-    except Exception as ex:
-        return {"ok": False, "status": "error", "link_path": str(cand), "target_path": str(target), "error": str(ex)}
+    return {"ok": True, "status": "db_only", "kind": "db_registry", "link_path": "", "target_path": str(target)}
 
 
 def _hub_state_path() -> Path:
@@ -4512,9 +4449,8 @@ def resolve_project_root(folder: str | Path) -> dict:
     }
 
 
-def discover_projects(projects_root: Path | None = None) -> list[dict]:
-    """List all valid Projects (root folders containing Project.md) under Projects\\, workspace root, and recents."""
-    root = projects_root or PROJECTS_ROOT
+def discover_projects(projects_root: Path | None = None, *, db_path: Path | None = None) -> list[dict]:
+    """List all valid Projects registered in Data\\hub.db (sole project registry), plus workspace root and optional explicit scan root."""
     out: list[dict] = []
     seen: set[str] = set()
 
@@ -4531,21 +4467,18 @@ def discover_projects(projects_root: Path | None = None) -> list[dict]:
 
     if projects_root is None:
         _add(IDE_ROOT)
-    if root.is_dir():
-        for child in sorted(root.iterdir(), key=lambda x: x.name.lower()):
+        try:
+            for pr in db.query_projects_and_tasks(db_path=db_path):
+                fp = str(pr.get("folder_path") or "").strip()
+                if fp:
+                    _add(Path(fp))
+        except Exception:
+            pass
+    elif projects_root.is_dir():
+        for child in sorted(projects_root.iterdir(), key=lambda x: x.name.lower()):
             if not child.is_dir() or child.name.lower() == "templates":
                 continue
             _add(child)
-    if projects_root is None:
-        p_st = _hub_state_path()
-        if p_st.is_file():
-            try:
-                data = json.loads(p_st.read_text(encoding="utf-8"))
-                for rec in (data.get("recent_projects") or []):
-                    if str(rec).strip():
-                        _add(Path(str(rec)))
-            except Exception:
-                pass
     return out
 
 
@@ -10193,6 +10126,9 @@ def _sessions_db_path(data_dir: Path | None = None) -> Path:
 
 TASK_CLINE_SESSION_DIRNAME = "cline_session"
 set_task_cline_session_id_db = db.set_task_cline_session_id
+save_task_cline_session_blob_db = db.save_task_cline_session_blob
+load_task_cline_session_blob_db = db.load_task_cline_session_blob
+clear_task_cline_session_blob_db = db.clear_task_cline_session_blob
 set_project_properties_db = db.set_project_properties
 get_custom_project_types_db = db.get_custom_project_types
 add_custom_project_type_db = db.add_custom_project_type
@@ -10242,8 +10178,24 @@ def _count_session_messages(messages_file: Path) -> int:
     return 0
 
 
-def get_task_cline_session_info(task_dir: str | Path) -> dict:
-    """Read-only summary of any Cline session stored inside <task_dir>\\cline_session\\."""
+def get_task_cline_session_info(
+    task_dir: str | Path, *, task_id: int | None = None, db_path: Path | None = None,
+) -> dict:
+    """Read-only summary of a Task's stored Cline session (SQLite tasks.cline_session_blob first, disk fallback)."""
+    try:
+        db_bundle = load_task_cline_session_blob_db(
+            task_id=task_id, task_dir=str(task_dir or ""), db_path=db_path,
+        )
+        if isinstance(db_bundle, dict) and str(db_bundle.get("session_id") or "").strip():
+            return {
+                "has_session": True,
+                "session_id": str(db_bundle["session_id"]).strip(),
+                "message_count": int(db_bundle.get("message_count") or 0),
+                "saved_at": str(db_bundle.get("saved_at") or ""),
+                "source": "db",
+            }
+    except Exception:
+        pass
     if not task_dir:
         return {"has_session": False, "session_id": "", "message_count": 0, "saved_at": ""}
     tdir = Path(task_dir)
@@ -10258,6 +10210,7 @@ def get_task_cline_session_info(task_dir: str | Path) -> dict:
                 return {
                     "has_session": True, "session_id": sid,
                     "message_count": m_cnt, "saved_at": str(meta.get("saved_at") or ""),
+                    "source": "disk",
                 }
         except Exception:
             pass
@@ -10267,7 +10220,7 @@ def get_task_cline_session_info(task_dir: str | Path) -> dict:
             tdoc = json.loads(tj.read_text(encoding="utf-8-sig", errors="ignore"))
             sid = str(tdoc.get("cline_session_id") or "").strip()
             if sid:
-                return {"has_session": True, "session_id": sid, "message_count": 0, "saved_at": ""}
+                return {"has_session": True, "session_id": sid, "message_count": 0, "saved_at": "", "source": "disk"}
         except Exception:
             pass
     return {"has_session": False, "session_id": "", "message_count": 0, "saved_at": ""}
@@ -10305,16 +10258,17 @@ def save_task_cline_session(
     task_dir: str | Path,
     session_id: str = "",
     *,
+    task_id: int | None = None,
     cwd: str = "",
     min_updated_at: str = "",
     data_dir: Path | None = None,
+    db_path: Path | None = None,
     archive_existing: bool = False,
 ) -> dict:
-    """Snapshot a Cline session from isolated portable Cline data into <task_dir>\\cline_session\\."""
-    if not task_dir:
-        return {"ok": False, "session_id": "", "message_count": 0, "error": "Missing task_dir"}
-    tdir = Path(task_dir)
-    tdir.mkdir(parents=True, exist_ok=True)
+    """Snapshot a Cline session into SQLite tasks.cline_session_blob (primary) and mirror to <task_dir>\\cline_session\\."""
+    if not task_dir and task_id is None:
+        return {"ok": False, "session_id": "", "message_count": 0, "error": "Missing task_dir and task_id"}
+    tdir = Path(task_dir) if task_dir else None
     base_data = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
     sdb = base_data / "db" / "sessions.db"
     sid = str(session_id or "").strip()
@@ -10325,54 +10279,86 @@ def save_task_cline_session(
         return {"ok": False, "session_id": "", "message_count": 0, "error": "No matching Cline session found"}
 
     src_dir = base_data / "sessions" / sid
-    dst_dir = tdir / TASK_CLINE_SESSION_DIRNAME
-    if archive_existing and dst_dir.is_dir():
-        old_meta = dst_dir / "session_meta.json"
-        if old_meta.is_file():
-            try:
-                old_sid = str(json.loads(old_meta.read_text(encoding="utf-8", errors="ignore")).get("session_id") or "")
-            except Exception:
-                old_sid = ""
-            if old_sid and old_sid != sid:
-                arch = dst_dir / f"archive_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
-                arch.mkdir(parents=True, exist_ok=True)
-                for f in list(dst_dir.iterdir()):
-                    if f.is_file():
-                        shutil.move(str(f), str(arch / f.name))
-
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    copied_files: list[str] = []
+    file_contents: dict[str, str] = {}
+    src_files: list[Path] = []
     if src_dir.is_dir():
-        for f in src_dir.iterdir():
-            if f.is_file():
-                shutil.copy2(f, dst_dir / f.name)
-                copied_files.append(f.name)
+        src_files = [f for f in src_dir.iterdir() if f.is_file()]
     elif row:
         for pk in ("transcript_path", "messages_path"):
             p_str = str(row.get(pk) or "").strip()
             if p_str and Path(p_str).is_file():
-                shutil.copy2(Path(p_str), dst_dir / Path(p_str).name)
-                copied_files.append(Path(p_str).name)
+                src_files.append(Path(p_str))
+    for sf in src_files:
+        try:
+            file_contents[sf.name] = sf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
 
-    msg_count = _count_session_messages(dst_dir / f"{sid}.messages.json")
+    copied_files = sorted(file_contents.keys())
+    dst_dir_str = ""
+    if tdir is not None:
+        tdir.mkdir(parents=True, exist_ok=True)
+        dst_dir = tdir / TASK_CLINE_SESSION_DIRNAME
+        dst_dir_str = str(dst_dir)
+        if archive_existing and dst_dir.is_dir():
+            old_meta = dst_dir / "session_meta.json"
+            if old_meta.is_file():
+                try:
+                    old_sid = str(json.loads(old_meta.read_text(encoding="utf-8", errors="ignore")).get("session_id") or "")
+                except Exception:
+                    old_sid = ""
+                if old_sid and old_sid != sid:
+                    arch = dst_dir / f"archive_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                    arch.mkdir(parents=True, exist_ok=True)
+                    for f in list(dst_dir.iterdir()):
+                        if f.is_file():
+                            shutil.move(str(f), str(arch / f.name))
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for sf in src_files:
+            try:
+                shutil.copy2(sf, dst_dir / sf.name)
+            except OSError:
+                pass
+
+    msg_count = _count_session_messages(src_dir / f"{sid}.messages.json")
+    if not msg_count and tdir is not None:
+        msg_count = _count_session_messages(tdir / TASK_CLINE_SESSION_DIRNAME / f"{sid}.messages.json")
     now_iso = _dt.datetime.now().isoformat(timespec="seconds")
     meta = {
-        "schema_version": 1, "session_id": sid, "saved_at": now_iso,
+        "schema_version": 2, "session_id": sid, "saved_at": now_iso,
         "message_count": msg_count, "cwd": str(cwd or (row or {}).get("cwd") or ""),
-        "files": sorted(copied_files), "db_row": dict(row) if row else {},
+        "files": copied_files, "db_row": dict(row) if row else {},
     }
-    (dst_dir / "session_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    db_bundle = dict(meta)
+    db_bundle["file_contents"] = file_contents
+    saved_to_db = False
+    try:
+        saved_to_db = bool(
+            save_task_cline_session_blob_db(
+                task_id=task_id, task_dir=str(tdir or ""), session_id=sid,
+                payload=db_bundle, db_path=db_path,
+            )
+        )
+    except Exception:
+        saved_to_db = False
 
-    tj = tdir / "task.json"
-    if tj.is_file():
-        try:
-            tdoc = json.loads(tj.read_text(encoding="utf-8-sig"))
-            if isinstance(tdoc, dict) and tdoc.get("cline_session_id") != sid:
-                tdoc["cline_session_id"] = sid
-                tj.write_text(json.dumps(tdoc, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
-    return {"ok": True, "session_id": sid, "message_count": msg_count, "session_dir": str(dst_dir), "files": copied_files}
+    if tdir is not None:
+        (tdir / TASK_CLINE_SESSION_DIRNAME / "session_meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8",
+        )
+        tj = tdir / "task.json"
+        if tj.is_file():
+            try:
+                tdoc = json.loads(tj.read_text(encoding="utf-8-sig"))
+                if isinstance(tdoc, dict) and tdoc.get("cline_session_id") != sid:
+                    tdoc["cline_session_id"] = sid
+                    tj.write_text(json.dumps(tdoc, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+    return {
+        "ok": True, "session_id": sid, "message_count": msg_count,
+        "session_dir": dst_dir_str, "files": copied_files, "saved_to_db": saved_to_db,
+    }
 
 
 def archive_task_cline_session(task_dir: str | Path) -> str:
@@ -10392,45 +10378,39 @@ def archive_task_cline_session(task_dir: str | Path) -> str:
     return str(arch)
 
 
-def load_task_cline_session(
-    task_dir: str | Path,
+def _hydrate_cline_session_bundle(
+    meta: dict,
     *,
-    target_cwd: str = "",
-    data_dir: Path | None = None,
-) -> dict:
-    """Hydrate a Task's stored Cline session from <task_dir>\\cline_session\\ into isolated portable Cline data."""
-    if not task_dir:
-        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
-    tdir = Path(task_dir)
-    sdir = tdir / TASK_CLINE_SESSION_DIRNAME
-    meta_f = sdir / "session_meta.json"
-    if not meta_f.is_file():
-        info = get_task_cline_session_info(tdir)
-        if info["has_session"]:
-            return {"ok": True, "session_id": info["session_id"], "message_count": info["message_count"], "hydrated": False}
-        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
-    try:
-        meta = json.loads(meta_f.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
-        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    file_contents: dict[str, str],
+    disk_sdir: Path | None,
+    target_cwd: str,
+    base_data: Path,
+) -> tuple[bool, int]:
+    """Write session JSON files & upsert sessions.db row inside isolated portable Cline data."""
     sid = str(meta.get("session_id") or "").strip()
-    if not sid:
-        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
-
-    base_data = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
     dst_sess_dir = base_data / "sessions" / sid
     dst_sess_dir.mkdir(parents=True, exist_ok=True)
     hydrated = False
-    for f in sdir.iterdir():
-        if not f.is_file() or f.name == "session_meta.json":
-            continue
-        dst_f = dst_sess_dir / f.name
-        try:
-            if (not dst_f.exists()) or f.stat().st_mtime > dst_f.stat().st_mtime:
-                shutil.copy2(f, dst_f)
+    if file_contents:
+        for fname, text in file_contents.items():
+            if not fname or fname == "session_meta.json" or "/" in fname or "\\" in fname:
+                continue
+            try:
+                (dst_sess_dir / fname).write_text(str(text), encoding="utf-8")
                 hydrated = True
-        except OSError:
-            pass
+            except OSError:
+                pass
+    elif disk_sdir is not None and disk_sdir.is_dir():
+        for f in disk_sdir.iterdir():
+            if not f.is_file() or f.name == "session_meta.json":
+                continue
+            dst_f = dst_sess_dir / f.name
+            try:
+                if (not dst_f.exists()) or f.stat().st_mtime > dst_f.stat().st_mtime:
+                    shutil.copy2(f, dst_f)
+                    hydrated = True
+            except OSError:
+                pass
 
     eff_cwd = str(target_cwd or meta.get("cwd") or "")
     sdb = base_data / "db" / "sessions.db"
@@ -10463,7 +10443,78 @@ def load_task_cline_session(
             pass
 
     msg_count = _count_session_messages(dst_sess_dir / f"{sid}.messages.json") or int(meta.get("message_count") or 0)
-    return {"ok": True, "session_id": sid, "message_count": msg_count, "hydrated": hydrated}
+    return hydrated, msg_count
+
+
+def load_task_cline_session(
+    task_dir: str | Path,
+    *,
+    task_id: int | None = None,
+    target_cwd: str = "",
+    data_dir: Path | None = None,
+    db_path: Path | None = None,
+) -> dict:
+    """Hydrate a Task's stored Cline session from SQLite tasks.cline_session_blob (primary) or legacy <task_dir>\\cline_session\\."""
+    if not task_dir and task_id is None:
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    base_data = Path(data_dir) if data_dir is not None else portable_cline_data_dir()
+
+    # 1. Primary source: SQLite tasks.cline_session_blob
+    db_bundle = None
+    try:
+        db_bundle = load_task_cline_session_blob_db(
+            task_id=task_id, task_dir=str(task_dir or ""), db_path=db_path,
+        )
+    except Exception:
+        db_bundle = None
+    if isinstance(db_bundle, dict) and str(db_bundle.get("session_id") or "").strip():
+        sid = str(db_bundle["session_id"]).strip()
+        fc = db_bundle.get("file_contents") if isinstance(db_bundle.get("file_contents"), dict) else {}
+        hydrated, msg_count = _hydrate_cline_session_bundle(
+            db_bundle, file_contents=fc, disk_sdir=None, target_cwd=target_cwd, base_data=base_data,
+        )
+        return {"ok": True, "session_id": sid, "message_count": msg_count, "hydrated": hydrated, "source": "db"}
+
+    # 2. Fallback: legacy <task_dir>\cline_session\ (back-fills SQLite blob automatically)
+    if not task_dir:
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    tdir = Path(task_dir)
+    sdir = tdir / TASK_CLINE_SESSION_DIRNAME
+    meta_f = sdir / "session_meta.json"
+    if not meta_f.is_file():
+        info = get_task_cline_session_info(tdir, task_id=task_id, db_path=db_path)
+        if info["has_session"]:
+            return {"ok": True, "session_id": info["session_id"], "message_count": info["message_count"], "hydrated": False, "source": info.get("source", "disk")}
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    try:
+        meta = json.loads(meta_f.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+    sid = str(meta.get("session_id") or "").strip()
+    if not sid:
+        return {"ok": False, "session_id": "", "message_count": 0, "hydrated": False}
+
+    disk_files: dict[str, str] = {}
+    for f in sdir.iterdir():
+        if f.is_file() and f.name != "session_meta.json":
+            try:
+                disk_files[f.name] = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+    hydrated, msg_count = _hydrate_cline_session_bundle(
+        meta, file_contents=disk_files, disk_sdir=sdir, target_cwd=target_cwd, base_data=base_data,
+    )
+    if disk_files:
+        try:
+            backfill = dict(meta)
+            backfill["schema_version"] = 2
+            backfill["file_contents"] = disk_files
+            save_task_cline_session_blob_db(
+                task_id=task_id, task_dir=str(tdir), session_id=sid, payload=backfill, db_path=db_path,
+            )
+        except Exception:
+            pass
+    return {"ok": True, "session_id": sid, "message_count": msg_count, "hydrated": hydrated, "source": "disk"}
 
 
 _RESOLVED_ISSUE_STATUSES: frozenset[str] = frozenset({

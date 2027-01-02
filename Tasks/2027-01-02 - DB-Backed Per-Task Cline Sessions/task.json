@@ -1,0 +1,10 @@
+{
+  "title": "DB-Backed Per-Task Cline Sessions",
+  "item_type": "Enhancement Request",
+  "priority": "Medium",
+  "status": "Completed",
+  "description": "Store each Task's full Cline session (zlib-compressed JSON bundle) inside tasks.cline_session_blob in SQLite Data\\hub.db, auto-snapshot live turns, hydrate directly from DB when switching Tasks or restarting, and clear on Clear Cline.",
+  "comments": "Verified via ruff, mypy, pytest, test_dev_hub.py --offline-only (15/15 passed), frozen AI_Primer_Agent.exe smoke tests, live Data\\hub.db schema check, and sync_to_github.ps1.",
+  "spec": "SPEC-71",
+  "date": "2027-01-02"
+}

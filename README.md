@@ -15,8 +15,8 @@
 **AI Primer Agent** is a simple, portable Python wrapper for **[Cline](https://github.com/cline/cline)** intended to make it easy to set up, develop, and deploy small IT System Administration and software projects using free and open-source software. It brings together local or cloud AI models, ready-made project templates, remote administration tools, and GitHub publishing in one straightforward desktop window — without complex installation or Administrator rights.
 
 > **Project Documentation & Direct Download**
-> - **Project Overview:** [`Project.md`](Project.md) & [`Projects/AI Primer Agent/Project.md`](Projects/AI%20Primer%20Agent/Project.md)
-> - **Detailed Specifications (`SPEC-01`–`SPEC-69`):** [`Specifications.md`](Specifications.md)
+> - **Project Overview:** [`Project.md`](Project.md)
+> - **Detailed Specifications (`SPEC-01`–`SPEC-71`):** [`Specifications.md`](Specifications.md)
 > - **Automated Testing & Release Checklist (`TEST-01`–`TEST-15`):** [`Testing.md`](Testing.md)
 > - **Portable Windows Download (Single Executable — Built-In First-Run Setup):**
 >   - **[Download `AI_Primer_Agent.exe` (~22 MB)](AI_Primer_Agent.exe?raw=1)**

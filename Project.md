@@ -52,8 +52,8 @@ Workspace root (`C:\Development\AI\AI Agents\AI Primer Agent`) hosting the singl
 
 ## Specifications & Licensing
 
-Full numbered specifications (`SPEC-01`–`SPEC-69`), task logs (`Tasks\` & `Projects\AI Primer Agent\Tasks\`), verification matrix (`TEST-01`–`TEST-15` Core Suite + `13` HTTP/1.1 Transport Tests + `31` `pytest` Unit Tests + `68`-test silent Regression Pack), and MIT License are maintained in:
+Full numbered specifications (`SPEC-01`–`SPEC-71`), task logs (`Tasks\`), verification matrix (`TEST-01`–`TEST-15` Core Suite + `13` HTTP/1.1 Transport Tests + `32` `pytest` Unit Tests + `68`-test silent Regression Pack), and MIT License are maintained in:
 - [`LICENSE`](LICENSE)
-- [`Specifications.md`](Specifications.md) (synced with [`Projects/AI Primer Agent/Specifications.md`](Projects/AI%20Primer%20Agent/Specifications.md))
-- [`Testing.md`](Testing.md) (synced with [`Projects/AI Primer Agent/Testing.md`](Projects/AI%20Primer%20Agent/Testing.md))
-- [`README.md`](README.md) (synced with [`Projects/AI Primer Agent/README.md`](Projects/AI%20Primer%20Agent/README.md))
+- [`Specifications.md`](Specifications.md)
+- [`Testing.md`](Testing.md)
+- [`README.md`](README.md)

@@ -54,7 +54,7 @@ class ScheduleType(StrEnum):
     SCHEDULED = "scheduled"
 
 
-EntityKind = Literal["project", "workspace", "service", "folder", "task", "enhancement"]
+EntityKind = Literal["project", "workspace", "connection", "service", "folder", "task", "enhancement"]
 
 
 def normalize_win_path(raw: str | Path) -> str:

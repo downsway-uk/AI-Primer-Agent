@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import time
 import uuid
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -556,6 +557,7 @@ _DDL_TASKS = """CREATE TABLE IF NOT EXISTS tasks (
     comments TEXT NOT NULL DEFAULT '',
     agent TEXT NOT NULL DEFAULT '',
     cline_session_id TEXT NOT NULL DEFAULT '',
+    cline_session_blob BLOB,
     llm_provider TEXT NOT NULL DEFAULT '',
     llm_model TEXT NOT NULL DEFAULT '',
     llm_base_url TEXT NOT NULL DEFAULT '',
@@ -885,28 +887,116 @@ def _migrate_v2_to_v3(con: sqlite3.Connection, audit_ctx: tuple[str, str, str]) 
         con.execute("PRAGMA foreign_keys = ON;")
 
 
+def _default_local_shell_connection(host_os: str) -> tuple[str, str]:
+    """Return (title, service_app) for the default local shell connection on host_os."""
+    if "windows" in str(host_os or "").lower() or sys.platform == "win32":
+        return "Local Shell (PowerShell)", "Local Shell (PowerShell)"
+    return "Local Shell (Bash)", "Local Shell (Bash)"
+
+
+def _migrate_legacy_metadata_connections(con: sqlite3.Connection, audit_ctx: tuple[str, str, Any]) -> None:
+    """Promote any legacy metadata_json['connections'] arrays into real workspaces(target_type='connection') rows."""
+    ub, uf, raw_ts = audit_ctx
+    ts_val = float(to_epoch_ts(raw_ts) or now_ts())
+    rows = con.execute(
+        "SELECT id, project_id, host, os_type, metadata_json FROM workspaces "
+        "WHERE target_type = 'computer' AND metadata_json LIKE '%\"connections\"%'"
+    ).fetchall()
+    for row in rows:
+        cid, pid = int(row["id"]), row["project_id"]
+        host, os_t = str(row["host"] or "127.0.0.1"), str(row["os_type"] or "")
+        try:
+            meta = json.loads(str(row["metadata_json"] or "{}"))
+        except Exception:
+            continue
+        if not isinstance(meta, dict) or "connections" not in meta:
+            continue
+        raw_conns = meta.pop("connections", None)
+        for c in (raw_conns if isinstance(raw_conns, list) else []):
+            if not isinstance(c, dict):
+                continue
+            cname = str(c.get("name") or c.get("service_app") or "").strip()
+            if not cname:
+                continue
+            proto = str(c.get("protocol") or "local").strip().lower() or "local"
+            try:
+                cport = max(0, min(65535, int(c.get("port") or 0)))
+            except (TypeError, ValueError):
+                cport = 0
+            exists = con.execute(
+                "SELECT id FROM workspaces WHERE parent_workspace_id = ? AND target_type = 'connection' "
+                "AND LOWER(title) = LOWER(?) AND COALESCE(port, 0) = ?",
+                (cid, cname, cport),
+            ).fetchone()
+            if exists is None:
+                ckey = build_canonical_target_key(
+                    "connection", name=cname, host=host, port=(cport or None), protocol=proto,
+                    service_app=cname, parent_target_id=cid,
+                )
+                sn = ensure_unique_short_name(con, cname)
+                con.execute(
+                    "INSERT OR IGNORE INTO workspaces("
+                    "project_id, parent_workspace_id, target_type, canonical_key, short_name, title, host, port, "
+                    "protocol, service_app, os_type, uri_or_path, metadata_json, enabled, is_default, status, status_at, "
+                    "updated_by, updated_from, updated_at"
+                    ") VALUES(?, ?, 'connection', ?, ?, ?, ?, ?, ?, ?, ?, '', '{}', 1, 0, 'Active', ?, ?, ?, ?)",
+                    (pid, cid, ckey, sn, cname, host, cport, proto, cname, os_t, ts_val, ub, uf, ts_val),
+                )
+        con.execute(
+            "UPDATE workspaces SET metadata_json = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(meta, ensure_ascii=False), ub, uf, ts_val, cid),
+        )
+
+
 def ensure_default_localhost_workspace(con: sqlite3.Connection, audit_ctx: tuple[str, str, Any]) -> None:
-    """Seed a single default 'localhost' Workspace if no non-deleted computer workspace exists yet."""
+    """Seed a default 'localhost' computer Workspace and its starter local shell Connection row if missing."""
+    ub, uf, raw_ts = audit_ctx
+    ts_val = float(to_epoch_ts(raw_ts) or now_ts())
+    host_os = detect_host_os_label()
     cnt = int(
         con.execute(
             "SELECT COUNT(*) FROM workspaces WHERE target_type = 'computer' AND LOWER(COALESCE(status, '')) != 'deleted'"
         ).fetchone()[0]
     )
-    if cnt > 0:
-        return
-    ub, uf, raw_ts = audit_ctx
-    ts_val = float(to_epoch_ts(raw_ts) or now_ts())
-    host_os = detect_host_os_label()
-    comp_name = (os.environ.get("COMPUTERNAME") or platform.node() or "localhost").strip() or "localhost"
-    ckey = build_canonical_target_key("computer", name="localhost", host="127.0.0.1", protocol="local")
-    con.execute(
-        "INSERT OR IGNORE INTO workspaces("
-        "project_id, parent_workspace_id, target_type, canonical_key, short_name, title, host, port, "
-        "protocol, service_app, os_type, uri_or_path, metadata_json, enabled, is_default, status, status_at, "
-        "updated_by, updated_from, updated_at"
-        ") VALUES(NULL, NULL, 'computer', ?, 'localhost', 'localhost', '127.0.0.1', 0, 'local', '', ?, '', ?, 1, 1, 'Active', ?, ?, ?, ?)",
-        (ckey, host_os, json.dumps({"hostname": comp_name, "default_local": True}), ts_val, ub, uf, ts_val),
-    )
+    if cnt == 0:
+        comp_name = (os.environ.get("COMPUTERNAME") or platform.node() or "localhost").strip() or "localhost"
+        ckey = build_canonical_target_key("computer", name="localhost", host="127.0.0.1", protocol="local")
+        con.execute(
+            "INSERT OR IGNORE INTO workspaces("
+            "project_id, parent_workspace_id, target_type, canonical_key, short_name, title, host, port, "
+            "protocol, service_app, os_type, uri_or_path, metadata_json, enabled, is_default, status, status_at, "
+            "updated_by, updated_from, updated_at"
+            ") VALUES(NULL, NULL, 'computer', ?, 'localhost', 'localhost', '127.0.0.1', 0, 'local', '', ?, '', ?, 1, 1, 'Active', ?, ?, ?, ?)",
+            (ckey, host_os, json.dumps({"hostname": comp_name, "default_local": True}), ts_val, ub, uf, ts_val),
+        )
+    _migrate_legacy_metadata_connections(con, audit_ctx)
+    loc_row = con.execute(
+        "SELECT id, os_type FROM workspaces WHERE target_type = 'computer' AND LOWER(short_name) = 'localhost' "
+        "AND LOWER(COALESCE(status, '')) != 'deleted' ORDER BY id ASC LIMIT 1"
+    ).fetchone()
+    if loc_row is not None:
+        loc_id = int(loc_row["id"])
+        conn_cnt = int(
+            con.execute(
+                "SELECT COUNT(*) FROM workspaces WHERE parent_workspace_id = ? AND target_type = 'connection'",
+                (loc_id,),
+            ).fetchone()[0]
+        )
+        if conn_cnt == 0:
+            loc_os = str(loc_row["os_type"] or host_os)
+            c_title, c_app = _default_local_shell_connection(loc_os)
+            c_key = build_canonical_target_key(
+                "connection", name=c_title, host="127.0.0.1", protocol="local", service_app=c_app, parent_target_id=loc_id,
+            )
+            sn = ensure_unique_short_name(con, c_title)
+            con.execute(
+                "INSERT OR IGNORE INTO workspaces("
+                "project_id, parent_workspace_id, target_type, canonical_key, short_name, title, host, port, "
+                "protocol, service_app, os_type, uri_or_path, metadata_json, enabled, is_default, status, status_at, "
+                "updated_by, updated_from, updated_at"
+                ") VALUES(NULL, ?, 'connection', ?, ?, ?, '127.0.0.1', 0, 'local', ?, ?, '', '{}', 1, 1, 'Active', ?, ?, ?, ?)",
+                (loc_id, c_key, sn, c_title, c_app, loc_os, ts_val, ub, uf, ts_val),
+            )
 
 
 def _ensure_additive_columns(con: sqlite3.Connection) -> None:
@@ -932,6 +1022,7 @@ def _ensure_additive_columns(con: sqlite3.Connection) -> None:
             ("app_area", "TEXT NOT NULL DEFAULT ''"),
             ("ui_element", "TEXT NOT NULL DEFAULT ''"),
             ("cline_session_id", "TEXT NOT NULL DEFAULT ''"),
+            ("cline_session_blob", "BLOB"),
             ("schedule_type", "TEXT NOT NULL DEFAULT 'one_off'"),
             ("schedule_cadence", "TEXT NOT NULL DEFAULT ''"),
             ("schedule_time", "TEXT NOT NULL DEFAULT ''"),
@@ -1083,7 +1174,7 @@ def _ensure_schema_conformance(con: sqlite3.Connection, now_val: float | None = 
             if "TITLE TEXT UNIQUE" not in cur_sql:
                 needs = True
         elif (tbl == "projects" and "TITLE TEXT UNIQUE" not in cur_sql) or (
-            tbl == "tasks" and "UNIQUE(PROJECT_ID, TITLE" not in cur_sql
+            tbl == "tasks" and ("UNIQUE(PROJECT_ID, TITLE" not in cur_sql or "cline_session_blob" not in cols)
         ):
             needs = True
         if needs:
@@ -3102,7 +3193,7 @@ def get_task_by_id(task_id: int, db_path: Path | None = None) -> dict | None:
             "FROM tasks t JOIN projects p ON p.id = t.project_id WHERE t.id = ?",
             (int(task_id),),
         ).fetchone()
-        return dict(row) if row else None
+        return _public_task_dict(row) if row else None
 
 
 def upsert_project(
@@ -3653,7 +3744,17 @@ def upsert_task(
                 ),
             )
         row = con.execute("SELECT * FROM tasks WHERE lower(task_dir) = lower(?)", (td,)).fetchone()
-        return dict(row) if row else {}
+        return _public_task_dict(row)
+
+
+def _public_task_dict(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any]:
+    """Convert a tasks row to a JSON-safe dict without dragging raw compressed session bytes into UI lists."""
+    if not row:
+        return {}
+    out = dict(row)
+    raw_blob = out.pop("cline_session_blob", None)
+    out["has_cline_session_blob"] = bool(raw_blob)
+    return out
 
 
 def set_task_cline_session_id(
@@ -3679,6 +3780,106 @@ def set_task_cline_session_id(
             cur = con.execute(
                 "UPDATE tasks SET cline_session_id=?, updated_by=?, updated_from=?, updated_at=? WHERE lower(task_dir)=lower(?)",
                 (sid, ub, uf, now_iso, td),
+            )
+            return cur.rowcount > 0
+    return False
+
+
+def save_task_cline_session_blob(
+    *,
+    task_id: int | None = None,
+    task_dir: str = "",
+    session_id: str = "",
+    payload: dict[str, Any],
+    db_path: Path | None = None,
+) -> bool:
+    """Store a Task's full Cline session bundle (zlib-compressed JSON) inside tasks.cline_session_blob."""
+    if not isinstance(payload, dict):
+        return False
+    init_db(db_path)
+    ub, uf, now_iso = get_audit_context()
+    sid = str(session_id or payload.get("session_id") or "").strip()
+    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    blob = zlib.compress(raw_bytes, level=6)
+    with _connect(db_path) as con:
+        if task_id is not None:
+            cur = con.execute(
+                "UPDATE tasks SET cline_session_id=?, cline_session_blob=?, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
+                (sid, sqlite3.Binary(blob), ub, uf, now_iso, int(task_id)),
+            )
+            if cur.rowcount > 0:
+                return True
+        if task_dir:
+            td = _norm_path(task_dir)
+            cur = con.execute(
+                "UPDATE tasks SET cline_session_id=?, cline_session_blob=?, updated_by=?, updated_from=?, updated_at=? WHERE lower(task_dir)=lower(?)",
+                (sid, sqlite3.Binary(blob), ub, uf, now_iso, td),
+            )
+            return cur.rowcount > 0
+    return False
+
+
+def load_task_cline_session_blob(
+    *,
+    task_id: int | None = None,
+    task_dir: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read and decompress a Task's stored Cline session bundle from tasks.cline_session_blob."""
+    init_db(db_path)
+    row = None
+    with _connect(db_path) as con:
+        if task_id is not None:
+            row = con.execute(
+                "SELECT cline_session_id, cline_session_blob FROM tasks WHERE id=?",
+                (int(task_id),),
+            ).fetchone()
+        if row is None and task_dir:
+            td = _norm_path(task_dir)
+            row = con.execute(
+                "SELECT cline_session_id, cline_session_blob FROM tasks WHERE lower(task_dir)=lower(?)",
+                (td,),
+            ).fetchone()
+    if row is None or not row["cline_session_blob"]:
+        return None
+    raw = bytes(row["cline_session_blob"])
+    try:
+        text = zlib.decompress(raw).decode("utf-8", errors="replace")
+    except zlib.error:
+        text = raw.decode("utf-8", errors="replace")
+    try:
+        doc = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if not doc.get("session_id") and row["cline_session_id"]:
+        doc["session_id"] = str(row["cline_session_id"])
+    return doc
+
+
+def clear_task_cline_session_blob(
+    *,
+    task_id: int | None = None,
+    task_dir: str = "",
+    db_path: Path | None = None,
+) -> bool:
+    """Clear a Task's stored Cline session ID and compressed session blob in SQLite."""
+    init_db(db_path)
+    ub, uf, now_iso = get_audit_context()
+    with _connect(db_path) as con:
+        if task_id is not None:
+            cur = con.execute(
+                "UPDATE tasks SET cline_session_id='', cline_session_blob=NULL, updated_by=?, updated_from=?, updated_at=? WHERE id=?",
+                (ub, uf, now_iso, int(task_id)),
+            )
+            if cur.rowcount > 0:
+                return True
+        if task_dir:
+            td = _norm_path(task_dir)
+            cur = con.execute(
+                "UPDATE tasks SET cline_session_id='', cline_session_blob=NULL, updated_by=?, updated_from=?, updated_at=? WHERE lower(task_dir)=lower(?)",
+                (ub, uf, now_iso, td),
             )
             return cur.rowcount > 0
     return False
@@ -3847,7 +4048,7 @@ def query_projects_and_tasks(
         del_sql = f"WHERE {_NOT_DELETED_SQL} " if include_deleted else f"WHERE {_ACTIVE_STATUS_SQL} "
     with _connect(db_path) as con:
         projs = [dict(r) for r in con.execute(f"SELECT * FROM projects {del_sql}ORDER BY updated_at DESC, title ASC").fetchall()]
-        tasks_rows = [dict(r) for r in con.execute(f"SELECT * FROM tasks {del_sql}ORDER BY updated_at DESC, title ASC").fetchall()]
+        tasks_rows = [_public_task_dict(r) for r in con.execute(f"SELECT * FROM tasks {del_sql}ORDER BY updated_at DESC, title ASC").fetchall()]
 
     by_pid: dict[int, list[dict]] = {}
     for t in tasks_rows:
@@ -4651,7 +4852,7 @@ def soft_delete_entity(entity_type: str, entity_id: int, db_path: Path | None = 
                 f"UPDATE tasks SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? AND {_ACTIVE_STATUS_SQL}",
                 (now_val, ub, uf, now_val, eid),
             ).rowcount
-        elif kind in ("workspace", "service", "folder"):
+        elif kind in ("workspace", "connection", "service", "folder"):
             affected += con.execute(
                 f"UPDATE workspaces SET status = 'Removed', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE (id = ? OR parent_workspace_id = ?) {nd}",
                 (now_val, ub, uf, now_val, eid, eid),
@@ -4684,7 +4885,7 @@ def restore_deleted_entity(entity_type: str, entity_id: int, db_path: Path | Non
             affected += con.execute(f"UPDATE projects SET status = 'In Progress', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
             affected += con.execute(f"UPDATE workspaces SET status = 'Active', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
             affected += con.execute(f"UPDATE tasks SET status = 'Not Started', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ? {rem}", (now_val, ub, uf, now_val, eid)).rowcount
-        elif kind in ("workspace", "service", "folder"):
+        elif kind in ("workspace", "connection", "service", "folder"):
             wrow = con.execute("SELECT project_id, parent_workspace_id FROM workspaces WHERE id = ?", (eid,)).fetchone()
             affected += con.execute(f"UPDATE workspaces SET status = 'Active', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE (id = ? OR parent_workspace_id = ?) {rem}", (now_val, ub, uf, now_val, eid, eid)).rowcount
             if wrow and wrow["parent_workspace_id"] is not None:
@@ -4717,7 +4918,7 @@ def hard_delete_entity(entity_type: str, entity_id: int, db_path: Path | None = 
             affected += con.execute("UPDATE workspaces SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?", (now_val, ub, uf, now_val, eid)).rowcount
             affected += con.execute("UPDATE tasks SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?", (now_val, ub, uf, now_val, eid)).rowcount
             affected += con.execute("UPDATE enhancements SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE project_id = ?", (now_val, ub, uf, now_val, eid)).rowcount
-        elif kind in ("workspace", "service", "folder"):
+        elif kind in ("workspace", "connection", "service", "folder"):
             affected += con.execute("UPDATE workspaces SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? OR parent_workspace_id = ?", (now_val, ub, uf, now_val, eid, eid)).rowcount
         elif kind == "task":
             affected += con.execute("UPDATE tasks SET status = 'Deleted', status_at = ?, updated_by = ?, updated_from = ?, updated_at = ? WHERE id = ? OR parent_task_id = ?", (now_val, ub, uf, now_val, eid, eid)).rowcount
@@ -5414,11 +5615,12 @@ def upsert_child_service(
     service_app: str = "",
     uri_or_path: str = "",
     host: str = "",
+    project_id: int | None = None,
     metadata: dict | str | None = None,
     active: bool = True,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Create or update a child Service/URL/Database attached to a parent Workspace Computer (or standalone)."""
+    """Create or update a child Service/URL/Database/Connection attached to a parent Workspace Computer (or standalone)."""
     clean_tt = (target_type or "service").strip().lower()
     if clean_tt not in ("service", "url", "database", "connection"):
         clean_tt = "service"
@@ -5441,6 +5643,7 @@ def upsert_child_service(
         os_type=eff_os,
         uri_or_path=uri_or_path,
         parent_target_id=parent_target_id,
+        project_id=project_id,
         metadata=metadata,
         active=active,
         db_path=db_path,
@@ -5453,11 +5656,12 @@ def upsert_child_folder(
     *,
     name: str = "",
     short_name: str = "",
+    project_id: int | None = None,
     metadata: dict | str | None = None,
     active: bool = True,
     db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Create or update a child Folder attached to a parent Workspace Computer (or standalone)."""
+    """Create or update a Folder attached to a parent Workspace Computer or directly to a Project/Task."""
     clean_path = (uri_or_path or "").strip()
     if not clean_path:
         raise ValueError("Folder path is required.")
@@ -5479,6 +5683,7 @@ def upsert_child_folder(
         os_type=eff_os,
         uri_or_path=clean_path,
         parent_target_id=parent_target_id,
+        project_id=project_id,
         metadata=metadata,
         active=active,
         db_path=db_path,
@@ -6387,7 +6592,7 @@ def _matches_schedule_filter(rec: dict[str, Any], schedule: str, today: _dt.date
 
 def _load_tree_raw(con: sqlite3.Connection) -> dict[str, Any]:
     projs = [dict(r) for r in con.execute("SELECT * FROM projects WHERE LOWER(COALESCE(status, '')) != 'deleted' ORDER BY lower(title) ASC, id ASC").fetchall()]
-    tasks = [dict(r) for r in con.execute("SELECT * FROM tasks WHERE LOWER(COALESCE(status, '')) != 'deleted' ORDER BY id ASC").fetchall()]
+    tasks = [_public_task_dict(r) for r in con.execute("SELECT * FROM tasks WHERE LOWER(COALESCE(status, '')) != 'deleted' ORDER BY id ASC").fetchall()]
     actions: list[dict[str, Any]] = []
     tests: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
